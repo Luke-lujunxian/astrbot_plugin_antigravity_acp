@@ -18,6 +18,8 @@ FIXTURE = Path(__file__).with_name("fake_cli.py")
 
 
 class _FakeLLMResponse:
+    usage = None
+
     def __init__(self, **kwargs):
         self.__dict__.update(kwargs)
 
@@ -83,6 +85,32 @@ class ToolsModeTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.log_path = self.root / "cli.jsonl"
+
+    async def test_cumulative_acp_usage_is_recorded_without_feeding_host_context(self):
+        with (
+            patch.dict(sys.modules, _load_provider_module(self.root)),
+            patch(
+                "agy_provider.sessions.discover",
+                AsyncMock(return_value=LaunchInfo("fake", "agy 1.5.9", False)),
+            ),
+            patch(
+                "agy_provider.sessions.launch_args",
+                return_value=[sys.executable, str(FIXTURE), "usage"],
+            ),
+        ):
+            sys.modules.pop("agy_provider.provider", None)
+            self.addCleanup(sys.modules.pop, "agy_provider.provider", None)
+            mod = importlib.import_module("agy_provider.provider")
+            mod.configure(Settings(auth_bridge=False))
+            self.addCleanup(mod.configure, Settings())
+            provider = mod.AgyProvider({"id": "usage", "model": "gemini-test"}, {})
+            self.addAsyncCleanup(provider.terminate)
+
+            response = await provider.text_chat(prompt="hello", session_id="usage")
+            self.assertIsNone(response.usage)
+            record = provider.runtime.telemetry.history[-1]
+            self.assertEqual(record["usage_source"], "acp_terminal")
+            self.assertEqual(record["input_cached"], 800)
 
     async def test_temporary_user_text_reuses_session_but_real_edits_rebuild(self):
         def text(value):

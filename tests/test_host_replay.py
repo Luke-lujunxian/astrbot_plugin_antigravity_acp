@@ -150,3 +150,50 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNot(runner._iter_llm_responses, original)
         _, _, two, _ = await self.run_case(runner, partial="partial", error=AgyError("QUOTA", "safe"))
         self.assertEqual(two.calls, 1)
+
+    async def test_acp_context_counter_estimates_each_step_and_preserves_other_providers(self):
+        class Runner(runner_type()):
+            async def reset(
+                self, provider, request, tool_schema_mode="full",
+                custom_token_counter=None, fallback_providers=None,
+            ):
+                await super().reset(provider, request, tool_schema_mode)
+                self.token_counter = custom_token_counter
+                self.fallback_providers = fallback_providers or []
+
+        install_host_compat(Runner, owner="test-owner", logger=Mock())
+        self.addCleanup(uninstall_host_compat, Runner)
+        acp = SimpleNamespace(agy_plugin_owner="test-owner")
+        other = SimpleNamespace()
+        request = SimpleNamespace(session_id="conversation")
+        counter = Mock()
+        counter.count_tokens.side_effect = (
+            lambda messages, trusted=0: trusted or sum(map(len, messages))
+        )
+        stale = 1_200_000
+        messages = ["short conversation"]
+        runner = Runner()
+        await runner.reset(acp, request, custom_token_counter=counter, fallback_providers=[other])
+
+        for _ in range(3):
+            messages.append("tool result")
+            self.assertEqual(
+                runner.token_counter.count_tokens(messages, stale), sum(map(len, messages)),
+            )
+        messages.append("x" * 200_000)
+        self.assertEqual(
+            runner.token_counter.count_tokens(messages, stale), sum(map(len, messages)),
+        )
+
+        runner.provider = other
+        self.assertEqual(runner.token_counter.count_tokens(messages, stale), stale)
+        await runner.reset(other, request, custom_token_counter=counter)
+        self.assertIs(runner.token_counter, counter)
+        await runner.reset(other, request, custom_token_counter=counter, fallback_providers=[acp])
+        self.assertEqual(runner.token_counter.count_tokens(messages, stale), stale)
+        runner.provider = acp
+        self.assertEqual(
+            runner.token_counter.count_tokens(messages, stale), sum(map(len, messages)),
+        )
+        uninstall_host_compat(Runner)
+        self.assertEqual(runner.token_counter.count_tokens(messages, stale), stale)
