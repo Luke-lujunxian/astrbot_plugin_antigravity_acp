@@ -36,38 +36,38 @@ jobs:
       - name: Setup view interaction regressions
         run: node --test tests/setup.test.mjs
 
-  release_v091:
+  release_v092:
     if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release: v0.9.1 default agent chat path, probe passthrough and guardrail hardening'
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release: v0.9.2 acp context counter fix'
     needs: [test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Package and publish v0.9.1
+      - name: Package and publish v0.9.2
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          grep -Fx 'version: 0.9.1' metadata.yaml
-          grep -Fx 'PLUGIN_VERSION = "0.9.1"' agy_provider/_version.py
-          asset=astrbot_plugin_antigravity_acp_v0.9.1.zip
+          grep -Fx 'version: 0.9.2' metadata.yaml
+          grep -Fx 'PLUGIN_VERSION = "0.9.2"' agy_provider/_version.py
+          asset=astrbot_plugin_antigravity_acp_v0.9.2.zip
           git archive --format=zip --prefix=astrbot_plugin_antigravity_acp/ -o "$asset" "$GITHUB_SHA"
           unzip -t "$asset"
           for f in index.html app.js style.css; do unzip -Z1 "$asset" | grep -Fx "astrbot_plugin_antigravity_acp/views/setup/$f"; done
           if unzip -Z1 "$asset" | grep -E '/views/setup/assets/|/frontend/|/tests/|/docs/'; then exit 1; fi
-          cat > /tmp/v091-notes.md <<'NOTES'
-          ## v0.9.1 — 纯聊天改用默认 Agent、自检透传与护栏加固（#52 · #53 / #54）
+          cat > /tmp/v092-notes.md <<'NOTES'
+          ## v0.9.2 — ACP 累计用量不再触发重复上下文压缩（#56 · [PR #57](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/57)）
 
-          - 自 Antigravity CLI `1.5.17` 起自定义 Agent（`--agent`）按 4 倍速率消耗 Gemini 额度。纯聊天、禁用工具、`tool_choice=none`、无工具收尾与自检不再生成 `astrbot-chat.md` 或传入 `--agent astrbot-chat`，统一改用默认 Agent 并把人设与无工具护栏写入 `workspace/AGENTS.md`。
-          - 自检同步透传 `agy_customizations_mode`，旧 CLI 开 `minimal` 时自检即阻断；无工具会话遇到未登记内置工具补齐 `no_retry`/`no_fallback`；拒止文案不再向纯聊天用户建议切换模式；护栏补齐全部声明工具及 `read_url`/`execute_url`/`swarm` 等禁令。
-          - 注意：默认 Agent 会向模型声明内置工具，纯聊天对 `search_web` 等免事前审批工具改为依赖护栏 + 事后中止，不再有旧版 `tools: []` 的声明级隔离。
+          - AstrBot 4.29.4 在每一步压缩前读取会话保存的 `usage.total`，插件此前把 ACP 每次请求的累计用量写进 `LLMResponse.usage`，工具轮之后短会话会被反复判定超限并触发压缩。现在 `host_compat.py` 为 ACP 主 Provider 及含 ACP 的备用链包装宿主的 `custom_token_counter`，压缩判断改按当前消息与工具结果重新估算；`provider.py` 不再向 `LLMResponse` 填 ACP 累计用量。
+          - ACP 累计用量仍由插件监控与 `/agy cost` 记录（`usage_source=acp_terminal`）；AstrBot 4.29.4 原生用量统计会缺少 ACP 部分。
+          - 非 ACP Provider 与其备用链原样透传；旧会话无需清理，计数方式随实际 Provider 切换。
 
-          [Issue #52](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/52) · [PR #53](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/53) · [PR #54](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/54) · 完整记录见 [CHANGELOG.md](https://github.com/sl251/astrbot_plugin_antigravity_acp/blob/v0.9.1/CHANGELOG.md)
+          [Issue #56](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/56) · [PR #57](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/57) · 完整记录见 [CHANGELOG.md](https://github.com/sl251/astrbot_plugin_antigravity_acp/blob/v0.9.2/CHANGELOG.md)
 
-          PR #53 与 PR #54 的 Ubuntu/Windows × Python 3.11/3.12 CI 全部通过；合并后离线回归 Python 394 项（17 项按平台跳过）与 Node 47 项通过。PR 记载 Linux Docker / AstrBot 4.29.4 / 官方 CLI `1.5.19` 实机：`inherit` 与 `minimal` 自检通过、纯聊天两轮会话复用、护栏拒绝 `run_command`/`search_web`、宿主 `AGENTS.md` 未穿透。未验证：单账号精确额度倍率 A/B（沿用上游 #1890）；webchat / QQ 多轮长对话；Windows、macOS 实机。支持 AstrBot >=4.29.4,<4.30、Python 3.11+；无数据迁移，可回退 v0.9.0。
+          PR #57 的 Ubuntu/Windows × Python 3.11/3.12 CI 全部通过；两条新增回归在基线 `1002f44` 复现失败后修复通过，官方 AstrBot 4.29.4 runner 源码离线定向回归 35 项、Windows / Python 3.12 全量离线回归 396 项（374 通过 / 22 项按平台跳过）与 Node 47 项通过。`xiaoyu` 容器内合成 ACP peer 验证：流式与非流式各两次 echo，短会话压缩 0 次、超限历史压缩 1 次。未验证：真实 CLI 生成与生产部署、Windows/macOS 实机。支持 AstrBot >=4.29.4,<4.30、Python 3.11+；无数据迁移，可回退 v0.9.1。
           NOTES
-          printf '\nCI: %s/%s/actions/runs/%s\n\nSHA-256: %s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$(sha256sum "$asset" | cut -d' ' -f1)" >> /tmp/v091-notes.md
-          gh release create v0.9.1 "$asset" --target "$GITHUB_SHA" --title "v0.9.1" --notes-file /tmp/v091-notes.md --latest
+          printf '\nCI: %s/%s/actions/runs/%s\n\nSHA-256: %s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$(sha256sum "$asset" | cut -d' ' -f1)" >> /tmp/v092-notes.md
+          gh release create v0.9.2 "$asset" --target "$GITHUB_SHA" --title "v0.9.2" --notes-file /tmp/v092-notes.md --latest

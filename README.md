@@ -11,7 +11,7 @@
 
 通过 Google 官方 `agy` 客户端内置的 ACP（Agent Client Protocol）协议，把 Antigravity 模型接入 AstrBot，作为日常对话主力。
 
-> 💡 **主分支 v0.9.1（2026-11-28）**：纯聊天与无工具路径改用官方 CLI 的默认 Agent + `AGENTS.md`，不再使用 `--agent` 自定义智能体，避免 CLI 1.5.17+ 把这类会话按 4 倍计入额度（[#52](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/52) / [PR #53](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/53)）；跟进加固自检透传、无工具路径防重放与护栏（[PR #54](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/54)）。详见 [CHANGELOG](CHANGELOG.md#0912026-11-28)。
+> 💡 **主分支 v0.9.2（2026-11-29）**：修复 ACP 累计用量被宿主当成上下文占用、导致短会话反复触发上下文压缩的问题（[#56](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/56) / [PR #57](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/57)）：ACP 请求改由宿主计数器按当前消息与工具结果重新估算上下文，累计用量仍由插件监控与 `/agy cost` 记录，旧会话无需清理。详见 [CHANGELOG](CHANGELOG.md#0922026-11-29)。
 
 ---
 
@@ -122,6 +122,10 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 
 *(完整历史见 [`CHANGELOG.md`](./CHANGELOG.md))*
 
+- **v0.9.2**（2026-11-29）
+  - 修复 ACP 累计用量被宿主当成上下文占用、短会话在工具轮之后反复触发上下文压缩的问题：ACP 请求改由宿主计数器按当前消息与工具结果重新估算，`LLMResponse` 不再携带累计用量（[#56](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/56) · [PR #57](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/57)）。
+  - ACP 累计用量仍由插件运行监控与 `/agy cost` 记录；AstrBot 4.29.4 原生用量统计会缺少 ACP 部分。旧会话无需手动清理。
+  - 验证范围与未验证项见 [CHANGELOG 0.9.2](./CHANGELOG.md#0922026-11-29)。
 - **v0.9.1**（2026-11-28）
   - 纯聊天、禁用工具、`tool_choice=none`、无工具收尾与自检不再走 `--agent` 自定义智能体，统一用官方 CLI 的默认 Agent + `workspace/AGENTS.md` 承载人设与护栏。自 CLI `1.5.17` 起自定义 Agent 按 4 倍计入 Gemini 额度，此改动让日常 `chat` 流量回到 1 倍（[#52](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/52) · [PR #53](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/53)）。
   - 自检同步透传 `agy_customizations_mode`，旧 CLI 开 `minimal` 时自检即阻断，不再出现自检报绿而对话全 `UNSUPPORTED`；无工具会话遇到未登记内置工具补齐 `no_retry`/`no_fallback`，拒止文案不再向纯聊天用户建议切换模式；护栏补齐全部声明工具及 `read_url`/`execute_url`/`swarm` 等禁令（[PR #54](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/54)）。

@@ -1,5 +1,10 @@
 # 变更记录
 
+## 0.9.2（2026-11-29）
+
+- **ACP 累计用量不再触发重复上下文压缩（#56 / [PR #57](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/57)）**：AstrBot 4.29.4 在每一步压缩前读取会话中保存的 `usage.total`，而插件此前把 ACP 每次请求的累计用量写进 `LLMResponse.usage`，工具轮之后短会话会被反复判定超限并触发压缩。现在 `host_compat.py` 为 ACP 主 Provider 及含 ACP 的备用链包装宿主的 `custom_token_counter`，把上一步的累计 total 清零，压缩判断改按当前消息与工具结果重新估算；`provider.py` 不再向 `LLMResponse` 填 ACP 累计用量，累计数据仍由插件监控与 `/agy cost` 记录（监控历史 `usage_source=acp_terminal`）。非 ACP Provider 与其备用链原样透传。AstrBot 4.29.4 的原生用量统计会缺少 ACP 的部分。旧会话可直接继续使用，计数方式随实际 Provider 切换，无需手动清理。
+- **验证与限制**：PR #57 [CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/46254213421)（Ubuntu/Windows × Python 3.11/3.12 共八个测试任务）通过；两条新增回归在基线 `1002f44` 上先复现失败、修复后通过，另用官方 AstrBot 4.29.4 runner 源码做离线定向回归 35 项通过；Windows / Python 3.12 全量离线回归 396 项（374 项通过，22 项按平台或可选宿主夹具跳过）、`compileall`、`check_sensitive.py`、`git diff --check` 与 Node 47 项通过。PR 记载 `xiaoyu`（Linux Docker / AstrBot 4.29.4）容器内以合成 ACP peer 验证：流式与非流式各执行两次 echo，短会话压缩 0 次、超限历史压缩 1 次，监控记录 1,200,000 缓存 token；覆盖真实宿主 runner 和插件工具桥。**未验证**：真实 CLI 生成与生产部署、Windows / macOS 实机。回退方式为 revert 该提交；无需会话数据迁移。
+
 ## 0.9.1（2026-11-28）
 
 - **纯聊天与无工具路径改用默认 Agent + `AGENTS.md`（#52 / [PR #53](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/53)）**：自 Antigravity CLI `1.5.17` 起自定义 Agent（`--agent`、插件 `agents`）按 4 倍速率消耗 Gemini 额度。现在纯聊天（`chat` / `enable_tools=false` / `tool_choice=none` / 空工具集）、无工具收尾与超时恢复及 `probe` 自检均不再生成 `astrbot-chat.md` 或传入 `--agent astrbot-chat`，统一改用默认 Agent 并将人设与无工具护栏写入 `workspace/AGENTS.md`；`settings.json` 保持 `toolPermission=strict` 与 `transport.py` 拒止边界，`discover()` 移除 `--agent` 必选限制，`agy_customizations_mode=minimal` 统一覆盖全部默认 Agent 会话（默认仍为 `inherit`）。
