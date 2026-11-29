@@ -9,7 +9,6 @@ from weakref import WeakSet
 
 from astrbot.api import logger
 from astrbot.api.provider import LLMResponse, Provider
-from astrbot.core.provider.entities import TokenUsage
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
 from .builtin_tools import BuiltinDenied, builtin_tools_configured
@@ -249,27 +248,6 @@ def instance_turn_history_snapshots(manager, limit: int = MAX_HISTORY_TURNS) -> 
             "turns": turns,
         })
     return rows
-
-
-def token_usage(result: dict) -> TokenUsage | None:
-    raw = result.get("usage")
-    if not isinstance(raw, dict):
-        return None
-
-    # AGY reports disjoint uncached input/cache read/cache write buckets.
-    # AstrBot has no cache-write bucket; account for writes in input_other.
-    def count(name):
-        value = raw.get(name)
-        return value if type(value) is int and value >= 0 else None
-
-    uncached, output = count("inputTokens"), count("outputTokens")
-    cached = count("cachedReadTokens") or 0
-    written = count("cachedWriteTokens") or 0
-    if uncached is None or output is None:
-        return None
-    return TokenUsage(
-        input_other=uncached + written, input_cached=cached, output=output
-    )
 
 
 async def abortable(source: AsyncIterator, signal: asyncio.Event | None):
@@ -867,11 +845,12 @@ class AgyProvider(Provider):
                         logger.warning(
                             "AGY 达到输出上限，本轮返回已有内容，未自动续写。"
                         )
+                    # Runtime telemetry records ACP's cumulative work. AstrBot
+                    # 4.29.4 treats response usage as retained context size.
                     yield LLMResponse(
                         role="assistant",
                         completion_text=event.text or "".join(text_parts),
                         reasoning_content="".join(thoughts) or None,
-                        usage=token_usage(result),
                         is_chunk=False,
                     )
             if not done_seen and not handed_off:

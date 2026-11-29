@@ -148,6 +148,21 @@ def _owned(provider, state):
     return state.enabled and getattr(provider, "agy_plugin_owner", None) == state.owner
 
 
+class _AcpContextCounter:
+    def __init__(self, counter, runner, state):
+        self.counter = counter
+        self.runner = runner
+        self.state = state
+
+    def count_tokens(self, messages, trusted_token_usage=0):
+        # 4.29.4 feeds the previous response's total into every step, even
+        # after compression and after new tool results. Zero requests a
+        # fresh estimate, including on the first step of an old conversation.
+        if _owned(self.runner.provider, self.state):
+            trusted_token_usage = 0
+        return self.counter.count_tokens(messages, trusted_token_usage)
+
+
 async def _close_matching_turns(provider, signal, logger):
     """Await full ToolTurn.close, including stream/session lease release.
 
@@ -227,8 +242,23 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
             return await state.reset(self, *args, **kwargs)
         bound = signature.bind(self, *args, **kwargs)
         provider = bound.arguments.get("provider")
-        if not _owned(provider, state):
+        uses_acp = _owned(provider, state)
+        fallback_providers = bound.arguments.get("fallback_providers") or ()
+        if not uses_acp and not any(
+            _owned(candidate, state) for candidate in fallback_providers
+        ):
             return await state.reset(self, *args, **kwargs)
+        if "custom_token_counter" in signature.parameters:
+            counter = bound.arguments.get("custom_token_counter")
+            if counter is None:
+                from astrbot.core.agent.context.token_counter import EstimateTokenCounter
+
+                counter = EstimateTokenCounter()
+            bound.arguments["custom_token_counter"] = _AcpContextCounter(
+                counter, self, state
+            )
+        if not uses_acp:
+            return await state.reset(*bound.args, **bound.kwargs)
         requested_mode = bound.arguments.get("tool_schema_mode", "full")
         bound.arguments["tool_schema_mode"] = "full"
         if requested_mode != "full":
