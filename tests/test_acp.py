@@ -142,6 +142,51 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         await client.close()
         self.assertIsNotNone(proc.returncode)
 
+    async def test_available_commands_before_session_reply_and_idle_refresh(self):
+        client = AcpClient(Settings(auth_bridge=False, startup_timeout=5))
+        self.addAsyncCleanup(client.close)
+        await client.start([sys.executable, str(FIXTURE), "slash-commands"], self.root)
+        await client.new_session(self.root)
+
+        self.assertFalse(client.active)
+        self.assertEqual(client.available_commands, frozenset({"review.topic"}))
+        self.assertEqual(client._pending_commands, {})
+
+        await client.set_option("thought_level", "high")
+        self.assertFalse(client.active)
+        self.assertEqual(client.available_commands, frozenset({"custom:refresh"}))
+        self.assertEqual(client._pending_commands, {})
+        self.assertTrue(client.events.empty())
+
+    async def test_available_commands_validate_and_cap_entries_and_pending_sessions(self):
+        client = AcpClient(Settings())
+
+        def advertise(sid, entries):
+            client._on_update({"sessionId": sid, "update": {
+                "sessionUpdate": "available_commands_update", "availableCommands": entries,
+            }})
+
+        for i in range(5):
+            advertise(f"session-{i}", [{"name": f"command-{i}"}])
+        self.assertEqual(set(client._pending_commands), {f"session-{i}" for i in range(1, 5)})
+        self.assertEqual(client.available_commands, frozenset())
+
+        client.session_id = "current"
+        valid = [" /Review.Topic ", "//TEAM:PLAN", "review.topic", "x" * 64]
+        invalid = ["", "/", ".plan", "a/b", "x" * 65, "中", "do stuff", "x\nplan", None, 1]
+        entries = [{"name": name} for name in valid + invalid] + ["broken", {}]
+        entries += [{"name": "filler"}] * (256 - len(entries))
+        advertise("current", [*entries, {"name": "over-limit"}])
+        expected = frozenset({"review.topic", "team:plan", "x" * 64, "filler"})
+        self.assertEqual(client.available_commands, expected)
+        advertise("current", {"name": "not-a-list"})
+        self.assertEqual(client.available_commands, expected)
+        client.active = True
+        advertise("other", [{"name": "other-command"}])
+        self.assertEqual(client.available_commands, expected)
+        advertise("current", [])
+        self.assertEqual(client.available_commands, frozenset())
+
     async def test_missing_cli(self):
         with (
             patch("agy_provider.process.shutil.which", return_value=None),

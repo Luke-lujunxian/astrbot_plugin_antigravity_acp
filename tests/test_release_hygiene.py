@@ -26,7 +26,7 @@ def _linear_replay_reference(messages: list[dict], budget: int) -> tuple[str, in
         body = json.dumps(
             {"omitted_messages": omitted, "messages": history}, ensure_ascii=False
         )
-        body = body.replace("<", "\\u003c").replace(">", "\\u003e")
+        body = body.replace("<", "\\u003c").replace(">", "\\u003e").replace("/", "\\u002f")
         return f"<astrbot_history>\n{body}\n</astrbot_history>\n\n{latest}"
 
     history = messages[:-1]

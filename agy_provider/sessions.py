@@ -21,6 +21,7 @@ from .messages import (
     ConversationInput,
     attach_transient_data,
     digest,
+    neutralize_slash_commands,
     prompt_blocks,
     tool_continuation_tail,
 )
@@ -687,6 +688,9 @@ class Runtime:
                     context,
                     turn_index,
                     had_transient=session.had_transient,
+                )
+                prompt = neutralize_slash_commands(
+                    prompt, extra_commands=getattr(session.client, "available_commands", ())
                 )
                 prompt_bytes = sum(
                     len(block.get("text", "").encode())
