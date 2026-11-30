@@ -11,7 +11,7 @@
 
 通过 Google 官方 `agy` 客户端内置的 ACP（Agent Client Protocol）协议，把 Antigravity 模型接入 AstrBot，作为日常对话主力。
 
-> 💡 **主分支 v0.9.2（2026-11-29）**：修复 ACP 累计用量被宿主当成上下文占用、导致短会话反复触发上下文压缩的问题（[#56](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/56) / [PR #57](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/57)）：ACP 请求改由宿主计数器按当前消息与工具结果重新估算上下文，累计用量仍由插件监控与 `/agy cost` 记录，旧会话无需清理。详见 [CHANGELOG](CHANGELOG.md#0922026-11-29)。
+> 💡 **主分支 v0.9.3（2026-11-30）**：修复历史、工具交换与插件注入文本中的 `/learn`、`/plan` 等斜杠命令被 `agy acp` 当成真命令执行、注入指令块劫持回复甚至多轮死循环的问题（[#58](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/58) / [PR #59](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/59)）：三层 JSON 包装体把 `/` 编码为 `\u002f`，纯文本对已注册命令插入零宽字符，新增会话命令通告采集与首轮发现窗口。详见 [CHANGELOG](CHANGELOG.md#0932026-11-30)。
 
 ---
 
@@ -115,6 +115,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 - **同一会话连续出现 `history_rewrite`**：升级至含 #33 修复的 v0.8.2 后，在同一会话连续发送消息，检查后续轮是否显示 `reused=true`。真实历史编辑等情况仍会触发重建。详情见 [会话复用排障](docs/troubleshooting.md#会话复用与历史重写)。
 - **工具回看图片后回复与图片无关，日志有 `TOOL_HISTORY` 并切到 fallback**：升级至含 #48 修复的 v0.9.0。宿主会在工具结果后追加一条图片消息，旧版把它当作被改写的历史。带图续轮仍要求标注与缓存路径逐一匹配，不匹配时照旧拒绝。
 - **带图消息报 `IMAGE_PATH 图片不在已授权媒体目录内`**：`media_roots` 未包含该图片所在的本地目录。宿主会把附加图片块（含其他插件注入的自动附图）落盘到 AstrBot 的 `data/temp`，Docker 下即 `/AstrBot/data/temp`，需加入 `media_roots` 后重载插件；QQ 直接发送的 http 图片走下载分支，不受此限（[#50](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/50)）。
+- **回复被莫名的指令块劫持（反复执行学习/规划、模型复述 `/learn`、`/plan`）**：升级至含 #58 修复的 v0.9.3。历史、工具结果与插件注入文本中的斜杠命令会被 `agy acp` 扫描执行；v0.9.3 起包装体转义 `/`、纯文本插入零宽字符并按会话命令名单防护。若仍出现，先确认版本与命中的命令词，已知边界见 [CHANGELOG 0.9.3](./CHANGELOG.md#0932026-11-30)。
 
 ---
 
@@ -122,6 +123,10 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 
 *(完整历史见 [`CHANGELOG.md`](./CHANGELOG.md))*
 
+- **v0.9.3**（2026-11-30）
+  - 修复 `agy acp` 把历史、工具交换与插件注入文本中的 `/learn`、`/plan` 等当成真命令执行、注入 `<LEARN>`/`<PLAN>` 指令块劫持回复甚至多轮死循环的问题：JSON 包装体把 `/` 转义为 `\u002f`，纯文本对已注册命令插入零宽字符，含斜杠的首轮最多等 250 ms 接收会话命令通告（[#58](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/58) · [PR #59](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/59)）。
+  - 已知边界：以命令名开头的路径（如 `/plan.txt`）可能被改写；模型可能复述带零宽字符的命令。
+  - 验证范围与未验证项见 [CHANGELOG 0.9.3](./CHANGELOG.md#0932026-11-30)。
 - **v0.9.2**（2026-11-29）
   - 修复 ACP 累计用量被宿主当成上下文占用、短会话在工具轮之后反复触发上下文压缩的问题：ACP 请求改由宿主计数器按当前消息与工具结果重新估算，`LLMResponse` 不再携带累计用量（[#56](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/56) · [PR #57](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/57)）。
   - ACP 累计用量仍由插件运行监控与 `/agy cost` 记录；AstrBot 4.29.4 原生用量统计会缺少 ACP 部分。旧会话无需手动清理。

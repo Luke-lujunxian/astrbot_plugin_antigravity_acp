@@ -36,38 +36,39 @@ jobs:
       - name: Setup view interaction regressions
         run: node --test tests/setup.test.mjs
 
-  release_v092:
+  release_v093:
     if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release: v0.9.2 acp context counter fix'
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release: v0.9.3 neutralize slash command injection'
     needs: [test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Package and publish v0.9.2
+      - name: Package and publish v0.9.3
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          grep -Fx 'version: 0.9.2' metadata.yaml
-          grep -Fx 'PLUGIN_VERSION = "0.9.2"' agy_provider/_version.py
-          asset=astrbot_plugin_antigravity_acp_v0.9.2.zip
+          grep -Fx 'version: 0.9.3' metadata.yaml
+          grep -Fx 'PLUGIN_VERSION = "0.9.3"' agy_provider/_version.py
+          asset=astrbot_plugin_antigravity_acp_v0.9.3.zip
           git archive --format=zip --prefix=astrbot_plugin_antigravity_acp/ -o "$asset" "$GITHUB_SHA"
           unzip -t "$asset"
           for f in index.html app.js style.css; do unzip -Z1 "$asset" | grep -Fx "astrbot_plugin_antigravity_acp/views/setup/$f"; done
           if unzip -Z1 "$asset" | grep -E '/views/setup/assets/|/frontend/|/tests/|/docs/'; then exit 1; fi
-          cat > /tmp/v092-notes.md <<'NOTES'
-          ## v0.9.2 — ACP 累计用量不再触发重复上下文压缩（#56 · [PR #57](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/57)）
+          cat > /tmp/v093-notes.md <<'NOTES'
+          ## v0.9.3 — 历史与注入文本中的斜杠命令不再劫持对话（#58 · [PR #59](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/59)）
 
-          - AstrBot 4.29.4 在每一步压缩前读取会话保存的 `usage.total`，插件此前把 ACP 每次请求的累计用量写进 `LLMResponse.usage`，工具轮之后短会话会被反复判定超限并触发压缩。现在 `host_compat.py` 为 ACP 主 Provider 及含 ACP 的备用链包装宿主的 `custom_token_counter`，压缩判断改按当前消息与工具结果重新估算；`provider.py` 不再向 `LLMResponse` 填 ACP 累计用量。
-          - ACP 累计用量仍由插件监控与 `/agy cost` 记录（`usage_source=acp_terminal`）；AstrBot 4.29.4 原生用量统计会缺少 ACP 部分。
-          - 非 ACP Provider 与其备用链原样透传；旧会话无需清理，计数方式随实际 Provider 切换。
+          - `agy acp` 扫描整个 session/prompt 中的斜杠命令，历史记录、工具交换记录与插件注入内容里的 `/learn`、`/plan` 等会被当成真命令执行，注入 `<LEARN>`/`<PLAN>` 指令块劫持回复甚至形成多轮死循环。
+          - 修复：三层 JSON 包装体（`<astrbot_history>`、`<astrbot_tool_exchange>`、`<agy_context_data>`）统一把 `/` 转义为 `\u002f`；发送前对纯文本中命中命令的斜杠插入 U+200B，命令集为内置 13 个 ∪ 会话 `available_commands_update` 动态名单，URL / 路径 / 闭合标签除外。
+          - `AcpClient` 按 sessionId 暂存 `available_commands_update` 并在 `new_session()` 绑定后提取；含斜杠的首轮最多等待 250 ms 接收通告，超时使用内置名单。
+          - 已知边界：以命令名开头的路径（如 `/plan.txt`）会改写，该行为未用官方 CLI 验证；模型可能复述带零宽字符的命令。
 
-          [Issue #56](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/56) · [PR #57](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/57) · 完整记录见 [CHANGELOG.md](https://github.com/sl251/astrbot_plugin_antigravity_acp/blob/v0.9.2/CHANGELOG.md)
+          [Issue #58](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/58) · [PR #59](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/59) · 完整记录见 [CHANGELOG.md](https://github.com/sl251/astrbot_plugin_antigravity_acp/blob/v0.9.3/CHANGELOG.md)
 
-          PR #57 的 Ubuntu/Windows × Python 3.11/3.12 CI 全部通过；两条新增回归在基线 `1002f44` 复现失败后修复通过，官方 AstrBot 4.29.4 runner 源码离线定向回归 35 项、Windows / Python 3.12 全量离线回归 396 项（374 通过 / 22 项按平台跳过）与 Node 47 项通过。`xiaoyu` 容器内合成 ACP peer 验证：流式与非流式各两次 echo，短会话压缩 0 次、超限历史压缩 1 次。未验证：真实 CLI 生成与生产部署、Windows/macOS 实机。支持 AstrBot >=4.29.4,<4.30、Python 3.11+；无数据迁移，可回退 v0.9.1。
+          PR #59 的 Ubuntu/Windows × Python 3.11/3.12 CI 全部通过；合并后本地 Linux 全量离线回归 408 项（391 通过 / 17 跳过）与 Node 47 项通过。`xiaoyu`（AstrBot 4.29.4 容器 / Python 3.12.13 / 官方 AGY CLI 1.5.20）实机验收：`inherit` 与 `minimal` 两种模式各完成首轮和复用轮合成文本生成，首轮发送前均收到 13 条命令通告；官方 CLI steps 复核两种模式均无 `SlashCommand` 记录或工具许可请求。未验证：真实 CLI 对以命令名开头路径的解析行为、生产部署与 Windows/macOS 实机。支持 AstrBot >=4.29.4,<4.30、Python 3.11+；无数据迁移，可回退 v0.9.2。
           NOTES
-          printf '\nCI: %s/%s/actions/runs/%s\n\nSHA-256: %s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$(sha256sum "$asset" | cut -d' ' -f1)" >> /tmp/v092-notes.md
-          gh release create v0.9.2 "$asset" --target "$GITHUB_SHA" --title "v0.9.2" --notes-file /tmp/v092-notes.md --latest
+          printf '\nCI: %s/%s/actions/runs/%s\n\nSHA-256: %s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$(sha256sum "$asset" | cut -d' ' -f1)" >> /tmp/v093-notes.md
+          gh release create v0.9.3 "$asset" --target "$GITHUB_SHA" --title "v0.9.3" --notes-file /tmp/v093-notes.md --latest

@@ -1,5 +1,11 @@
 # 变更记录
 
+## 0.9.3（2026-11-30）
+
+- **历史与注入文本中的斜杠命令不再劫持对话（#58 / [PR #59](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/59)）**：`agy acp` 会扫描整个 `session/prompt`，不限句首。历史记录、工具交换记录、插件注入内容（RAG 记忆、Skill 清单、`<agy_context_data>`）或对话正文中出现 `/learn`、`/compact`、`/plan` 等已注册命令时，底层会把它拆成独立 `SlashCommand` 并注入 `<LEARN>`/`<PLAN>` 指令块劫持本轮回复，模型复述还会形成多轮死循环；`agy acp` 无 `--disable-slash-commands`。现在 `messages.py` 的三层 JSON 包装体（`<astrbot_history>`、`<astrbot_tool_exchange>`、`<agy_context_data>`）统一把 `/` 转义为 `\u002f`（RFC 8259，`json.loads` 无损还原，字节预算自动计入）；发送前 `neutralize_slash_commands()` 对纯文本 text 块中命中命令的斜杠插入 U+200B（内置 13 命令 ∪ 会话 `available_commands_update` 动态名单，长度降序匹配，URL、带目录前缀的路径与闭合标签除外），始终复制 dict 不原地修改，`request.messages`/`request.hashes`/工具续轮审计不受影响。`AcpClient` 在 `active` 校验前采集 `available_commands_update`（此前会话建立期的广播被直接丢弃），按 sessionId 暂存并在绑定后提取；新建原生会话的首轮若含斜杠，最多等待 250 ms 接收命令通告，超时使用内置名单。
+- **已知边界**：以命令名开头的路径（如 `/plan.txt`、`/plan/foo`）会在第一个斜杠后插入 U+200B，`/tmp/plan` 保持原样；该改写对官方 CLI 路径解析的影响未验证。模型有概率把带零宽字符的命令原样复述进回复（影响面仅限正文出现保留词的场景）。`minimal` 模式无法关闭命令扫描，只能靠上述两层防护。
+- **验证与限制**：PR #59 的 Ubuntu/Windows × Python 3.11/3.12 CI 全部通过；合并后 2026-11-30 本地 Linux 全量离线回归 408 项通过（17 项按平台跳过）、Node 47/47、`compileall`、`check_sensitive.py` 与 `git diff --check` 通过。PR 记载 `xiaoyu`（AstrBot 4.29.4 容器、Python 3.12.13、官方 AGY CLI 1.5.20）实机验收：`inherit` 与 `minimal` 两种模式各完成首轮和复用轮合成文本生成，首轮发送前均收到 13 条命令通告；历史 JSON 与瞬态上下文编码、普通 URL 原样发送、宿主消息指纹不变及会话复用均已核对；容器内 Python 离线回归 407 项（390 通过、17 跳过）；官方 CLI steps 复核显示两种模式会话 SQLite `steps` 仅类型 14/15 各一条、`minimal` 用户输入记录中无 `<LEARN>`/`<PLAN>` 指令块、无 `SlashCommand` 记录或工具许可请求。**未验证**：真实 CLI 对以命令名开头路径的解析行为、Windows/macOS 实机、生产部署后长对话。无数据迁移，可回退 v0.9.2。
+
 ## 0.9.2（2026-11-29）
 
 - **ACP 累计用量不再触发重复上下文压缩（#56 / [PR #57](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/57)）**：AstrBot 4.29.4 在每一步压缩前读取会话中保存的 `usage.total`，而插件此前把 ACP 每次请求的累计用量写进 `LLMResponse.usage`，工具轮之后短会话会被反复判定超限并触发压缩。现在 `host_compat.py` 为 ACP 主 Provider 及含 ACP 的备用链包装宿主的 `custom_token_counter`，把上一步的累计 total 清零，压缩判断改按当前消息与工具结果重新估算；`provider.py` 不再向 `LLMResponse` 填 ACP 累计用量，累计数据仍由插件监控与 `/agy cost` 记录（监控历史 `usage_source=acp_terminal`）。非 ACP Provider 与其备用链原样透传。AstrBot 4.29.4 的原生用量统计会缺少 ACP 的部分。旧会话可直接继续使用，计数方式随实际 Provider 切换，无需手动清理。
