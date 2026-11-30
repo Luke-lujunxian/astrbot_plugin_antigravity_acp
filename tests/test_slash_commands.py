@@ -116,11 +116,21 @@ class SlashCommandTests(unittest.TestCase):
             neutralize_slash_commands(blocks)[0]["text"], all_commands.replace("/", "/\u200b")
         )
 
+    def test_sentence_endings_keep_builtin_and_dynamic_commands_protected(self):
+        for name in ("plan", "review.topic"):
+            for punctuation in (".", "...", "?", "!", "。", "！"):
+                with self.subTest(name=name, punctuation=punctuation):
+                    blocks = [{"type": "text", "text": f"/{name}{punctuation}"}]
+                    protected = neutralize_slash_commands(
+                        blocks, extra_commands=("review", "review.topic")
+                    )
+                    self.assertEqual(protected[0]["text"], f"/\u200b{name}{punctuation}")
+
     def test_urls_paths_xml_unknown_commands_and_idempotence(self):
         unchanged = (
             r"https://example.com/plan https://example.com/src/debug/main.py "
             r"src/debug/main.py ./src/plan.txt C:\src\plan </plan> \/plan //plan "
-            "/hello /learn_more /learn-more /learn2 /\u200blearn"
+            "/tmp/plan.txt /tmp/plan/foo /hello /learn_more /learn-more /learn2 /\u200blearn"
         )
         blocks = [{"type": "text", "text": unchanged + " /PLAN"}]
         protected = neutralize_slash_commands(blocks)
