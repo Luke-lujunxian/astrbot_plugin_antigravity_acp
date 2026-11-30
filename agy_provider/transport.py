@@ -26,6 +26,7 @@ from .process import build_child_env, spawn, stop_process
 _COMMAND_NAME = re.compile(r"[a-z0-9][a-z0-9._:-]{0,63}")
 _MAX_ADVERTISED_COMMANDS = 256
 _MAX_PENDING_COMMAND_SESSIONS = 4
+_COMMAND_DISCOVERY_GRACE = 0.25
 
 
 @dataclass
@@ -115,6 +116,7 @@ class AcpClient:
         self.events: asyncio.Queue[Event] = asyncio.Queue(maxsize=128)
         self.session_id: str | None = None
         self.available_commands: frozenset[str] = frozenset()
+        self._commands_received = asyncio.Event()
         self._pending_commands: dict[str, frozenset[str]] = {}
         self.capabilities: dict = {}
         self.failed: AgyError | None = None
@@ -269,12 +271,23 @@ class AcpClient:
             raise AgyError("PROTOCOL", "AGY 没有返回 sessionId。")
         self.session_id = sid
         self.available_commands = self._pending_commands.get(sid, frozenset())
+        self._commands_received.clear()
+        if sid in self._pending_commands:
+            self._commands_received.set()
         self._pending_commands.clear()
         self.context_usage = ContextUsage(
             self.settings.context_compaction_min_peak,
             self.settings.context_compaction_drop_percent,
         )
         return result
+
+    async def wait_for_available_commands(self) -> None:
+        """Give AGY a short window to advertise commands after session/new."""
+        try:
+            async with asyncio.timeout(_COMMAND_DISCOVERY_GRACE):
+                await self._commands_received.wait()
+        except TimeoutError:
+            return  # The caller still applies its built-in command list.
 
     async def set_option(self, option: str, value: str) -> dict:
         return await self.request(
@@ -591,6 +604,7 @@ class AcpClient:
             self._pending_commands[sid] = available
         else:
             self.available_commands = available
+            self._commands_received.set()
 
     def _on_update(self, params: object) -> None:
         if not isinstance(params, dict):

@@ -689,6 +689,13 @@ class Runtime:
                     turn_index,
                     had_transient=session.had_transient,
                 )
+                if not decision.reuse and any(
+                    block["type"] == "text" and "/" in block["text"] for block in prompt
+                ):
+                    assert session.client
+                    await session.client.wait_for_available_commands()
+                    if self.stopped:
+                        raise AgyError("CLOSED", "插件已停用。")
                 prompt = neutralize_slash_commands(
                     prompt, extra_commands=getattr(session.client, "available_commands", ())
                 )

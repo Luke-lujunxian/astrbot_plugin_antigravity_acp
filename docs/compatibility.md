@@ -11,7 +11,7 @@
 | 4.29.4 `host_compat.py` | 仅拦截本 Provider 触发的交付后 fallback/retry，其他 Provider 自身的运行原样透传。#45 通过 runner 步数和 signal 识别无工具收尾 | 宿主 runner 异常处理可能重复生成，甚至重复有副作用工具 | 目标 AstrBot 版本原生保证不重放；须核对该版本真实 runner 的备用 Provider 调用数，并回归正常收尾、超时恢复与拒绝旧结果 |
 | #56 `host_compat.py` / `provider.py` | ACP 请求每步调用宿主计数器，按当前消息估算压缩所需的上下文占用。ACP 累计用量由插件监控与 `/agy cost` 提供 | 4.29.4 将 `LLMResponse.usage.total` 同时用于统计和上下文压缩，累计工具轮用量会让短会话反复压缩 | 核对目标宿主能分开记录用量和上下文，并验证旧会话、工具结果和切换 Provider 后的压缩判断 |
 | #33 `provider.py` / `messages.py` | 仅将确认带临时标记的当前用户文本从预期回放中排除；字典缺标记时按原始附加文本顺序及位置逐项核对 | AstrBot 4.29.4 序列化消息时会丢失私有标记，但持久化时仍会丢弃对应内容 | 宿主向 Provider 保留临时标记或直接提供持久化视图，并通过临时文本、真实编辑、工具回填回归后，可移除字典匹配 |
-| #58 `messages.py` / `transport.py` / `sessions.py` | 历史、工具交换和瞬态上下文的 JSON 包装体将斜杠编码为 `\u002f`。发送前在纯文本中的内置及当前会话通告的命令斜杠后插入 `\u200b`，宿主消息与指纹保持原值 | `agy acp` 1.5.20 扫描整个 prompt，且无 `--disable-slash-commands` 参数 | 官方 CLI 提供显式禁用参数，或确认其仅解析显式命令。用真实 CLI 验证历史、工具结果、附加文本与复用轮后可退役 |
+| #58 `messages.py` / `transport.py` / `sessions.py` | 历史、工具交换和瞬态上下文的 JSON 包装体将斜杠编码为 `\u002f`。发送前在纯文本中的内置及当前会话通告的命令斜杠后插入 `\u200b`，宿主消息与指纹保持原值。含斜杠的首轮最多等待 250 ms 接收通告，超时使用内置命令名单 | `agy acp` 1.5.20 扫描整个 prompt，且无 `--disable-slash-commands` 参数 | 官方 CLI 提供显式禁用参数，或确认其仅解析显式命令。用真实 CLI 验证历史、工具结果、附加文本与复用轮后可退役 |
 | #7 `notices.py` / `errors.py` | 对 CLI 的跨分片重试提示做有界识别，避免把容量告警当正文并做保守分类 | 上游错误不总有稳定结构化字段；用户曾遇到 `API error (attempt N)` 进入回答 | CLI/ACP 提供可靠的结构化错误，且真实告警/部分正文场景全部通过回归；不能仅凭单条日志删除 |
 | Windows #8/#9/#22 `paths.py` / `process.py` / `windows_job.py` | 长路径、进程树清理与 Python 3.12+ 关闭顺序兼容 | 平台和运行时差异客观存在 | 分平台证明旧路径不再需要；不能从 Ubuntu 绿灯推断 Windows 不需要 |
 

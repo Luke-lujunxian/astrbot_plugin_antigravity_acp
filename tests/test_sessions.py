@@ -145,10 +145,10 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch(
                 "agy_provider.sessions.launch_args",
-                return_value=[sys.executable, str(FIXTURE), "slash-commands"],
+                return_value=[sys.executable, str(FIXTURE), "slash-commands-late"],
             ),
         ):
-            answer, _ = await self._run_turn(runtime, req1)
+            answer, _ = await self._run_turn(runtime, req1, effort="default")
             req2 = normalize(
                 [*req1.messages, {"role": "assistant", "content": answer}],
                 "/LEARN\n继续 /review.topic",
@@ -157,7 +157,7 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
                 settings.history_bytes,
             )
             hashes2 = req2.hashes
-            self.assertEqual((await self._run_turn(runtime, req2))[0], "reply:2")
+            self.assertEqual((await self._run_turn(runtime, req2, effort="default"))[0], "reply:2")
 
         events = _read_cli_log(self.log_path)
         self.assertEqual(sum(e["event"] == "new" for e in events), 1)

@@ -425,7 +425,8 @@ for line in sys.stdin:
                 "usage": {"inputTokens": 300, "outputTokens": 15},
             }
         else:
-            answer = f"reply:{prompt_seq}" if cur in {"echo", "no-image", "slash-commands"} else "fake answer"
+            echo = cur in {"echo", "no-image", "slash-commands", "slash-commands-late"}
+            answer = f"reply:{prompt_seq}" if echo else "fake answer"
             for kind, text in (
                 ("agent_thought_chunk", "fake reasoning"),
                 ("agent_message_chunk", answer),
@@ -452,3 +453,6 @@ for line in sys.stdin:
         )
         continue
     send({"id": request["id"], "result": result})
+    if method == "session/new" and scenario == "slash-commands-late":
+        time.sleep(0.05)
+        advertise_commands("fake-session", " /Review.Topic ")
