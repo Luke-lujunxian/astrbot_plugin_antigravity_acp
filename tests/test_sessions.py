@@ -127,6 +127,53 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(last_record["history_relation"], "exact")
         self.assertEqual(last_record["replay_bytes"], 0)
 
+    async def test_slash_commands_are_neutralized_on_rebuild_and_reuse(self):
+        settings = Settings(auth_bridge=False, session_reuse_mode="strict")
+        runtime = Runtime(settings, self.root / "rt")
+        self.addAsyncCleanup(runtime.close)
+        history = [
+            {"role": "user", "content": "以前问过 /learn"},
+            {"role": "assistant", "content": "解释了 /learn"},
+        ]
+        req1 = normalize(history, "现在问/learn 和 /Review.Topic", "sys", [], settings.history_bytes)
+        hashes1 = req1.hashes
+        with (
+            patch.dict(os.environ, {"AGY_TEST_LOG": str(self.log_path)}),
+            patch(
+                "agy_provider.sessions.discover",
+                AsyncMock(return_value=LaunchInfo("fake", "agy 1.5.20", False)),
+            ),
+            patch(
+                "agy_provider.sessions.launch_args",
+                return_value=[sys.executable, str(FIXTURE), "slash-commands-late"],
+            ),
+        ):
+            answer, _ = await self._run_turn(runtime, req1, effort="default")
+            req2 = normalize(
+                [*req1.messages, {"role": "assistant", "content": answer}],
+                "/LEARN\n继续 /review.topic",
+                "sys",
+                [],
+                settings.history_bytes,
+            )
+            hashes2 = req2.hashes
+            self.assertEqual((await self._run_turn(runtime, req2, effort="default"))[0], "reply:2")
+
+        events = _read_cli_log(self.log_path)
+        self.assertEqual(sum(e["event"] == "new" for e in events), 1)
+        first, second = ["\n".join(e["texts"]) for e in events if e["event"] == "prompt"]
+        body, current = first.split("</astrbot_history>\n\n", 1)
+        self.assertEqual(body.count(r"\u002flearn"), 2)
+        self.assertEqual(json.loads(body.split("\n", 1)[1])["messages"], history)
+        self.assertEqual(current, "现在问/\u200blearn 和 /\u200bReview.Topic")
+        self.assertEqual(second, "/\u200bLEARN\n继续 /\u200breview.topic")
+        self.assertEqual(req1.hashes, hashes1)
+        self.assertEqual(req2.hashes, hashes2)
+        first_record, second_record = runtime.telemetry.history
+        self.assertTrue(second_record["reused"])
+        self.assertEqual(first_record["prompt_bytes"], len(first.encode()))
+        self.assertEqual(second_record["prompt_bytes"], len(second.encode()))
+
     async def test_real_system_change_forces_rebuild_and_records_reason(self):
         settings = Settings(auth_bridge=False, session_reuse_mode="strict")
         runtime = Runtime(settings, self.root / "rt-sys")

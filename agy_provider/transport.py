@@ -23,6 +23,11 @@ from .errors import AgyError, classified_error, remote_error
 from .notices import RetryNoticeGuard, TerminalNoticeGuard
 from .process import build_child_env, spawn, stop_process
 
+_COMMAND_NAME = re.compile(r"[a-z0-9][a-z0-9._:-]{0,63}")
+_MAX_ADVERTISED_COMMANDS = 256
+_MAX_PENDING_COMMAND_SESSIONS = 4
+_COMMAND_DISCOVERY_GRACE = 0.25
+
 
 @dataclass
 class Event:
@@ -110,6 +115,9 @@ class AcpClient:
         self.write_lock = asyncio.Lock()
         self.events: asyncio.Queue[Event] = asyncio.Queue(maxsize=128)
         self.session_id: str | None = None
+        self.available_commands: frozenset[str] = frozenset()
+        self._commands_received = asyncio.Event()
+        self._pending_commands: dict[str, frozenset[str]] = {}
         self.capabilities: dict = {}
         self.failed: AgyError | None = None
         self.failure_event = asyncio.Event()
@@ -262,11 +270,24 @@ class AcpClient:
         if not isinstance(sid, str) or not sid:
             raise AgyError("PROTOCOL", "AGY 没有返回 sessionId。")
         self.session_id = sid
+        self.available_commands = self._pending_commands.get(sid, frozenset())
+        self._commands_received.clear()
+        if sid in self._pending_commands:
+            self._commands_received.set()
+        self._pending_commands.clear()
         self.context_usage = ContextUsage(
             self.settings.context_compaction_min_peak,
             self.settings.context_compaction_drop_percent,
         )
         return result
+
+    async def wait_for_available_commands(self) -> None:
+        """Give AGY a short window to advertise commands after session/new."""
+        try:
+            async with asyncio.timeout(_COMMAND_DISCOVERY_GRACE):
+                await self._commands_received.wait()
+        except TimeoutError:
+            return  # The caller still applies its built-in command list.
 
     async def set_option(self, option: str, value: str) -> dict:
         return await self.request(
@@ -563,11 +584,40 @@ class AcpClient:
             and self.active
         )
 
+    def _on_available_commands(self, sid: object, entries: object) -> None:
+        if not isinstance(sid, str) or not sid or not isinstance(entries, list):
+            return
+        if self.session_id is not None and sid != self.session_id:
+            return
+        commands = set()
+        for entry in entries[:_MAX_ADVERTISED_COMMANDS]:
+            name = entry.get("name") if isinstance(entry, dict) else None
+            if isinstance(name, str):
+                name = name.strip().lstrip("/").lower()
+                if _COMMAND_NAME.fullmatch(name):
+                    commands.add(name)
+        available = frozenset(commands)
+        if self.session_id is None:
+            self._pending_commands.pop(sid, None)
+            if len(self._pending_commands) >= _MAX_PENDING_COMMAND_SESSIONS:
+                del self._pending_commands[next(iter(self._pending_commands))]
+            self._pending_commands[sid] = available
+        else:
+            self.available_commands = available
+            self._commands_received.set()
+
     def _on_update(self, params: object) -> None:
-        if not self._current_update(params):
+        if not isinstance(params, dict):
             return
         update = params.get("update", {})
         if not isinstance(update, dict):
+            return
+        kind = update.get("sessionUpdate")
+        # Command discovery belongs to the native session, including startup.
+        if kind == "available_commands_update":
+            self._on_available_commands(params.get("sessionId"), update.get("availableCommands"))
+            return
+        if not self._current_update(params):
             return
         if self._record_usage(update, "acp_update") or self._record_usage(params, "acp_update"):
             try:
@@ -576,7 +626,6 @@ class AcpClient:
                 )
             except asyncio.QueueFull:
                 pass
-        kind = update.get("sessionUpdate")
         if kind == "usage_update":
             self.context_usage.observe(update)
             return

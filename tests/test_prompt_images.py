@@ -353,13 +353,13 @@ class PromptImagesTests(unittest.TestCase):
         self.assertEqual(blocks[3], img_b)
         self.assertEqual(blocks[4], {"type": "text", "text": "结尾段"})
 
-        # XML closing tags inside history/tool JSON are escaped as \u003c / \u003e.
+        # JSON escapes all three closing tag delimiters.
         self.assertEqual(blocks[0]["text"].count("</astrbot_history>"), 1)
         history_envelope, current_head = blocks[0]["text"].split("</astrbot_history>", 1)
-        self.assertIn("\\u003c/astrbot_history\\u003e", history_envelope)
+        self.assertIn("\\u003c\\u002fastrbot_history\\u003e", history_envelope)
         self.assertIn("前半段", current_head)
         self.assertEqual(blocks[5]["text"].count("</astrbot_tool_exchange>"), 1)
-        self.assertIn("\\u003c/astrbot_tool_exchange\\u003e", blocks[5]["text"])
+        self.assertIn("\\u003c\\u002fastrbot_tool_exchange\\u003e", blocks[5]["text"])
 
         # Binary budget trim drops whole user-to-user turns cleanly without splitting tool pairs.
         _, partial_omitted = prompt_blocks(messages, 520)

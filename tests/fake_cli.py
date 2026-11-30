@@ -66,6 +66,16 @@ def send(obj):
     print(json.dumps({"jsonrpc": "2.0", **obj}), flush=True)
 
 
+def advertise_commands(session_id, *names):
+    send({"method": "session/update", "params": {
+        "sessionId": session_id,
+        "update": {
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{"name": name} for name in names],
+        },
+    }})
+
+
 for line in sys.stdin:
     request = json.loads(line)
     method = request.get("method")
@@ -122,11 +132,17 @@ for line in sys.stdin:
         result = {"sessionId": "fake-session", **config()}
         if scenario == "no-models":
             result = {"sessionId": "fake-session"}
+        if scenario == "slash-commands":
+            advertise_commands("fake-session", " /Review.Topic ")
+            advertise_commands("other-session", "other-command")
     elif method == "session/set_config_option":
         if request["params"]["configId"] == "model":
             model = request["params"]["value"]
         else:
             effort = request["params"]["value"]
+        if scenario == "slash-commands":
+            advertise_commands("fake-session", "/custom:refresh")
+            advertise_commands("other-session", "other-command")
         result = config()
     elif method == "session/prompt":
         prompt_seq += 1
@@ -409,7 +425,8 @@ for line in sys.stdin:
                 "usage": {"inputTokens": 300, "outputTokens": 15},
             }
         else:
-            answer = f"reply:{prompt_seq}" if cur in {"echo", "no-image"} else "fake answer"
+            echo = cur in {"echo", "no-image", "slash-commands", "slash-commands-late"}
+            answer = f"reply:{prompt_seq}" if echo else "fake answer"
             for kind, text in (
                 ("agent_thought_chunk", "fake reasoning"),
                 ("agent_message_chunk", answer),
@@ -436,3 +453,6 @@ for line in sys.stdin:
         )
         continue
     send({"id": request["id"], "result": result})
+    if method == "session/new" and scenario == "slash-commands-late":
+        time.sleep(0.05)
+        advertise_commands("fake-session", " /Review.Topic ")
