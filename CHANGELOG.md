@@ -1,5 +1,10 @@
 # 变更记录
 
+## 0.9.4（2026-11-30）
+
+- **额度查询失败可诊断、CLI 版本探测复用与手动刷新（#60 / [PR #61](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/61)）**：`QuotaService` 按可执行文件路径与文件元数据（设备号、inode、mtime、大小）复用已解析的 CLI 版本，连续刷新不再重复执行 `--version`，替换可执行文件后自动重新探测；`1.5.17` 最低门槛与 30 秒总超时不变。临时目录清理失败不再覆盖查询结果：成功时照常返回额度，查询失败时保留原始错误，告警记录异常类型、`errno` 与 Windows `winerror`。刷新失败时日志记录阶段（`resolve` / `version` / `tempdir` / `usage`）、错误分类、可用退出码、版本探测与查询耗时及总耗时；成功耗时写 debug。`_usage` 的 stderr 分类接入 `remote_error`，`PROXY` / `PROXY_AUTH` / `NETWORK` / `TLS` 等连接错误在日志中单独标出（对外错误码仍是既有集合），stderr 匹配窗口从 64 字节扩到 4096 字节。新增管理员命令 `/agy quota refresh`，跳过 60 秒成功缓存与失败冷却，并发刷新仍合并；`/agy quota` 普通查询行为不变。
+- **验证与限制**：PR [#61 CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/46404608626)（Ubuntu/Windows × Python 3.11/3.12 共八个测试任务）通过；合并后 2026-11-30 本地 Linux 全量离线回归 408 项通过（17 项按平台跳过）、Node 47/47、`compileall`、`check_sensitive.py` 与 `git diff --check` 通过。**未验证**：Windows 自定义代理环境（#60 报告的单次约 9 秒耗时来源与阶段日志）、真实 Windows/macOS 实机与生产部署。无数据迁移，可回退 v0.9.3。
+
 ## 0.9.3（2026-11-30）
 
 - **历史与注入文本中的斜杠命令不再劫持对话（#58 / [PR #59](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/59)）**：`agy acp` 会扫描整个 `session/prompt`，不限句首。历史记录、工具交换记录、插件注入内容（RAG 记忆、Skill 清单、`<agy_context_data>`）或对话正文中出现 `/learn`、`/compact`、`/plan` 等已注册命令时，底层会把它拆成独立 `SlashCommand` 并注入 `<LEARN>`/`<PLAN>` 指令块劫持本轮回复，模型复述还会形成多轮死循环；`agy acp` 无 `--disable-slash-commands`。现在 `messages.py` 的三层 JSON 包装体（`<astrbot_history>`、`<astrbot_tool_exchange>`、`<agy_context_data>`）统一把 `/` 转义为 `\u002f`（RFC 8259，`json.loads` 无损还原，字节预算自动计入）；发送前 `neutralize_slash_commands()` 对纯文本 text 块中命中命令的斜杠插入 U+200B（内置 13 命令 ∪ 会话 `available_commands_update` 动态名单，长度降序匹配，URL、带目录前缀的路径与闭合标签除外），始终复制 dict 不原地修改，`request.messages`/`request.hashes`/工具续轮审计不受影响。`AcpClient` 在 `active` 校验前采集 `available_commands_update`（此前会话建立期的广播被直接丢弃），按 sessionId 暂存并在绑定后提取；新建原生会话的首轮若含斜杠，最多等待 250 ms 接收命令通告，超时使用内置名单。

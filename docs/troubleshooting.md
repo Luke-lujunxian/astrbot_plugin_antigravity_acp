@@ -85,6 +85,7 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 ### 额度与统计
 
 - 额度先查 `fetched_at`、`stale`、`error.code` 及当前登录环境。登录中等待结束；暂态失败等冷却或手动刷新；认证错误走官方登录。重置倒计时只显示已采样结果。见[额度接口](api.md#官方-cli-额度)。
+- 查询失败先看插件日志中的 `AGY quota stage=...` 行：`resolve`/`version` 表示 CLI 定位或版本探测，`usage` 表示官方 `/usage` 调用；`cleanup` 告警只说明临时目录未删净，不影响已解析结果。普通 `/agy quota` 复用 60 秒成功缓存并受失败冷却约束；要绕过缓存和冷却立即重查，用管理员命令 `/agy quota refresh`（并发刷新仍合并）。
 - 「仅内存统计」核对实例身份标记、数据目录和 SQLite 文件/旁路文件的权限、类型及锁。纠正故障后重载再检查，保留统计文件。每日库故障单独呈现。活跃会话池和上下文应从新运行时建立。见[保留上限与降级](architecture.md#监控明细存储)。
 - 401/403 核对 Dashboard 登录及配置中的管理员用户名，聊天管理员和 API key 均不能替代面板身份。见[面板错误](api.md#面板错误)。
 

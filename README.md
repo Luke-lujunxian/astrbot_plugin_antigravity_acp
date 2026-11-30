@@ -11,7 +11,7 @@
 
 通过 Google 官方 `agy` 客户端内置的 ACP（Agent Client Protocol）协议，把 Antigravity 模型接入 AstrBot，作为日常对话主力。
 
-> 💡 **主分支 v0.9.3（2026-11-30）**：修复历史、工具交换与插件注入文本中的 `/learn`、`/plan` 等斜杠命令被 `agy acp` 当成真命令执行、注入指令块劫持回复甚至多轮死循环的问题（[#58](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/58) / [PR #59](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/59)）：三层 JSON 包装体把 `/` 编码为 `\u002f`，纯文本对已注册命令插入零宽字符，新增会话命令通告采集与首轮发现窗口。详见 [CHANGELOG](CHANGELOG.md#0932026-11-30)。
+> 💡 **主分支 v0.9.4（2026-11-30）**：额度查询失败现在能定位到具体阶段：CLI 版本探测按可执行文件复用、临时目录清理失败不再吞掉查询结果、失败日志带阶段/错误分类/耗时，并新增 `/agy quota refresh` 跳过缓存与失败冷却立即刷新（[#60](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/60) / [PR #61](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/61)）。详见 [CHANGELOG](CHANGELOG.md#0942026-11-30)。
 
 ---
 
@@ -123,6 +123,9 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 
 *(完整历史见 [`CHANGELOG.md`](./CHANGELOG.md))*
 
+- **v0.9.4**（2026-11-30）
+  - 额度查询失败可诊断：CLI 版本探测按可执行文件复用，临时目录清理失败不再覆盖查询结果，失败日志记录阶段、错误分类、退出码与耗时；新增 `/agy quota refresh` 跳过缓存与失败冷却立即查询（[#60](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/60) · [PR #61](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/61)）。
+  - 验证范围与未验证项见 [CHANGELOG 0.9.4](./CHANGELOG.md#0942026-11-30)。
 - **v0.9.3**（2026-11-30）
   - 修复 `agy acp` 把历史、工具交换与插件注入文本中的 `/learn`、`/plan` 等当成真命令执行、注入 `<LEARN>`/`<PLAN>` 指令块劫持回复甚至多轮死循环的问题：JSON 包装体把 `/` 转义为 `\u002f`，纯文本对已注册命令插入零宽字符，含斜杠的首轮最多等 250 ms 接收会话命令通告（[#58](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/58) · [PR #59](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/59)）。
   - 已知边界：以命令名开头的路径（如 `/plan.txt`）可能被改写；模型可能复述带零宽字符的命令。

@@ -1,6 +1,6 @@
 # 计划与历史资料状态索引
 
-基线核对于 2026-11-30，main `6c8a9e7`（含 #58 斜杠命令隔离，随 v0.9.3 发布）。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据仅适用于所述提交、环境和场景。Issue 的关闭与验收是独立状态。
+基线核对于 2026-11-30，main `937ed01`（含 #60 额度查询诊断与手动刷新，随 v0.9.4 发布）。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据仅适用于所述提交、环境和场景。Issue 的关闭与验收是独立状态。
 
 ## 近期已实现及证据范围
 
@@ -15,6 +15,7 @@
 | [#51](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/51) | 热力图悬停与月标修复、只读 `monitor/turns` 与历史调用记录面板 | PR 记载离线 Python/Node 回归与 CI 四组通过；v0.9.0 已部署 Linux Docker / AstrBot 4.29.4 实机（容器内回归 389 项通过、加载无报错），面板交互由维护者验收，`monitor/turns` 未经自动化实机调用验证。 |
 | [#52](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/52) / [#53](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/53) | 纯聊天与无工具路径改用默认 Agent + `AGENTS.md`，以及 `probe` 精简透传、未登记工具防重放与护栏/文档跟进加固 | PR #53 与跟进分支均有 Windows/Linux 离线回归（394 项，含 AstrBot 4.29.4 真实 runner 源码）及 Linux Docker / CLI `1.5.19` 实机 `probe`（`inherit`/`minimal`）、两轮会话复用、护栏拒止与 `/AstrBot/AGENTS.md` 无穿透核查。单账号精确额度倍率 A/B（沿用上游 `#1890`）、QQ/webchat 长对话与 Windows/macOS 实机未验证；CLI `1.5.19` 原生 `read_file` 保持 `unverified`。 |
 | [#58](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/58) / [#59](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/59) | 历史、工具交换与瞬态上下文的斜杠命令隔离，会话命令通告采集与首轮发现窗口 | [发行记录](../CHANGELOG.md#0932026-11-30) 记载 CI 八任务通过、合并后本地回归 408 项与 Node 47 项通过；PR 记载 `xiaoyu` 容器（AstrBot 4.29.4 / Python 3.12.13 / CLI 1.5.20）`inherit` 与 `minimal` 两模式的首轮/复用轮生成、命令通告到达与官方 CLI `steps` 复核。以命令名开头的路径改写行为在官方 CLI 中未验证；Windows/macOS 实机未验证。 |
+| [#60](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/60) / [#61](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/61) | 额度查询阶段诊断、CLI 版本探测复用、临时目录清理隔离与 `/agy quota refresh` | [发行记录](../CHANGELOG.md#0942026-11-30) 记载 CI 八任务通过、合并后本地回归 408 项与 Node 47 项通过。Windows 自定义代理现场的耗时来源、阶段日志可读性与真实 Windows/macOS 实机未验证；PR 交接明确离线与实机验证由维护者接手。 |
 
 #45 Issue 正文混合了主 runner 和子 Agent 的步数日志。原线上触发为工具交接后的执行超时，主 runner 的耗尽收尾是另一路。见[维护者的根因更正](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/45#issuecomment-7199090573)。PR #40 已关闭，文档说明随后随 #42 合入。
 
