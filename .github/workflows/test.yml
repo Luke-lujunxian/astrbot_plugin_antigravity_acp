@@ -1,8 +1,9 @@
 name: Regression tests
 
-on:
+'on':
   push:
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -35,40 +36,3 @@ jobs:
         run: node --check views/setup/app.js
       - name: Setup view interaction regressions
         run: node --test tests/setup.test.mjs
-
-  release_v093:
-    if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release: v0.9.3 neutralize slash command injection'
-    needs: [test]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - name: Package and publish v0.9.3
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          grep -Fx 'version: 0.9.3' metadata.yaml
-          grep -Fx 'PLUGIN_VERSION = "0.9.3"' agy_provider/_version.py
-          asset=astrbot_plugin_antigravity_acp_v0.9.3.zip
-          git archive --format=zip --prefix=astrbot_plugin_antigravity_acp/ -o "$asset" "$GITHUB_SHA"
-          unzip -t "$asset"
-          for f in index.html app.js style.css; do unzip -Z1 "$asset" | grep -Fx "astrbot_plugin_antigravity_acp/views/setup/$f"; done
-          if unzip -Z1 "$asset" | grep -E '/views/setup/assets/|/frontend/|/tests/|/docs/'; then exit 1; fi
-          cat > /tmp/v093-notes.md <<'NOTES'
-          ## v0.9.3 — 历史与注入文本中的斜杠命令不再劫持对话（#58 · [PR #59](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/59)）
-
-          - `agy acp` 扫描整个 session/prompt 中的斜杠命令，历史记录、工具交换记录与插件注入内容里的 `/learn`、`/plan` 等会被当成真命令执行，注入 `<LEARN>`/`<PLAN>` 指令块劫持回复甚至形成多轮死循环。
-          - 修复：三层 JSON 包装体（`<astrbot_history>`、`<astrbot_tool_exchange>`、`<agy_context_data>`）统一把 `/` 转义为 `\u002f`；发送前对纯文本中命中命令的斜杠插入 U+200B，命令集为内置 13 个 ∪ 会话 `available_commands_update` 动态名单，URL / 路径 / 闭合标签除外。
-          - `AcpClient` 按 sessionId 暂存 `available_commands_update` 并在 `new_session()` 绑定后提取；含斜杠的首轮最多等待 250 ms 接收通告，超时使用内置名单。
-          - 已知边界：以命令名开头的路径（如 `/plan.txt`）会改写，该行为未用官方 CLI 验证；模型可能复述带零宽字符的命令。
-
-          [Issue #58](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/58) · [PR #59](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/59) · 完整记录见 [CHANGELOG.md](https://github.com/sl251/astrbot_plugin_antigravity_acp/blob/v0.9.3/CHANGELOG.md)
-
-          PR #59 的 Ubuntu/Windows × Python 3.11/3.12 CI 全部通过；合并后本地 Linux 全量离线回归 408 项（391 通过 / 17 跳过）与 Node 47 项通过。`xiaoyu`（AstrBot 4.29.4 容器 / Python 3.12.13 / 官方 AGY CLI 1.5.20）实机验收：`inherit` 与 `minimal` 两种模式各完成首轮和复用轮合成文本生成，首轮发送前均收到 13 条命令通告；官方 CLI steps 复核两种模式均无 `SlashCommand` 记录或工具许可请求。未验证：真实 CLI 对以命令名开头路径的解析行为、生产部署与 Windows/macOS 实机。支持 AstrBot >=4.29.4,<4.30、Python 3.11+；无数据迁移，可回退 v0.9.2。
-          NOTES
-          printf '\nCI: %s/%s/actions/runs/%s\n\nSHA-256: %s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$(sha256sum "$asset" | cut -d' ' -f1)" >> /tmp/v093-notes.md
-          gh release create v0.9.3 "$asset" --target "$GITHUB_SHA" --title "v0.9.3" --notes-file /tmp/v093-notes.md --latest

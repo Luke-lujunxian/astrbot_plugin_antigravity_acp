@@ -15,6 +15,12 @@
 - 开工前确认基线和 `git status --short --branch`，保护已有改动。任务只改相关模块，文档专项仅改文档。若安排多 Agent 并行，使用独立分支或 worktree，并明确文件归属、接口依赖和集成顺序。
 - 使用[测试与交付规范](docs/testing.md)，分别记录离线、CI、真实 CLI、宿主和生产证据。维护者补做实机后同步验收摘要。文档专项做一致性与链接检查即可。
 
+## 发版
+
+- 维护者确认验收后，同步 `metadata.yaml`、`agy_provider/_version.py` 和 `CHANGELOG.md` 的版本，提交并推送到 `main`。等目标提交的 CI 全绿，再给该提交打 `vX.Y.Z` tag 并单独推送。
+- [发布工作流](.github/workflows/release.yml) 在 tag 上复用完整测试矩阵，校验版本与变更记录，打包并发布 GitHub Release。`vX.Y.Z-beta.1`、`vX.Y.Z-rc.1` 等作为预发布，只有正式版设为 Latest。
+- 禁止覆盖已有 Release，禁止删除、移动、重打或强推历史 tag。操作步骤、失败处理和市场兼容性见[发版流程](docs/release.md)。
+
 ## 按任务阅读
 
 | 要做什么 | 首读 |
