@@ -899,6 +899,50 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snap["cached_models"], [{"id": "gemini-test", "name": "Gemini Test"}])
         self.assertTrue(snap["providers"][0]["enabled"])
 
+    async def test_environment_and_snapshot_include_sanitized_versions_and_read_only_quota_diagnostic(self):
+        from agy_provider._version import PLUGIN_VERSION
+
+        self.service.quota.refresh = AsyncMock(side_effect=AssertionError("snapshot must not refresh quota"))
+        self.service.quota._sync()
+        self.service.quota.data = {
+            "cli_version": "1.5.18",
+            "capability": "supported",
+            "groups": [{"name": "Gemini", "models_shared": [], "buckets": []}],
+            "fetched_at": "2026-12-01T10:00:00+00:00",
+        }
+        self.service.quota.error = {"code": "TIMEOUT", "message": "raw private detail"}
+        fake_default = types.SimpleNamespace(VERSION="v4.29.4")
+        with patch.dict(sys.modules, {"astrbot.core.config.default": fake_default}):
+            snap = self.service.snapshot("admin")
+
+        self.assertEqual(snap["environment"]["plugin_version"], PLUGIN_VERSION)
+        self.assertEqual(snap["environment"]["host_version"], "4.29.4")
+        self.assertEqual(
+            snap["quota_diagnostic"],
+            {
+                "capability": "supported",
+                "cli_version": "1.5.18",
+                "fetched_at": "2026-12-01T10:00:00+00:00",
+                "stale": True,
+                "groups_count": 1,
+                "error_code": "TIMEOUT",
+            },
+        )
+        self.assertNotIn("login_env", snap["quota_diagnostic"])
+        self.assertNotIn("raw private detail", json.dumps(snap, ensure_ascii=False))
+        self.service.quota.refresh.assert_not_awaited()
+
+        # 非法或含路径的宿主版本值不得透出，统一回退 None；停用后额度诊断返回 None
+        bad_default = types.SimpleNamespace(VERSION="/private/path 4.29.4")
+        with (
+            patch.dict(sys.modules, {"astrbot.core.config.default": bad_default}),
+            patch.object(onboarding_module.importlib_metadata, "version", side_effect=Exception("missing")),
+        ):
+            self.assertIsNone(onboarding_module._host_version())
+
+        await self.service.quota.close()
+        self.assertIsNone(self.service.snapshot("admin")["quota_diagnostic"])
+
 
 if __name__ == "__main__":
     unittest.main()

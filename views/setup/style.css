@@ -49,13 +49,14 @@
   --chart-output: var(--paused);
   --chart-track: var(--track);
 
-  /* 每日用量热力图色阶（浅色主题，清晰区分无记录 / 零消耗 / 用量未知 / 4 档活跃） */
+  /* 每日用量热力图色阶（浅色主题：少→多对应浅绿→深绿，清晰区分无记录 / 零消耗 / 用量未知） */
   --hm-empty-bg: transparent;
   --hm-empty-border: rgba(27, 28, 29, 0.13);
   --hm-zero-bg: #e7edf3;
   --hm-zero-border: rgba(27, 28, 29, 0.18);
   --hm-unknown-bg: rgba(217, 119, 6, 0.20);
   --hm-unknown-border: rgba(217, 119, 6, 0.55);
+  --hm-active-border: rgba(22, 101, 52, 0.16);
   --hm-l1: #bbf7d0;
   --hm-l2: #4ade80;
   --hm-l3: #16a34a;
@@ -89,10 +90,11 @@
     --hm-zero-border: rgba(232, 234, 237, 0.24);
     --hm-unknown-bg: rgba(250, 173, 20, 0.24);
     --hm-unknown-border: rgba(250, 173, 20, 0.62);
-    --hm-l1: #14532d;
-    --hm-l2: #15803d;
-    --hm-l3: #22c55e;
-    --hm-l4: #86efac;
+    --hm-active-border: rgba(134, 239, 172, 0.20);
+    --hm-l1: #86efac;
+    --hm-l2: #22c55e;
+    --hm-l3: #16a34a;
+    --hm-l4: #15803d;
   }
 }
 
@@ -124,10 +126,11 @@
   --hm-zero-border: rgba(232, 234, 237, 0.24);
   --hm-unknown-bg: rgba(250, 173, 20, 0.24);
   --hm-unknown-border: rgba(250, 173, 20, 0.62);
-  --hm-l1: #14532d;
-  --hm-l2: #15803d;
-  --hm-l3: #22c55e;
-  --hm-l4: #86efac;
+  --hm-active-border: rgba(134, 239, 172, 0.20);
+  --hm-l1: #86efac;
+  --hm-l2: #22c55e;
+  --hm-l3: #16a34a;
+  --hm-l4: #15803d;
 }
 
 /* 手动覆盖：使用精确的官方色板，不受宿主内联令牌影响 */
@@ -159,6 +162,7 @@
   --hm-zero-border: rgba(27, 28, 29, 0.18);
   --hm-unknown-bg: rgba(217, 119, 6, 0.20);
   --hm-unknown-border: rgba(217, 119, 6, 0.55);
+  --hm-active-border: rgba(22, 101, 52, 0.16);
   --hm-l1: #bbf7d0;
   --hm-l2: #4ade80;
   --hm-l3: #16a34a;
@@ -193,10 +197,11 @@
   --hm-zero-border: rgba(232, 234, 237, 0.24);
   --hm-unknown-bg: rgba(250, 173, 20, 0.24);
   --hm-unknown-border: rgba(250, 173, 20, 0.62);
-  --hm-l1: #14532d;
-  --hm-l2: #15803d;
-  --hm-l3: #22c55e;
-  --hm-l4: #86efac;
+  --hm-active-border: rgba(134, 239, 172, 0.20);
+  --hm-l1: #86efac;
+  --hm-l2: #22c55e;
+  --hm-l3: #16a34a;
+  --hm-l4: #15803d;
 }
 
 :root {
@@ -1648,18 +1653,22 @@ h2 {
 
 .hm-cell[data-level="1"] {
   background: var(--hm-l1);
+  border-color: var(--hm-active-border);
 }
 
 .hm-cell[data-level="2"] {
   background: var(--hm-l2);
+  border-color: var(--hm-active-border);
 }
 
 .hm-cell[data-level="3"] {
   background: var(--hm-l3);
+  border-color: var(--hm-active-border);
 }
 
 .hm-cell[data-level="4"] {
   background: var(--hm-l4);
+  border-color: var(--hm-active-border);
 }
 
 .hm-cell:hover {
@@ -1737,18 +1746,22 @@ h2 {
 
 .hm-swatch[data-level="1"] {
   background: var(--hm-l1);
+  border-color: var(--hm-active-border);
 }
 
 .hm-swatch[data-level="2"] {
   background: var(--hm-l2);
+  border-color: var(--hm-active-border);
 }
 
 .hm-swatch[data-level="3"] {
   background: var(--hm-l3);
+  border-color: var(--hm-active-border);
 }
 
 .hm-swatch[data-level="4"] {
   background: var(--hm-l4);
+  border-color: var(--hm-active-border);
 }
 
 /* 工具权限 */
@@ -2132,7 +2145,8 @@ h2 {
 /* 按钮：对齐 Vuetify text / tonal / flat */
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
   color: inherit;
 }
@@ -2311,6 +2325,25 @@ select:focus {
   flex-direction: column;
   gap: 8px;
   padding: 4px 0 8px;
+}
+
+.diag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.diag-fallback {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text);
+  font: 12px/1.45 var(--font-mono);
+  resize: vertical;
 }
 
 code {
@@ -2530,7 +2563,8 @@ code {
   .tool-switch,
   .tool-switch-thumb,
   .hm-cell,
-  .hm-swatch {
+  .hm-swatch,
+  .diag-fallback {
     border: 1px solid CanvasText;
   }
 }

@@ -13,8 +13,9 @@ try { const saved = window.localStorage?.getItem(themeKey); if (["auto", "light"
 let monitorTimer, monitorPending = false, monitorReady = false, monitorSnapshot;
 
 // 进入监控页时读额度缓存，按需查询。
-let quotaSnapshot = null, quotaLoading = false, quotaRequestError = "", quotaCountdownTimer;
+let quotaSnapshot = null, quotaDiagSnapshot = null, quotaLoading = false, quotaRequestError = "", quotaCountdownTimer;
 let quotaRead, quotaPost, quotaVisitPending = true;
+let lastToastMessage = "";
 
 // 每日用量与热力图状态（GET monitor/daily/{30|90|365}）
 let dailyDays = 90, dailyMetric = "requests", dailyModel = "";
@@ -252,7 +253,9 @@ function toast(message, kind) {
   clearTimeout(toastTimer);
   const status = $("copy-status");
   status.dataset.state = kind;
-  status.textContent = message;
+  const nextMessage = message && message === lastToastMessage ? `${message}\u00A0` : message;
+  lastToastMessage = nextMessage;
+  status.textContent = nextMessage;
   toastTimer = setTimeout(() => { status.textContent = ""; }, 3000);
 }
 
@@ -269,8 +272,9 @@ function showCopyFeedback(button, copied) {
   toast(copied ? "已复制" : "已选中，请按 Ctrl+C / ⌘C 复制", copied ? "ok" : "warn");
 }
 
-async function copyText(text, button, fallbackInput = null) {
-  if (!text) return;
+async function copyText(text, button, fallbackInput = null, options = {}) {
+  if (!text) return false;
+  const {revealFallback = false} = options;
   const attempt = ++copyAttempt;
   let clipboardWrite;
   try {
@@ -298,17 +302,253 @@ async function copyText(text, button, fallbackInput = null) {
   }
 
   if (!copied && clipboardWrite) copied = await clipboardWrite;
-  if (disposed || attempt !== copyAttempt) return;
-  if (fallbackInput && fallbackInput.value !== text) return;
-  if (!copied && fallbackInput) {
+  if (disposed || attempt !== copyAttempt) return false;
+  if (fallbackInput && !revealFallback && fallbackInput.value !== text) return false;
+  if (fallbackInput && revealFallback) {
+    if (copied) {
+      fallbackInput.value = "";
+      fallbackInput.hidden = true;
+    } else {
+      fallbackInput.value = text;
+      fallbackInput.hidden = false;
+      fallbackInput.focus();
+      fallbackInput.select();
+    }
+  } else if (!copied && fallbackInput) {
     fallbackInput.focus();
     fallbackInput.select();
   }
   showCopyFeedback(button, copied);
+  return copied;
 }
 
 async function copy(input, button) {
   return copyText(input.value, button, input);
+}
+
+// 脱敏诊断报告构建：只读取当前内存状态，不触发模型生成、额度刷新或额外网络请求。
+const DIAG_SENSITIVE_RX = /(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|(?:https?|socks5h?):\/\/[^\s]+|\b(?:ya29\.[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{16,})\b|(?:^|[^A-Za-z0-9])1\/\/[0-9A-Za-z_-]{16,}|[A-Za-z]:\\[^\s]+|\/(?:Users|home|root|var|etc|opt|tmp|mnt|srv)\/[^\s]+)/i;
+
+function sanitizeDiagText(value, fallback = "未知") {
+  if (typeof value !== "string") return fallback;
+  const cleaned = value.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").trim();
+  if (!cleaned) return fallback;
+  if (DIAG_SENSITIVE_RX.test(cleaned)) return "[已脱敏]";
+  return cleaned.length > 128 ? `${cleaned.slice(0, 128)}…` : cleaned;
+}
+
+function extractQuotaDiag(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const groupsCount = Number.isInteger(raw.groups_count)
+    ? raw.groups_count
+    : Array.isArray(raw.groups) ? raw.groups.length : null;
+  const errorCode = typeof raw.error_code === "string" && raw.error_code
+    ? raw.error_code
+    : (typeof raw.error?.code === "string" && raw.error.code ? raw.error.code : null);
+  return {
+    capability: typeof raw.capability === "string" && raw.capability ? raw.capability : null,
+    cli_version: typeof raw.cli_version === "string" && raw.cli_version ? raw.cli_version : null,
+    fetched_at: typeof raw.fetched_at === "string" && raw.fetched_at ? raw.fetched_at : null,
+    stale: typeof raw.stale === "boolean" ? raw.stale : null,
+    groups_count: groupsCount,
+    error_code: errorCode,
+  };
+}
+
+function formatDiagBool(value, yes = "是", no = "否") {
+  return value === true ? yes : value === false ? no : "未知";
+}
+
+function formatDiagFallback(record) {
+  const allowed = record?.fallback_allowed;
+  const reason = typeof record?.fallback_reason === "string" && record.fallback_reason
+    ? record.fallback_reason
+    : "";
+  if (typeof allowed !== "boolean" && !reason) return "未知";
+  const allowText = allowed === true ? "允许" : allowed === false ? "禁止" : "未知";
+  return reason ? `${allowText}(${sanitizeDiagText(reason)})` : allowText;
+}
+
+function formatDiagTimestamp(value) {
+  return typeof value === "string" && value.trim() ? sanitizeDiagText(value) : "未知";
+}
+
+function buildDiagnosticReport() {
+  const data = state || {};
+  const env = data.environment && typeof data.environment === "object" ? data.environment : {};
+  const report = data.report && typeof data.report === "object" ? data.report : {};
+  const routing = (monitorSnapshot?.routing && typeof monitorSnapshot.routing === "object")
+    ? monitorSnapshot.routing
+    : (data.routing && typeof data.routing === "object" ? data.routing : null);
+  const providers = Array.isArray(data.providers) ? data.providers : [];
+  const policy = toolPolicyServer || (data.tool_policy && typeof data.tool_policy === "object" ? data.tool_policy : null);
+  const quotaDiag = quotaDiagSnapshot || extractQuotaDiag(data.quota_diagnostic);
+  const lines = [
+    "Antigravity ACP 脱敏诊断报告",
+    `生成时间: ${new Date().toISOString()}`,
+    "",
+    "[版本与平台]",
+    `插件版本: ${sanitizeDiagText(env.plugin_version)}`,
+    `AstrBot 版本: ${sanitizeDiagText(env.host_version)}`,
+    `AGY CLI 版本: ${sanitizeDiagText(report.cli_version || quotaDiag?.cli_version)}`,
+    `运行平台: ${sanitizeDiagText(env.system)} · Python ${sanitizeDiagText(env.python)} · 容器=${formatDiagBool(env.container)}`,
+  ];
+
+  const doctorStatusLabels = {passed: "通过", blocked: "未通过", checking: "检测中", pending: "待检测"};
+  const stageText = typeof report.stage === "string" && report.stage
+    ? `${sanitizeDiagText(report.stage)}${stages[report.stage] ? ` (${stages[report.stage]})` : ""}`
+    : "未知";
+  const errParts = [];
+  if (typeof report.error_code === "string" && report.error_code) errParts.push(sanitizeDiagText(report.error_code));
+  if (Number.isInteger(report.exit_code)) errParts.push(`退出码=${report.exit_code}`);
+  const caps = report.advertised_capabilities && typeof report.advertised_capabilities === "object"
+    ? report.advertised_capabilities
+    : null;
+  const capText = caps
+    ? `MCP(http=${Boolean(caps.mcpCapabilities?.http)}, sse=${Boolean(caps.mcpCapabilities?.sse)}) · 模态(img=${Boolean(caps.promptCapabilities?.image)}, audio=${Boolean(caps.promptCapabilities?.audio)})`
+    : "未知";
+
+  lines.push(
+    "",
+    "[环境自检]",
+    `自检状态: ${doctorStatusLabels[report.status] || sanitizeDiagText(report.status)} · 阶段: ${stageText}`,
+    `错误码: ${errParts.length ? errParts.join(" · ") : "无"}${data.action_error ? ` · 最近操作错误=${sanitizeDiagText(data.action_error)}` : ""}`,
+    `可用模型数: ${Number.isInteger(report.model_count) ? report.model_count : "未知"}`,
+    `代理模式: ${sanitizeDiagText(report.proxy_mode)} · 认证桥接: ${formatDiagBool(report.auth_bridge, "开启", "关闭")}`,
+    `组件模式: ${sanitizeDiagText(report.customizations_mode)} · 精简状态: ${sanitizeDiagText(report.minimal_tools_status)}`,
+    `工具桥: ${sanitizeDiagText(report.tool_bridge_transport)} · 进程托管: ${sanitizeDiagText(report.process_supervision)}`,
+    `ACP 能力声明: ${capText} · 内置读文件验证=${formatDiagBool(report.verified_read)}`,
+    `插件范围告警: ${typeof data.command_scope_warning === "string" && data.command_scope_warning.trim() ? "存在（默认配置未包含本插件）" : "无"}`,
+  );
+
+  lines.push(
+    "",
+    "[模型与工具策略]",
+    `全局策略: 思考=${sanitizeDiagText(data.global_effort)} · 工具总闸=${formatDiagBool(data.global_enable_tools, "开启", "关闭")} · 识图=${formatDiagBool(data.global_enable_images, "开启", "关闭")}`,
+  );
+  if (policy && Array.isArray(policy.tools)) {
+    const notableTools = policy.tools
+      .filter(t => t && (t.id === "read_file" || t.id === "search_web" || isToolEditable(t) || isToolReloadRequired(t, policy)))
+      .map(t => `${sanitizeDiagText(t.id)}=${sanitizeDiagText(t.policy)}(cap=${sanitizeDiagText(t.capability)}, eff=${formatDiagBool(t.effective)})`);
+    lines.push(
+      `内置工具策略: ${notableTools.length ? notableTools.join(" · ") : "默认拒绝"} · 待重载=${formatDiagBool(policy.reload_required)}`,
+    );
+  } else {
+    lines.push("内置工具策略: 未知");
+  }
+  lines.push(`已配置实例 (${providers.length}):`);
+  if (!providers.length) {
+    lines.push("- 无");
+  } else {
+    providers.forEach((p) => {
+      const cfgErrors = Array.isArray(p.config_errors) && p.config_errors.length
+        ? ` · errors=${p.config_errors.map(e => sanitizeDiagText(e)).join(",")}`
+        : "";
+      lines.push(
+        `- ${sanitizeDiagText(p.id)} | model=${sanitizeDiagText(p.model)} | effort=${sanitizeDiagText(p.thought_level)} | mode=${sanitizeDiagText(p.tools_mode)} | enabled=${formatDiagBool(p.enabled)} | default=${formatDiagBool(p.is_default)} | drifted=${formatDiagBool(p.config_drifted)} | runtime=${formatDiagBool(p.runtime_active, "active", "inactive")}${cfgErrors}`,
+      );
+    });
+  }
+
+  lines.push("", "[实际路由]");
+  if (!routing) {
+    lines.push("路由状态: 未知");
+  } else {
+    const fallbacks = Array.isArray(routing.explicit_fallback_ids)
+      ? (routing.explicit_fallback_ids.length ? routing.explicit_fallback_ids.map(id => sanitizeDiagText(id)).join(", ") : "无")
+      : "未知";
+    const overrides = Number.isInteger(routing.non_default_profile_overrides)
+      ? routing.non_default_profile_overrides
+      : "未知";
+    lines.push(
+      `配置主模型: ${sanitizeDiagText(routing.configured_primary_id)}`,
+      `实际解析主模型: ${sanitizeDiagText(routing.resolved_primary_id)} (reason=${sanitizeDiagText(routing.resolution_reason)})`,
+      `最近服务观测: ${sanitizeDiagText(routing.last_observed_provider_id)} @ ${formatDiagTimestamp(routing.last_observed_at)}`,
+      `显式备用模型: ${fallbacks} · 独立 Profile 覆盖: ${overrides}`,
+    );
+  }
+
+  lines.push("", "[运行监控（近 24 小时）]");
+  if (!monitorSnapshot || !Array.isArray(monitorSnapshot.instances)) {
+    lines.push("运行监控快照: 未知（尚未加载）");
+  } else {
+    lines.push(`快照时间: ${formatDiagTimestamp(monitorSnapshot.sampled_at)}`);
+    if (!monitorSnapshot.instances.length) {
+      lines.push("- 无实例快照");
+    } else {
+      monitorSnapshot.instances.forEach((inst) => {
+        const pool = inst.pool && typeof inst.pool === "object" ? inst.pool : null;
+        const summary = inst.summary && typeof inst.summary === "object" ? inst.summary : null;
+        const poolText = pool
+          ? `会话=${monitorCount(pool.active_sessions)}/${monitorCount(pool.max_sessions)} · 进程=${monitorCount(pool.live_processes)} · 续轮=${monitorCount(pool.active_tool_turns)}`
+          : "会话池=未知";
+        lines.push(
+          `- ${sanitizeDiagText(inst.provider_id)} | model=${sanitizeDiagText(inst.model)} | mode=${sanitizeDiagText(inst.effective_mode)} | runtime=${sanitizeDiagText(inst.runtime_state)} | storage=${sanitizeDiagText(inst.history_storage)} | ${poolText}`,
+        );
+        if (summary) {
+          const rebuilds = Array.isArray(summary.rebuild_reasons) && summary.rebuild_reasons.length
+            ? summary.rebuild_reasons.map(([reason, count]) => `${sanitizeDiagText(reason)}×${Number.isFinite(count) ? count : "未知"}`).join(", ")
+            : "无";
+          lines.push(
+            `  统计: 总轮次=${monitorCount(summary.total_turns)} (发往上游=${monitorCount(summary.request_sent_turns)}, 成功=${monitorCount(summary.success_turns)}, 失败=${monitorCount(summary.failed_turns)}) · 复用率=${monitorPercent(summary.reuse_rate)} · 缓存占比=${monitorPercent(summary.cache_token_ratio)} · 用量未知=${monitorCount(summary.unavailable_usage_turns)}`,
+            `  会话重建原因: ${rebuilds}`,
+          );
+        }
+        const recent = Array.isArray(inst.recent_turns) ? inst.recent_turns : [];
+        const abnormal = recent.filter(t => t && t.status !== "ok").slice(0, 5);
+        if (abnormal.length) {
+          lines.push("  近期异常轮次:");
+          abnormal.forEach((turn) => {
+            const rebuildList = Array.isArray(turn.rebuild_reasons) && turn.rebuild_reasons.length
+              ? turn.rebuild_reasons.map(r => sanitizeDiagText(r)).join(",")
+              : "无";
+            lines.push(
+              `  * ${formatDiagTimestamp(turn.recorded_at)} | status=${sanitizeDiagText(turn.status)} | code=${sanitizeDiagText(turn.error_code, "无")} | elapsed=${Number.isFinite(turn.elapsed_ms) ? `${Math.round(turn.elapsed_ms)}ms` : "未知"} | stop=${sanitizeDiagText(turn.stop_reason)} | fallback=${formatDiagFallback(turn)} | tool_handoff=${formatDiagBool(turn.tool_handed_off)} | rebuild=${rebuildList}${turn.historical ? " | historical" : ""}`,
+            );
+          });
+        }
+      });
+    }
+  }
+
+  lines.push("", "[持久失败记录（近 7 天）]");
+  if (!monitorSnapshot) {
+    lines.push("失败记录状态: 未知（监控尚未加载）");
+  } else {
+    const retention = monitorSnapshot.failure_retention && typeof monitorSnapshot.failure_retention === "object"
+      ? monitorSnapshot.failure_retention
+      : null;
+    lines.push(`存储状态: ${sanitizeDiagText(retention?.storage_state)}`);
+    const events = Array.isArray(monitorSnapshot.failure_events) ? monitorSnapshot.failure_events.slice(0, 5) : [];
+    if (!events.length) {
+      lines.push("- 无");
+    } else {
+      events.forEach((ev) => {
+        lines.push(
+          `- ${formatDiagTimestamp(ev.recorded_at)} | status=${sanitizeDiagText(ev.status)} | code=${sanitizeDiagText(ev.error_code)} | mode=${sanitizeDiagText(ev.mode)} | elapsed=${Number.isFinite(ev.elapsed_ms) ? `${Math.round(ev.elapsed_ms)}ms` : "未知"} | attempt=${Number.isInteger(ev.attempt) ? ev.attempt : "未知"} | stop=${sanitizeDiagText(ev.stop_reason)} | fallback=${formatDiagFallback(ev)} | tool_handoff=${formatDiagBool(ev.tool_handed_off)} | perm_denials=${Number.isInteger(ev.permission_denial_count) ? ev.permission_denial_count : "未知"}`,
+        );
+      });
+    }
+  }
+
+  lines.push("", "[额度查询诊断（仅缓存）]");
+  if (!quotaDiag) {
+    lines.push("额度诊断: 未知");
+  } else {
+    lines.push(
+      `能力状态: ${sanitizeDiagText(quotaDiag.capability)} · CLI 版本: ${sanitizeDiagText(quotaDiag.cli_version)}`,
+      `缓存采样: ${quotaDiag.fetched_at ? formatDiagTimestamp(quotaDiag.fetched_at) : "未查询"} · 过期=${formatDiagBool(quotaDiag.stale)} · 额度组数=${Number.isInteger(quotaDiag.groups_count) ? quotaDiag.groups_count : "未知"}`,
+      `错误码: ${quotaDiag.error_code ? sanitizeDiagText(quotaDiag.error_code) : "无"}`,
+    );
+  }
+
+  return lines.join("\n");
+}
+
+async function copyDiagnostics() {
+  if (disposed || !state) return false;
+  const text = buildDiagnosticReport();
+  return copyText(text, $("copy-diagnostics"), $("diag-report-fallback"), {revealFallback: true});
 }
 
 function openAuthorization() {
@@ -1556,6 +1796,7 @@ function renderQuota(nextData) {
       throw new Error("quota schema");
     }
     quotaSnapshot = nextData;
+    quotaDiagSnapshot = extractQuotaDiag(nextData);
     quotaRequestError = "";
   }
 
@@ -2925,7 +3166,11 @@ function render(data) {
     if (quotaPost) quotaPost.cancelled = true;
     quotaLoading = false;
     quotaSnapshot = null;
+    quotaDiagSnapshot = null;
     quotaRequestError = "";
+  }
+  if (data.quota_diagnostic && typeof data.quota_diagnostic === "object") {
+    quotaDiagSnapshot = extractQuotaDiag(data.quota_diagnostic);
   }
   renderQuota();
   const busy = pending || data.busy || activeLogin(login);
@@ -2985,6 +3230,7 @@ function render(data) {
       : data.hint;
   $("check").textContent = data.busy ? "检测中…" : "重新检测";
   $("check").disabled = busy;
+  $("copy-diagnostics").disabled = false;
   if (r.error_code !== previousInstallError && ["NOT_INSTALLED", "COMMAND_NOT_FOUND", "STARTUP_EXIT", "CLI_WRAPPER"].includes(r.error_code)) $("install-details").open = true;
   previousInstallError = r.error_code;
 
@@ -3208,6 +3454,7 @@ $("open-auth").onclick = openAuthorization;
 $("copy-auth").onclick = () => copy($("auth-url"), $("copy-auth"));
 $("copy-install").onclick = () => copy($("install-url"), $("copy-install"));
 $("copy-command").onclick = () => copy($("install-command"), $("copy-command"));
+$("copy-diagnostics").onclick = copyDiagnostics;
 $("code-form").onsubmit = async event => {
   event.preventDefault();
   const code = $("auth-code").value; $("auth-code").value = "";
@@ -3325,6 +3572,7 @@ window.addEventListener("pagehide", (event = {}) => {
   disposed = true;
   monitorSnapshot = undefined;
   quotaSnapshot = null;
+  quotaDiagSnapshot = null;
   dailyData = null;
   turnHistoryData = null;
   turnHistoryExpandedRows.clear();
@@ -3332,6 +3580,8 @@ window.addEventListener("pagehide", (event = {}) => {
   toolPolicyDraft = {};
   $("auth-code").value = "";
   $("auth-url").value = "";
+  $("diag-report-fallback").value = "";
+  $("diag-report-fallback").hidden = true;
   state = null;
 });
 window.addEventListener("pageshow", event => {
