@@ -2,7 +2,7 @@
   <img src="logo.png" width="160" alt="AstrBot Antigravity ACP" />
 </p>
 
-# AstrBot Antigravity ACP (`astrbot_plugin_antigravity_acp`)
+# AstrBot Antigravity ACP 
 
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Docker-blue)
 ![Python](https://img.shields.io/badge/Python-3.11+-blue)
