@@ -19,6 +19,8 @@
 
 GET `setup/status` 返回 `cached_models`、`efforts_by_model`、`providers`、`routing`、`busy`、`operation`、`report`、`result` 和 `action_error` 等。切换下拉模型使用缓存，显式刷新目录走 `setup/check`，暂态失败保留已发现的目录。后台操作先返回快照，轮询至 `busy=false` 并检查结果。新建若保存成功但切默认失败，`result.provider_id` 仍保留，`default_selected=false` 和 `action_error` 表示部分成功。
 
+`quota_diagnostic` 是现有额度缓存的摘要。服务端采样会核对本地登录环境和令牌文件元数据，登录环境变化时使旧缓存失效；不读取令牌内容、不启动 CLI、不刷新额度。面板复制报告只使用已收到的快照，不发起请求。
+
 | POST（均带 `csrf`） | 参数与行为 |
 | --- | --- |
 | `setup/check` | 可选 `model`。无生成启动、握手及目录检查。 |

@@ -1,21 +1,23 @@
 const $ = (id) => document.getElementById(id);
 const bridge = window.AstrBotPluginView;
 const SVG_NS = "http://www.w3.org/2000/svg";
-let state, pending = false, disposed = false, timer, copyTimer, revision = 0;
+let state, pending = false, disposed = false, timer, revision = 0;
 let cachedModels = [], cachedEffortsByModel = {}, modelSignature = "", effortSignature = "", providerSignature = "";
 let themeMode = "auto", nextManualTheme = "dark", activeTab = "monitor";
 let editingProviderId = null, formModalOpen = false, impactContext = null, commandsModalOpen = false;
 let previousInstallError, monitorSignature, copyAttempt = 0, toastTimer, pollFailures = 0, pollPending = false, suspended = false, refreshEpoch = 0;
 const bannerErrors = {action: "", poll: ""};
-const buttonFeedback = new WeakMap(), listSignatures = new WeakMap();
+const buttonFeedback = new Map(), listSignatures = new WeakMap();
 const themeKey = "agy-acp.setup.theme";
 try { const saved = window.localStorage?.getItem(themeKey); if (["auto", "light", "dark"].includes(saved)) themeMode = saved; } catch {}
 let monitorTimer, monitorPending = false, monitorReady = false, monitorSnapshot;
 
 // 进入监控页时读额度缓存，按需查询。
 let quotaSnapshot = null, quotaDiagSnapshot = null, quotaLoading = false, quotaRequestError = "", quotaCountdownTimer;
+let quotaDiagRequest = 0, quotaDiagAccepted = 0;
 let quotaRead, quotaPost, quotaVisitPending = true;
 let lastToastMessage = "";
+let diagnosticCopy;
 
 // 每日用量与热力图状态（GET monitor/daily/{30|90|365}）
 let dailyDays = 90, dailyMetric = "requests", dailyModel = "";
@@ -259,31 +261,24 @@ function toast(message, kind) {
   toastTimer = setTimeout(() => { status.textContent = ""; }, 3000);
 }
 
-function showCopyFeedback(button, copied) {
+function showCopyFeedback(button, copied, selected) {
   const previous = buttonFeedback.get(button);
   const label = previous?.label ?? button.textContent;
   clearTimeout(previous?.timer);
-  button.textContent = copied ? "已复制 ✓" : "请手动复制";
+  button.textContent = copied ? "已复制 ✓" : selected ? "请手动复制" : "复制失败";
   const t = setTimeout(() => {
     button.textContent = label;
     buttonFeedback.delete(button);
   }, 2000);
   buttonFeedback.set(button, {label, timer: t});
-  toast(copied ? "已复制" : "已选中，请按 Ctrl+C / ⌘C 复制", copied ? "ok" : "warn");
+  toast(copied ? "已复制" : selected ? "已选中，请按 Ctrl+C / ⌘C 复制" : "复制失败，请重试", copied ? "ok" : "warn");
 }
 
 async function copyText(text, button, fallbackInput = null, options = {}) {
-  if (!text) return false;
+  if (!text || disposed || suspended) return false;
   const {revealFallback = false} = options;
   const attempt = ++copyAttempt;
-  let clipboardWrite;
-  try {
-    if (navigator.clipboard?.writeText) {
-      clipboardWrite = Promise.resolve(navigator.clipboard.writeText(text)).then(() => true, () => false);
-    }
-  } catch { /* 访问或调用 Clipboard API 时也可能同步抛错。 */ }
-
-  // 等待 Clipboard Promise 会错过用户手势，须在本次点击中完成同步兜底。
+  // 在同一次用户手势内尝试两种方式；同步复制成功后无需再写一次剪贴板。
   const field = document.createElement("textarea");
   let copied = false;
   try {
@@ -301,24 +296,26 @@ async function copyText(text, button, fallbackInput = null, options = {}) {
     button?.focus?.({preventScroll: true});
   }
 
-  if (!copied && clipboardWrite) copied = await clipboardWrite;
+  if (!copied) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch { /* 浏览器也可能拒绝异步复制。 */ }
+  }
   if (disposed || attempt !== copyAttempt) return false;
   if (fallbackInput && !revealFallback && fallbackInput.value !== text) return false;
   if (fallbackInput && revealFallback) {
-    if (copied) {
-      fallbackInput.value = "";
-      fallbackInput.hidden = true;
-    } else {
-      fallbackInput.value = text;
-      fallbackInput.hidden = false;
-      fallbackInput.focus();
-      fallbackInput.select();
-    }
-  } else if (!copied && fallbackInput) {
+    fallbackInput.value = copied ? "" : text;
+    fallbackInput.hidden = copied;
+  }
+  const selected = !copied && Boolean(fallbackInput);
+  if (selected) {
     fallbackInput.focus();
     fallbackInput.select();
   }
-  showCopyFeedback(button, copied);
+  showCopyFeedback(button, copied, selected);
   return copied;
 }
 
@@ -326,33 +323,85 @@ async function copy(input, button) {
   return copyText(input.value, button, input);
 }
 
-// 脱敏诊断报告构建：只读取当前内存状态，不触发模型生成、额度刷新或额外网络请求。
-const DIAG_SENSITIVE_RX = /(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|(?:https?|socks5h?):\/\/[^\s]+|\b(?:ya29\.[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{16,})\b|(?:^|[^A-Za-z0-9])1\/\/[0-9A-Za-z_-]{16,}|[A-Za-z]:\\[^\s]+|\/(?:Users|home|root|var|etc|opt|tmp|mnt|srv)\/[^\s]+)/i;
+// 复制只使用面板已收到的快照。所有导出的字段必须是枚举、限定格式或数值。
+const diagErrorCodes = new Set(`
+  AUTH AUTH_BRIDGE BACKPRESSURE BUSY CANCELLED CLOSED CONFIG EMPTY IMAGE_CAPABILITY
+  INPUT INPUT_LIMIT LAUNCH LOGIN_EXPIRED LOGIN_URL MODEL NOT_INSTALLED NO_MODELS
+  OUTPUT_LIMIT PERMISSION PROTOCOL RATE_LIMIT QUOTA STARTUP_EXIT STOP TIMEOUT
+  TOOLS_DISABLED TOOL_ARGUMENTS TOOL_BUDGET TOOL_CANCELLED TOOL_CHOICE
+  TOOL_CONCURRENCY TOOL_CONTEXT TOOL_DUPLICATE TOOL_HISTORY TOOL_ID TOOL_PERMISSION
+  TOOL_PROTOCOL TOOL_RESULT TOOL_RESULT_LIMIT TOOL_SCHEMA TOOL_SESSION TOOL_STALE
+  TOOL_TERMINATED TOOL_TIMEOUT TOOL_UNKNOWN TRANSPORT UNSUPPORTED UPSTREAM
+  CLI_WRAPPER COMMAND_NOT_FOUND PROXY_AUTH PROXY NETWORK TLS IMAGE IMAGE_BYTES IMAGE_COUNT
+  IMAGE_DOWNLOAD IMAGE_EOI IMAGE_FORMAT IMAGE_MIME IMAGE_PATH IMAGE_PIXELS IMAGE_SSRF
+  IMAGE_TIMEOUT IMAGE_URL IMAGES_DISABLED HOST ROUTE_MISMATCH REFERENCE_BLOCKED
+  LOCAL UNKNOWN ENV_CHANGED QUOTA_FORMAT QUOTA_FAILED
+`.trim().split(/\s+/));
+const diagConfigErrors = ["INVALID_THOUGHT_LEVEL", "INVALID_TOOLS_MODE", "UNSUPPORTED_AUDIO_MODALITY",
+  "MODALITIES_DRIFT", "MISSING_SOURCE", "RUNTIME_CONFIG_DRIFT"];
+const diagTurnFailures = ["error", "cancelled", "short_circuited"];
+const diagVersionPattern = /^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(?:(?:a|b|rc|[-.]?(?:alpha|beta|dev|post|rc))\.?[0-9]{1,4})?$/;
+// 只保留已知的公开 Gemini 型号结构；目录也可能返回不透明 ID 或自定义别名。
+const diagModelPattern = /^(?:models\/)?gemini-[0-9]{1,2}(?:\.[0-9]{1,2})?-(?:flash(?:-lite)?|pro|hydrogen|neon)(?:-(?:low|medium|high|xhigh|preview|exp|latest))?$/;
+const diagUnknown = "未知";
+const diagChoice = (value, allowed) => allowed.includes(value) ? value : diagUnknown;
+const diagKey = (value, labels) => typeof value === "string" && Object.hasOwn(labels, value) ? value : diagUnknown;
+const diagPattern = (value, pattern) => typeof value === "string" && pattern.exec(value)?.[0] === value;
+const diagVersion = value => diagPattern(value, diagVersionPattern) ? value : diagUnknown;
+const diagModel = value => diagPattern(value, diagModelPattern) ? value : value ? "[已脱敏]" : diagUnknown;
+const diagError = value => diagErrorCodes.has(value) ? value : diagUnknown;
+const diagCount = value => Number.isSafeInteger(value) && value >= 0 ? value : diagUnknown;
+const diagElapsed = value => diagCount(value) === diagUnknown ? diagUnknown : `${value}ms`;
+const diagRatio = value => Number.isFinite(value) && value >= 0 && value <= 1 ? monitorPercent(value) : diagUnknown;
+const diagList = (values, format) => Array.isArray(values) ? values.map(format).join(", ") || "无" : diagUnknown;
 
-function sanitizeDiagText(value, fallback = "未知") {
-  if (typeof value !== "string") return fallback;
-  const cleaned = value.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").trim();
-  if (!cleaned) return fallback;
-  if (DIAG_SENSITIVE_RX.test(cleaned)) return "[已脱敏]";
-  return cleaned.length > 128 ? `${cleaned.slice(0, 128)}…` : cleaned;
+function diagTimestamp(value) {
+  const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$/;
+  if (!diagPattern(value, iso)) return null;
+  const date = new Date(value);
+  // Date 会把部分非法日期进位；不能把它们当作有效观测时间。
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 19) === value.slice(0, 19) ? date : null;
+}
+
+function latestServiceObservation(config, monitor) {
+  const key = routing => {
+    const stamp = routing?.last_observed_at;
+    if (typeof routing?.last_observed_provider_id !== "string" || !routing.last_observed_provider_id || !diagTimestamp(stamp)) return "";
+    // Python's UTC timestamps can carry microseconds, which Date truncates.
+    return stamp.replace(/(?:\.(\d+))?(?:Z|\+00:00)$/, (_, fraction = "") => `.${fraction.padEnd(6, "0")}`);
+  };
+  const configKey = key(config), monitorKey = key(monitor);
+  return monitorKey > configKey ? monitor : configKey ? config : null;
+}
+
+function panelRouting(monitor = monitorSnapshot?.routing) {
+  const config = state?.routing ?? monitor;
+  const observed = latestServiceObservation(config, monitor);
+  return observed ? {...config, last_observed_provider_id: observed.last_observed_provider_id,
+    last_observed_at: observed.last_observed_at} : config;
 }
 
 function extractQuotaDiag(raw) {
   if (!raw || typeof raw !== "object") return null;
-  const groupsCount = Number.isInteger(raw.groups_count)
-    ? raw.groups_count
-    : Array.isArray(raw.groups) ? raw.groups.length : null;
-  const errorCode = typeof raw.error_code === "string" && raw.error_code
-    ? raw.error_code
-    : (typeof raw.error?.code === "string" && raw.error.code ? raw.error.code : null);
+  const fetched = diagTimestamp(raw.fetched_at);
+  const error = Object.hasOwn(raw, "error_code") ? raw.error_code : raw.error === null ? null : raw.error?.code;
+  const capability = diagChoice(raw.capability, ["supported", "unsupported"]);
+  const knownError = diagErrorCodes.has(error);
+  const noResult = raw.fetched_at === null && (knownError || (error === null && raw.capability === "unknown"));
   return {
-    capability: typeof raw.capability === "string" && raw.capability ? raw.capability : null,
-    cli_version: typeof raw.cli_version === "string" && raw.cli_version ? raw.cli_version : null,
-    fetched_at: typeof raw.fetched_at === "string" && raw.fetched_at ? raw.fetched_at : null,
-    stale: typeof raw.stale === "boolean" ? raw.stale : null,
-    groups_count: groupsCount,
-    error_code: errorCode,
+    capability,
+    cli_version: diagVersion(raw.cli_version),
+    fetched_at: fetched?.toISOString() ?? (noResult ? "无成功查询记录" : diagUnknown),
+    stale: fetched || knownError ? formatDiagBool(raw.stale) : diagUnknown,
+    groups_count: fetched ? diagCount(raw.groups_count ?? (Array.isArray(raw.groups) ? raw.groups.length : null)) : diagUnknown,
+    error_code: error === null && fetched ? "无" : diagError(error),
   };
+}
+
+function acceptQuotaDiagnostic(raw, request) {
+  if (request <= quotaDiagAccepted) return;
+  quotaDiagAccepted = request;
+  quotaDiagSnapshot = extractQuotaDiag(raw);
 }
 
 function formatDiagBool(value, yes = "是", no = "否") {
@@ -360,150 +409,162 @@ function formatDiagBool(value, yes = "是", no = "否") {
 }
 
 function formatDiagFallback(record) {
-  const allowed = record?.fallback_allowed;
-  const reason = typeof record?.fallback_reason === "string" && record.fallback_reason
-    ? record.fallback_reason
-    : "";
-  if (typeof allowed !== "boolean" && !reason) return "未知";
-  const allowText = allowed === true ? "允许" : allowed === false ? "禁止" : "未知";
-  return reason ? `${allowText}(${sanitizeDiagText(reason)})` : allowText;
+  const reason = diagKey(record?.fallback_reason, fallbackReasonLabels);
+  const allowed = formatDiagBool(record?.fallback_allowed, "允许", "禁止");
+  return reason === diagUnknown ? allowed : `${allowed}(${reason})`;
 }
 
-function formatDiagTimestamp(value) {
-  return typeof value === "string" && value.trim() ? sanitizeDiagText(value) : "未知";
+function formatDiagCapabilities(caps) {
+  const format = value => formatDiagBool(value, "true", "false");
+  const mcp = caps?.mcpCapabilities, prompt = caps?.promptCapabilities;
+  return `MCP(http=${format(mcp?.http)}, sse=${format(mcp?.sse)}) · 模态(img=${format(prompt?.image)}, audio=${format(prompt?.audio)})`;
 }
 
 function buildDiagnosticReport() {
   const data = state || {};
   const env = data.environment && typeof data.environment === "object" ? data.environment : {};
   const report = data.report && typeof data.report === "object" ? data.report : {};
-  const routing = (monitorSnapshot?.routing && typeof monitorSnapshot.routing === "object")
-    ? monitorSnapshot.routing
-    : (data.routing && typeof data.routing === "object" ? data.routing : null);
+  const routing = data.routing;
+  const observed = latestServiceObservation(routing, monitorSnapshot?.routing);
+  const policy = toolPolicyServer || data.tool_policy;
+  const quotaDiag = quotaDiagSnapshot;
+  const ids = new Map(), tags = new Map();
+  const monitorIds = new Map();
+  const monitorRows = Array.isArray(monitorSnapshot?.instances) ? monitorSnapshot.instances : null;
   const providers = Array.isArray(data.providers) ? data.providers : [];
-  const policy = toolPolicyServer || (data.tool_policy && typeof data.tool_policy === "object" ? data.tool_policy : null);
-  const quotaDiag = quotaDiagSnapshot || extractQuotaDiag(data.quota_diagnostic);
+  const fallbacks = Array.isArray(routing?.explicit_fallback_ids) ? routing.explicit_fallback_ids : [];
+  for (const id of [...providers.map(p => p?.id), routing?.configured_primary_id, routing?.resolved_primary_id, ...fallbacks]) {
+    if (typeof id !== "string") continue;
+    // The monitoring API bounds provider_id to 256 Unicode code points.
+    const prefix = [...id].slice(0, 256).join("");
+    monitorIds.set(prefix, monitorIds.has(prefix) && monitorIds.get(prefix) !== id ? null : id);
+  }
+  const seenMonitorIds = new Set();
+  for (const row of monitorRows ?? []) {
+    const id = row?.provider_id;
+    if (!id || typeof id !== "string") continue;
+    if (seenMonitorIds.has(id)) monitorIds.set(id, null);
+    seenMonitorIds.add(id);
+  }
+  const monitorId = id => monitorIds.has(id) ? monitorIds.get(id) : id;
+  let instanceCount = 0;
+  const instance = (id, tag = null) => {
+    const hasId = typeof id === "string" && id.length > 0;
+    const hasTag = diagPattern(tag, /^[0-9a-f]{32}$/);
+    if (!hasId && !hasTag) return diagUnknown;
+    const label = ids.get(id) || tags.get(tag) || `实例 #${++instanceCount}`;
+    if (hasId) ids.set(id, label);
+    if (hasTag) tags.set(tag, label);
+    return label;
+  };
+  const timestamp = value => diagTimestamp(value) ? value.replace(/\+00:00$/, "Z") : diagUnknown;
   const lines = [
     "Antigravity ACP 脱敏诊断报告",
     `生成时间: ${new Date().toISOString()}`,
     "",
     "[版本与平台]",
-    `插件版本: ${sanitizeDiagText(env.plugin_version)}`,
-    `AstrBot 版本: ${sanitizeDiagText(env.host_version)}`,
-    `AGY CLI 版本: ${sanitizeDiagText(report.cli_version || quotaDiag?.cli_version)}`,
-    `运行平台: ${sanitizeDiagText(env.system)} · Python ${sanitizeDiagText(env.python)} · 容器=${formatDiagBool(env.container)}`,
+    `插件版本: ${diagVersion(env.plugin_version)}`,
+    `AstrBot 版本: ${diagVersion(env.host_version)}`,
+    `AGY CLI 版本（自检）: ${report.cli_version === "unrecognized" ? "无法识别" : diagVersion(report.cli_version)}`,
+    `运行平台: ${diagChoice(env.system, ["Linux", "Windows", "Darwin", "FreeBSD", "OpenBSD", "NetBSD"])} · Python ${diagVersion(env.python)} · 容器=${formatDiagBool(env.container)}`,
   ];
 
   const doctorStatusLabels = {passed: "通过", blocked: "未通过", checking: "检测中", pending: "待检测"};
-  const stageText = typeof report.stage === "string" && report.stage
-    ? `${sanitizeDiagText(report.stage)}${stages[report.stage] ? ` (${stages[report.stage]})` : ""}`
-    : "未知";
-  const errParts = [];
-  if (typeof report.error_code === "string" && report.error_code) errParts.push(sanitizeDiagText(report.error_code));
-  if (Number.isInteger(report.exit_code)) errParts.push(`退出码=${report.exit_code}`);
-  const caps = report.advertised_capabilities && typeof report.advertised_capabilities === "object"
-    ? report.advertised_capabilities
-    : null;
-  const capText = caps
-    ? `MCP(http=${Boolean(caps.mcpCapabilities?.http)}, sse=${Boolean(caps.mcpCapabilities?.sse)}) · 模态(img=${Boolean(caps.promptCapabilities?.image)}, audio=${Boolean(caps.promptCapabilities?.audio)})`
-    : "未知";
+  const stage = diagKey(report.stage, stages);
+  const stageText = stage === diagUnknown ? diagChoice(report.stage, ["configuration", "interrupted"]) : `${stage} (${stages[stage]})`;
+  const doctorError = report.status === "pending" ? "未执行" : report.status === "checking" ? "检测中"
+    : report.status === "passed" && report.error_code == null ? "无" : diagError(report.error_code);
 
   lines.push(
     "",
     "[环境自检]",
-    `自检状态: ${doctorStatusLabels[report.status] || sanitizeDiagText(report.status)} · 阶段: ${stageText}`,
-    `错误码: ${errParts.length ? errParts.join(" · ") : "无"}${data.action_error ? ` · 最近操作错误=${sanitizeDiagText(data.action_error)}` : ""}`,
-    `可用模型数: ${Number.isInteger(report.model_count) ? report.model_count : "未知"}`,
-    `代理模式: ${sanitizeDiagText(report.proxy_mode)} · 认证桥接: ${formatDiagBool(report.auth_bridge, "开启", "关闭")}`,
-    `组件模式: ${sanitizeDiagText(report.customizations_mode)} · 精简状态: ${sanitizeDiagText(report.minimal_tools_status)}`,
-    `工具桥: ${sanitizeDiagText(report.tool_bridge_transport)} · 进程托管: ${sanitizeDiagText(report.process_supervision)}`,
-    `ACP 能力声明: ${capText} · 内置读文件验证=${formatDiagBool(report.verified_read)}`,
-    `插件范围告警: ${typeof data.command_scope_warning === "string" && data.command_scope_warning.trim() ? "存在（默认配置未包含本插件）" : "无"}`,
+    `自检状态: ${doctorStatusLabels[diagKey(report.status, doctorStatusLabels)] ?? diagUnknown} · 阶段: ${stageText}`,
+    `错误码: ${doctorError} · 退出码=${Number.isSafeInteger(report.exit_code) ? report.exit_code : diagUnknown}${data.action_error ? ` · 最近操作错误=${diagError(data.action_error)}` : ""}`,
+    `可用模型数: ${diagCount(report.model_count)}`,
+    `代理模式: ${diagChoice(report.proxy_mode, ["inherit", "custom", "direct"])} · 认证桥接: ${formatDiagBool(report.auth_bridge, "开启", "关闭")}`,
+    `组件模式: ${diagChoice(report.customizations_mode, ["inherit", "minimal"])} · 精简状态: ${diagKey(report.minimal_tools_status, minimalToolsLabels)}`,
+    `工具桥: ${diagKey(report.tool_bridge_transport, transportLabels)} · 进程托管: ${diagKey(report.process_supervision, supervisionLabels)}`,
+    `ACP 能力声明: ${formatDiagCapabilities(report.advertised_capabilities)} · 内置读文件验证=${formatDiagBool(report.verified_read)}`,
+    `插件范围告警: ${data.command_scope_warning === null || data.command_scope_warning === "" ? "无" : typeof data.command_scope_warning === "string" ? "存在" : diagUnknown}`,
   );
 
   lines.push(
     "",
     "[模型与工具策略]",
-    `全局策略: 思考=${sanitizeDiagText(data.global_effort)} · 工具总闸=${formatDiagBool(data.global_enable_tools, "开启", "关闭")} · 识图=${formatDiagBool(data.global_enable_images, "开启", "关闭")}`,
+    `全局策略: 思考=${diagKey(data.global_effort, effortLabels)} · 工具总闸=${formatDiagBool(data.global_enable_tools, "开启", "关闭")} · 识图=${formatDiagBool(data.global_enable_images, "开启", "关闭")}`,
   );
   if (policy && Array.isArray(policy.tools)) {
     const notableTools = policy.tools
-      .filter(t => t && (t.id === "read_file" || t.id === "search_web" || isToolEditable(t) || isToolReloadRequired(t, policy)))
-      .map(t => `${sanitizeDiagText(t.id)}=${sanitizeDiagText(t.policy)}(cap=${sanitizeDiagText(t.capability)}, eff=${formatDiagBool(t.effective)})`);
+      .filter(t => ["read_file", "search_web"].includes(t?.id))
+      .map(t => `${t.id}=${diagChoice(t.policy, ["deny", t.id === "read_file" ? "allow_once" : "allow"])}(cap=${diagChoice(t.capability, ["supported", "unsupported", "unverified", "experimental"])}, eff=${formatDiagBool(t.effective)})`);
     lines.push(
-      `内置工具策略: ${notableTools.length ? notableTools.join(" · ") : "默认拒绝"} · 待重载=${formatDiagBool(policy.reload_required)}`,
+      `内置工具策略: ${notableTools.join(" · ") || diagUnknown} · 待重载=${formatDiagBool(policy.reload_required)}`,
     );
   } else {
     lines.push("内置工具策略: 未知");
   }
-  lines.push(`已配置实例 (${providers.length}):`);
-  if (!providers.length) {
+  if (!Array.isArray(data.providers)) {
+    lines.push("已配置实例: 未知");
+  } else if (!providers.length) {
+    lines.push("已配置实例 (0):");
     lines.push("- 无");
   } else {
+    lines.push(`已配置实例 (${providers.length}):`);
     providers.forEach((p) => {
-      const cfgErrors = Array.isArray(p.config_errors) && p.config_errors.length
-        ? ` · errors=${p.config_errors.map(e => sanitizeDiagText(e)).join(",")}`
-        : "";
       lines.push(
-        `- ${sanitizeDiagText(p.id)} | model=${sanitizeDiagText(p.model)} | effort=${sanitizeDiagText(p.thought_level)} | mode=${sanitizeDiagText(p.tools_mode)} | enabled=${formatDiagBool(p.enabled)} | default=${formatDiagBool(p.is_default)} | drifted=${formatDiagBool(p.config_drifted)} | runtime=${formatDiagBool(p.runtime_active, "active", "inactive")}${cfgErrors}`,
+        `- ${instance(p?.id)} | model=${diagModel(p?.model)} | effort=${diagKey(p?.thought_level, effortLabels)} | mode=${diagKey(p?.tools_mode, toolsModeLabels)} | enabled=${formatDiagBool(p?.enabled)} | default=${formatDiagBool(p?.is_default)} | drifted=${formatDiagBool(p?.config_drifted)} | runtime=${formatDiagBool(p?.runtime_active, "active", "inactive")} · errors=${diagList(p?.config_errors, e => diagChoice(e, diagConfigErrors))}`,
       );
     });
   }
 
-  lines.push("", "[实际路由]");
-  if (!routing) {
-    lines.push("路由状态: 未知");
+  lines.push("", "[当前全局路由（配置快照）]");
+  const routeReason = diagChoice(routing?.resolution_reason, ["configured_primary", "implicit_first_provider", "missing_primary", "non_local_runner"]);
+  if (routeReason === "non_local_runner") {
+    lines.push("当前 runner 未使用本地路由 (reason=non_local_runner)");
   } else {
-    const fallbacks = Array.isArray(routing.explicit_fallback_ids)
-      ? (routing.explicit_fallback_ids.length ? routing.explicit_fallback_ids.map(id => sanitizeDiagText(id)).join(", ") : "无")
-      : "未知";
-    const overrides = Number.isInteger(routing.non_default_profile_overrides)
-      ? routing.non_default_profile_overrides
-      : "未知";
+    const configRead = routeReason !== diagUnknown || typeof routing?.primary_exists === "boolean";
     lines.push(
-      `配置主模型: ${sanitizeDiagText(routing.configured_primary_id)}`,
-      `实际解析主模型: ${sanitizeDiagText(routing.resolved_primary_id)} (reason=${sanitizeDiagText(routing.resolution_reason)})`,
-      `最近服务观测: ${sanitizeDiagText(routing.last_observed_provider_id)} @ ${formatDiagTimestamp(routing.last_observed_at)}`,
-      `显式备用模型: ${fallbacks} · 独立 Profile 覆盖: ${overrides}`,
+      `配置主模型: ${routing?.configured_primary_id === null && configRead ? "未设置" : instance(routing?.configured_primary_id)}`,
+      `实际解析主模型: ${routing?.resolved_primary_id === null && routeReason === "missing_primary" ? "未解析" : instance(routing?.resolved_primary_id)} (reason=${routeReason})`,
+      `显式备用模型: ${configRead ? diagList(routing?.explicit_fallback_ids, id => instance(id)) : diagUnknown} · 独立 Profile 覆盖: ${routeReason === diagUnknown ? diagUnknown : diagCount(routing?.non_default_profile_overrides)}`,
     );
+    lines.push(`主实例存在=${formatDiagBool(routing?.primary_exists)} · 已启用=${formatDiagBool(routing?.primary_enabled)} · 解析为 ACP=${formatDiagBool(routing?.is_acp)}`);
+    lines.push(`无效备用模型: ${configRead ? diagList(routing?.invalid_fallback_ids, id => instance(id)) : diagUnknown}`);
   }
+  lines.push(`最近服务观测（插件历史）: ${observed ? `${instance(monitorId(observed.last_observed_provider_id))} @ ${timestamp(observed.last_observed_at)}` : diagUnknown}`);
 
   lines.push("", "[运行监控（近 24 小时）]");
-  if (!monitorSnapshot || !Array.isArray(monitorSnapshot.instances)) {
+  if (!monitorRows) {
     lines.push("运行监控快照: 未知（尚未加载）");
   } else {
-    lines.push(`快照时间: ${formatDiagTimestamp(monitorSnapshot.sampled_at)}`);
-    if (!monitorSnapshot.instances.length) {
+    lines.push(`快照时间: ${timestamp(monitorSnapshot.sampled_at)}${$("monitor").dataset.stale === "true" ? "（最近一次读取失败）" : ""}`);
+    if (!monitorRows.length) {
       lines.push("- 无实例快照");
     } else {
-      monitorSnapshot.instances.forEach((inst) => {
+      monitorRows.forEach((inst) => {
         const pool = inst.pool && typeof inst.pool === "object" ? inst.pool : null;
         const summary = inst.summary && typeof inst.summary === "object" ? inst.summary : null;
         const poolText = pool
-          ? `会话=${monitorCount(pool.active_sessions)}/${monitorCount(pool.max_sessions)} · 进程=${monitorCount(pool.live_processes)} · 续轮=${monitorCount(pool.active_tool_turns)}`
+          ? `会话=${diagCount(pool.active_sessions)}/${diagCount(pool.max_sessions)} · 进程=${diagCount(pool.live_processes)} · 续轮=${diagCount(pool.active_tool_turns)}`
           : "会话池=未知";
         lines.push(
-          `- ${sanitizeDiagText(inst.provider_id)} | model=${sanitizeDiagText(inst.model)} | mode=${sanitizeDiagText(inst.effective_mode)} | runtime=${sanitizeDiagText(inst.runtime_state)} | storage=${sanitizeDiagText(inst.history_storage)} | ${poolText}`,
+          `- ${instance(monitorId(inst.provider_id), inst.provider_tag)} | model=${diagModel(inst.model)} | mode=${diagChoice(inst.effective_mode, ["chat", "tools"])} | runtime=${diagChoice(inst.runtime_state, ["active", "configured"])} | storage=${diagChoice(inst.history_storage, ["available", "memory_only"])} | ${poolText}`,
         );
         if (summary) {
-          const rebuilds = Array.isArray(summary.rebuild_reasons) && summary.rebuild_reasons.length
-            ? summary.rebuild_reasons.map(([reason, count]) => `${sanitizeDiagText(reason)}×${Number.isFinite(count) ? count : "未知"}`).join(", ")
-            : "无";
+          const rebuilds = diagList(summary.rebuild_reasons, entry => Array.isArray(entry)
+            ? `${diagKey(entry[0], rebuildReasonLabels)}×${diagCount(entry[1])}` : diagUnknown);
           lines.push(
-            `  统计: 总轮次=${monitorCount(summary.total_turns)} (发往上游=${monitorCount(summary.request_sent_turns)}, 成功=${monitorCount(summary.success_turns)}, 失败=${monitorCount(summary.failed_turns)}) · 复用率=${monitorPercent(summary.reuse_rate)} · 缓存占比=${monitorPercent(summary.cache_token_ratio)} · 用量未知=${monitorCount(summary.unavailable_usage_turns)}`,
+            `  统计: 总轮次=${diagCount(summary.total_turns)} (发往上游=${diagCount(summary.request_sent_turns)}, 成功=${diagCount(summary.success_turns)}, 失败=${diagCount(summary.failed_turns)}) · 复用率=${diagRatio(summary.reuse_rate)} · 缓存占比=${diagRatio(summary.cache_token_ratio)} · 用量未知=${diagCount(summary.unavailable_usage_turns)}`,
             `  会话重建原因: ${rebuilds}`,
           );
         }
         const recent = Array.isArray(inst.recent_turns) ? inst.recent_turns : [];
-        const abnormal = recent.filter(t => t && t.status !== "ok").slice(0, 5);
+        const abnormal = recent.filter(t => diagTurnFailures.includes(t?.status)).slice(0, 5);
         if (abnormal.length) {
           lines.push("  近期异常轮次:");
           abnormal.forEach((turn) => {
-            const rebuildList = Array.isArray(turn.rebuild_reasons) && turn.rebuild_reasons.length
-              ? turn.rebuild_reasons.map(r => sanitizeDiagText(r)).join(",")
-              : "无";
             lines.push(
-              `  * ${formatDiagTimestamp(turn.recorded_at)} | status=${sanitizeDiagText(turn.status)} | code=${sanitizeDiagText(turn.error_code, "无")} | elapsed=${Number.isFinite(turn.elapsed_ms) ? `${Math.round(turn.elapsed_ms)}ms` : "未知"} | stop=${sanitizeDiagText(turn.stop_reason)} | fallback=${formatDiagFallback(turn)} | tool_handoff=${formatDiagBool(turn.tool_handed_off)} | rebuild=${rebuildList}${turn.historical ? " | historical" : ""}`,
+              `  * ${timestamp(turn.recorded_at)} | status=${turn.status} | code=${diagError(turn.error_code)} | elapsed=${diagElapsed(turn.elapsed_ms)} | stop=${diagKey(turn.stop_reason, stopReasonLabels)} | fallback=${formatDiagFallback(turn)} | tool_handoff=${formatDiagBool(turn.tool_handed_off)} | rebuild=${diagList(turn.rebuild_reasons, r => diagKey(r, rebuildReasonLabels))}${turn.historical === true ? " | historical" : ""}`,
             );
           });
         }
@@ -518,27 +579,28 @@ function buildDiagnosticReport() {
     const retention = monitorSnapshot.failure_retention && typeof monitorSnapshot.failure_retention === "object"
       ? monitorSnapshot.failure_retention
       : null;
-    lines.push(`存储状态: ${sanitizeDiagText(retention?.storage_state)}`);
-    const events = Array.isArray(monitorSnapshot.failure_events) ? monitorSnapshot.failure_events.slice(0, 5) : [];
-    if (!events.length) {
-      lines.push("- 无");
+    const storage = diagChoice(retention?.storage_state, ["available", "unavailable"]);
+    lines.push(`存储状态: ${storage}`);
+    const events = monitorSnapshot.failure_events;
+    if (!Array.isArray(events) || !events.length) {
+      lines.push(Array.isArray(events) && storage === "available" ? "- 无" : "- 未知");
     } else {
-      events.forEach((ev) => {
+      events.slice(0, 5).forEach((ev) => {
         lines.push(
-          `- ${formatDiagTimestamp(ev.recorded_at)} | status=${sanitizeDiagText(ev.status)} | code=${sanitizeDiagText(ev.error_code)} | mode=${sanitizeDiagText(ev.mode)} | elapsed=${Number.isFinite(ev.elapsed_ms) ? `${Math.round(ev.elapsed_ms)}ms` : "未知"} | attempt=${Number.isInteger(ev.attempt) ? ev.attempt : "未知"} | stop=${sanitizeDiagText(ev.stop_reason)} | fallback=${formatDiagFallback(ev)} | tool_handoff=${formatDiagBool(ev.tool_handed_off)} | perm_denials=${Number.isInteger(ev.permission_denial_count) ? ev.permission_denial_count : "未知"}`,
+          `- ${timestamp(ev?.recorded_at)} | ${instance(null, ev?.provider_tag)} | status=${diagChoice(ev?.status, diagTurnFailures)} | code=${diagError(ev?.error_code)} | mode=${diagChoice(ev?.mode, ["chat", "tools"])} | elapsed=${diagElapsed(ev?.elapsed_ms)} | attempt=${diagCount(ev?.attempt)} | stop=${diagKey(ev?.stop_reason, stopReasonLabels)} | fallback=${formatDiagFallback(ev)} | tool_handoff=${formatDiagBool(ev?.tool_handed_off)} | perm_denials=${diagCount(ev?.permission_denial_count)}`,
         );
       });
     }
   }
 
-  lines.push("", "[额度查询诊断（仅缓存）]");
+  lines.push("", "[额度查询诊断（已加载快照）]");
   if (!quotaDiag) {
     lines.push("额度诊断: 未知");
   } else {
     lines.push(
-      `能力状态: ${sanitizeDiagText(quotaDiag.capability)} · CLI 版本: ${sanitizeDiagText(quotaDiag.cli_version)}`,
-      `缓存采样: ${quotaDiag.fetched_at ? formatDiagTimestamp(quotaDiag.fetched_at) : "未查询"} · 过期=${formatDiagBool(quotaDiag.stale)} · 额度组数=${Number.isInteger(quotaDiag.groups_count) ? quotaDiag.groups_count : "未知"}`,
-      `错误码: ${quotaDiag.error_code ? sanitizeDiagText(quotaDiag.error_code) : "无"}`,
+      `能力状态: ${quotaDiag.capability} · CLI 版本: ${quotaDiag.cli_version}`,
+      `额度获取时间: ${quotaDiag.fetched_at} · 快照标记过期=${quotaDiag.stale} · 额度组数=${quotaDiag.groups_count}`,
+      `错误码: ${quotaDiag.error_code}`,
     );
   }
 
@@ -546,9 +608,16 @@ function buildDiagnosticReport() {
 }
 
 async function copyDiagnostics() {
-  if (disposed || !state) return false;
+  if (disposed || suspended || !state) return false;
+  if (diagnosticCopy) return diagnosticCopy;
   const text = buildDiagnosticReport();
-  return copyText(text, $("copy-diagnostics"), $("diag-report-fallback"), {revealFallback: true});
+  const attempt = copyText(text, $("copy-diagnostics"), $("diag-report-fallback"), {revealFallback: true});
+  diagnosticCopy = attempt;
+  try {
+    return await attempt;
+  } finally {
+    if (diagnosticCopy === attempt) diagnosticCopy = null;
+  }
 }
 
 function openAuthorization() {
@@ -1042,6 +1111,7 @@ function renderAlerts(data) {
 
 function renderMonitor(data) {
   if (![1, 2].includes(data.schema_version) || !Array.isArray(data.instances)) throw new Error("monitor schema");
+  renderRouting(panelRouting(data.routing));
   const providerMeta = state?.providers || [];
   const signature = JSON.stringify([data.instances, data.routing, providerMeta]);
   if (monitorSignature === signature) {
@@ -1054,7 +1124,6 @@ function renderMonitor(data) {
     return;
   }
   monitorSignature = signature;
-  renderRouting(data.routing ?? state?.routing);
   const cards = data.instances.map((row) => {
     const card = el("article", "monitor-instance");
 
@@ -1790,13 +1859,13 @@ function scheduleQuotaCountdown() {
   }, 60_000);
 }
 
-function renderQuota(nextData) {
+function renderQuota(nextData, diagRequest) {
   if (nextData !== undefined) {
     if (!nextData || nextData.schema_version !== 1 || !Array.isArray(nextData.groups)) {
       throw new Error("quota schema");
     }
     quotaSnapshot = nextData;
-    quotaDiagSnapshot = extractQuotaDiag(nextData);
+    acceptQuotaDiagnostic(nextData, diagRequest ?? ++quotaDiagRequest);
     quotaRequestError = "";
   }
 
@@ -1944,10 +2013,11 @@ function checkQuotaOnEntry() {
 async function refreshQuotaCache() {
   const read = {};
   quotaRead = read;
+  const diagRequest = ++quotaDiagRequest;
   try {
     const data = await bridge.apiGet("monitor/quota");
     if (quotaRead !== read || !canReadQuota()) return;
-    renderQuota(data);
+    renderQuota(data, diagRequest);
     if (!data.fetched_at || data.stale) {
       quotaRead = null;
       await refreshQuota(false);
@@ -2000,6 +2070,7 @@ async function refreshQuota(force) {
   quotaVisitPending = false;
   const post = {epoch: refreshEpoch};
   quotaPost = post;
+  // A refresh reply is sampled after the query, possibly after interim setup polls.
   const current = () => !disposed && !post.cancelled && post.epoch === refreshEpoch;
   quotaLoading = true;
   quotaRequestError = "";
@@ -3000,7 +3071,7 @@ async function refreshMonitor() {
       $("monitor-instances").replaceChildren();
       monitorSnapshot = undefined;
       monitorSignature = undefined;
-      renderRouting(null);
+      renderRouting(panelRouting());
     } else if (parsed.code === "CLOSED" || (!parsed.code && parsed.status === 503)) {
       $("monitor-message").textContent = "插件已停用，请启用插件后刷新。";
     } else if (parsed.code === "CSRF_EXPIRED") {
@@ -3151,14 +3222,15 @@ async function openImpactModal(providerId, op) {
   }
 }
 
-function render(data) {
+function render(data, diagRequest = ++quotaDiagRequest) {
   const prevBusy = Boolean(state?.busy);
   const prevLoginBusy = activeLogin(state?.login);
   const prevCsrf = state?.csrf;
-  data = {...data, report: data.report || {}, login: data.login || {}, environment: data.environment || {}, providers: Array.isArray(data.providers) ? data.providers : []};
-  state = data;
+  state = {...data, report: data.report || {}, login: data.login || {}, environment: data.environment || {},
+    providers: Array.isArray(data.providers) ? data.providers : null};
+  data = {...state, providers: state.providers ?? []};
   const r = data.report, login = data.login;
-  renderRouting(data.routing ?? monitorSnapshot?.routing);
+  renderRouting(panelRouting());
   renderAlerts(data);
   syncToolPolicyFromServer(data.tool_policy);
   if ((!prevLoginBusy && activeLogin(login)) || (prevCsrf && prevCsrf !== state.csrf)) {
@@ -3166,12 +3238,11 @@ function render(data) {
     if (quotaPost) quotaPost.cancelled = true;
     quotaLoading = false;
     quotaSnapshot = null;
-    quotaDiagSnapshot = null;
+    quotaDiagSnapshot = extractQuotaDiag(data.quota_diagnostic);
+    quotaDiagAccepted = quotaDiagRequest;
     quotaRequestError = "";
   }
-  if (data.quota_diagnostic && typeof data.quota_diagnostic === "object") {
-    quotaDiagSnapshot = extractQuotaDiag(data.quota_diagnostic);
-  }
+  if (diagRequest) acceptQuotaDiagnostic(data.quota_diagnostic, diagRequest);
   renderQuota();
   const busy = pending || data.busy || activeLogin(login);
   const passed = r.status === "passed";
@@ -3207,18 +3278,15 @@ function render(data) {
   $("global-policy-summary").textContent = `插件全局策略：思考 ${effortLabels[data.global_effort] || data.global_effort} · 工具 ${data.global_enable_tools ? "开启" : "关闭"} · 识图 ${data.global_enable_images ? "开启" : "关闭"}`;
 
   const caps = r.advertised_capabilities;
-  const capSummary = caps
-    ? `MCP(http=${Boolean(caps.mcpCapabilities?.http)}, sse=${Boolean(caps.mcpCapabilities?.sse)}) · 模态(img=${Boolean(caps.promptCapabilities?.image)}, audio=${Boolean(caps.promptCapabilities?.audio)})`
-    : null;
   $("env-diag-list").replaceChildren(...[
     r.customizations_mode ? kvItem("组件模式", r.customizations_mode) : null,
-    r.cli_flags ? kvItem("精简参数", `${r.cli_flags.include_default_customizations ? "支持" : "未探测到"} · 禁用遥测=${r.cli_flags.disable_telemetry ? "支持" : "不支持"}`) : null,
+    r.cli_flags ? kvItem("精简参数", `${formatDiagBool(r.cli_flags.include_default_customizations, "支持", "未探测到")} · 禁用遥测=${formatDiagBool(r.cli_flags.disable_telemetry, "支持", "不支持")}`) : null,
     r.minimal_tools_status ? kvItem("精简状态", minimalToolsLabels[r.minimal_tools_status] || r.minimal_tools_status) : null,
     r.tool_bridge_transport ? kvItem("工具桥 / Socket", transportLabels[r.tool_bridge_transport] || "未知") : null,
     r.process_supervision ? kvItem("进程托管", supervisionLabels[r.process_supervision] || "未知") : null,
     r.proxy_mode ? kvItem("代理配置", `${r.proxy_mode}${data.environment.proxy_mode_note ? `（${data.environment.proxy_mode_note}）` : ""}`) : null,
-    r.auth_bridge !== undefined ? kvItem("认证桥接", r.auth_bridge ? "开启" : "关闭") : null,
-    capSummary ? kvItem("ACP 能力声明", capSummary) : null,
+    r.auth_bridge !== undefined ? kvItem("认证桥接", formatDiagBool(r.auth_bridge, "开启", "关闭")) : null,
+    caps ? kvItem("ACP 能力声明", formatDiagCapabilities(caps)) : null,
   ].filter(Boolean));
 
   const errorLabels = {NOT_INSTALLED: "未找到 CLI", COMMAND_NOT_FOUND: "配置路径无效", STARTUP_EXIT: "握手前退出", CLI_WRAPPER: "启动脚本不兼容"};
@@ -3362,7 +3430,7 @@ function render(data) {
   }
 
   if (data.action_error) showError(`${data.action_error}：${data.action_hint}`);
-  if (monitorSnapshot) renderMonitor(monitorSnapshot);
+  if (monitorSnapshot && $("monitor").dataset.stale !== "true") renderMonitor(monitorSnapshot);
   const loginFinished = prevLoginBusy && !activeLogin(login);
   if (monitorReady && ((prevBusy && !data.busy) || loginFinished)) refreshMonitor();
   if (prevCsrf !== state.csrf || loginFinished) {
@@ -3374,15 +3442,16 @@ function render(data) {
 async function action(name, body = {}) {
   if (!state || pending) return;
   revision++;
-  pending = true; showError(); render(state);
+  pending = true; showError(); render(state, 0);
+  const diagRequest = ++quotaDiagRequest;
   try {
     const data = await bridge.apiPost(`setup/${name}`, {...body, csrf: state.csrf});
     if (disposed) return;
-    pending = false; render(data);
+    pending = false; render(data, diagRequest);
     if (!data.busy && monitorReady) refreshMonitor();
   } catch (error) {
     if (disposed) return;
-    pending = false; render(state); showError(formatPanelError(error, "请求失败，请刷新页面。"));
+    pending = false; render(state, 0); showError(formatPanelError(error, "请求失败，请刷新页面。"));
   }
 }
 
@@ -3511,9 +3580,10 @@ async function poll() {
   pollPending = true;
   try {
     if (!pending) {
+      const diagRequest = ++quotaDiagRequest;
       const data = await bridge.apiGet("setup/status");
       if (!disposed && epoch === refreshEpoch && currentRevision === revision) {
-        render(data);
+        render(data, diagRequest);
         pollFailures = 0;
         showError("", "poll");
       }
@@ -3565,9 +3635,18 @@ document.addEventListener("visibilitychange", () => {
 
 window.addEventListener("pagehide", (event = {}) => {
   pauseRefresh();
-  clearTimeout(copyTimer);
   clearTimeout(toastTimer);
   ++copyAttempt;
+  diagnosticCopy = null;
+  for (const [button, {label, timer}] of buttonFeedback) {
+    clearTimeout(timer);
+    button.textContent = label;
+  }
+  buttonFeedback.clear();
+  $("copy-status").textContent = "";
+  lastToastMessage = "";
+  $("diag-report-fallback").value = "";
+  $("diag-report-fallback").hidden = true;
   if (event.persisted) { suspended = true; return; }
   disposed = true;
   monitorSnapshot = undefined;
@@ -3580,8 +3659,6 @@ window.addEventListener("pagehide", (event = {}) => {
   toolPolicyDraft = {};
   $("auth-code").value = "";
   $("auth-url").value = "";
-  $("diag-report-fallback").value = "";
-  $("diag-report-fallback").hidden = true;
   state = null;
 });
 window.addEventListener("pageshow", event => {

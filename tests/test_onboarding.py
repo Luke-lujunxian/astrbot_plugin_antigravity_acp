@@ -933,15 +933,41 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.service.quota.refresh.assert_not_awaited()
 
         # 非法或含路径的宿主版本值不得透出，统一回退 None；停用后额度诊断返回 None
-        bad_default = types.SimpleNamespace(VERSION="/private/path 4.29.4")
-        with (
-            patch.dict(sys.modules, {"astrbot.core.config.default": bad_default}),
-            patch.object(onboarding_module.importlib_metadata, "version", side_effect=Exception("missing")),
-        ):
-            self.assertIsNone(onboarding_module._host_version())
+        for version in ("/private/path 4.29.4", "D:/private/4.29.4", "192.0.2.172", "123456789", "4.29.4+private"):
+            with (
+                self.subTest(version=version),
+                patch.dict(sys.modules, {"astrbot.core.config.default": types.SimpleNamespace(VERSION=version)}),
+                patch.object(onboarding_module.importlib_metadata, "version", side_effect=Exception("missing")),
+            ):
+                self.assertIsNone(onboarding_module._host_version())
 
         await self.service.quota.close()
         self.assertIsNone(self.service.snapshot("admin")["quota_diagnostic"])
+
+    async def test_quota_diagnostic_checks_login_metadata_and_invalidates_without_querying(self):
+        from agy_provider import quota as quota_module
+
+        keyring = ("example", None, None, None, (1, 2, 3, 4, 5))
+        quota = self.service.quota
+        quota.key = keyring
+        quota.data = {"capability": "supported", "fetched_at": "2026-12-01T10:00:00Z", "groups": []}
+        changed = (*keyring[:-1], (1, 8, 3, 4, 5))
+        with (
+            patch.object(quota_module, "_environment", return_value=(changed, True)) as metadata,
+            patch.object(quota, "refresh", new_callable=AsyncMock) as refresh,
+            patch.object(quota_module, "capture", new_callable=AsyncMock) as capture,
+            patch.object(quota_module, "spawn", new_callable=AsyncMock) as spawn,
+        ):
+            diagnostic = self.service.snapshot("admin")["quota_diagnostic"]
+        metadata.assert_called_once_with()
+        refresh.assert_not_called()
+        capture.assert_not_called()
+        spawn.assert_not_called()
+        self.assertEqual(quota.key, changed)
+        self.assertEqual(diagnostic["capability"], "unknown")
+        self.assertIsNone(diagnostic["fetched_at"])
+        self.assertIsNone(diagnostic["groups_count"])
+        self.assertIsNone(diagnostic["error_code"])
 
 
 if __name__ == "__main__":

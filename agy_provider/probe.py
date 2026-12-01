@@ -25,7 +25,7 @@ def capability_summary(capabilities: object) -> dict:
     ):
         values = source.get(group)
         values = values if isinstance(values, dict) else {}
-        result[group] = {key: values.get(key) is True for key in keys}
+        result[group] = {key: values[key] for key in keys if isinstance(values.get(key), bool)}
     return result
 
 

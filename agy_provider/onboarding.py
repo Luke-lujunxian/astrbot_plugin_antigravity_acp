@@ -99,9 +99,13 @@ def _host_version():
         pass
     for raw in candidates:
         if isinstance(raw, str):
-            text = raw.strip().lstrip("vV")
-            if text and re.fullmatch(r"[0-9A-Za-z._+-]{1,64}", text):
-                return text
+            match = re.fullmatch(
+                r"[vV]?([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}"
+                r"(?:(?:a|b|rc|[-.]?(?:alpha|beta|dev|post|rc))\.?[0-9]{1,4})?)",
+                raw.strip(),
+            )
+            if match:
+                return match[1]
     return None
 
 
@@ -351,7 +355,10 @@ class Onboarding:
         return self.policy()
 
     def _quota_diagnostic(self):
-        """只读投影内存中的额度查询诊断状态，绝不触发刷新或暴露环境标识。"""
+        """投影现有额度缓存；snapshot 会检查本地登录环境及令牌文件元数据。
+
+        环境变化时旧缓存会失效；这里不读取令牌内容、不启动 CLI 或刷新额度。
+        """
         if self.quota is None or self.quota.closed:
             return None
         try:
@@ -359,12 +366,14 @@ class Onboarding:
         except Exception:
             return None
         error = snap.get("error")
+        fetched_at = snap.get("fetched_at")
+        groups = snap.get("groups")
         return {
             "capability": snap.get("capability"),
             "cli_version": snap.get("cli_version"),
-            "fetched_at": snap.get("fetched_at"),
-            "stale": bool(snap.get("stale")),
-            "groups_count": len(snap.get("groups") or []),
+            "fetched_at": fetched_at,
+            "stale": snap.get("stale"),
+            "groups_count": len(groups) if fetched_at and isinstance(groups, list) else None,
             "error_code": error.get("code") if isinstance(error, dict) else None,
         }
 

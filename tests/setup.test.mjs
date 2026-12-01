@@ -89,8 +89,8 @@ async function boot(initial = base(), hooks = {}) {
     hidden: false,
     addEventListener: (name, cb) => {handlers[name] = cb;}},
     Option: class {constructor(name, value) {this.text = name; this.value = value;}},
-    navigator: {clipboard: {writeText: async () => {throw new Error("iframe clipboard unavailable");}}},
-    setTimeout: () => 1, clearTimeout: () => {},
+    navigator: {clipboard: hooks.clipboard ?? {writeText: async () => {throw new Error("iframe clipboard unavailable");}}},
+    setTimeout: hooks.setTimeout ?? (() => 1), clearTimeout: hooks.clearTimeout ?? (() => {}),
   });
   const api = await vm.runInContext(`(async () => {${source}\n; return {render, renderMonitor, renderQuota, renderDaily, renderTurnHistory, toggleTurnHistory, loadTurnHistory, refreshMonitor, refreshQuotaCache, refreshQuotaManual, loadDailyUsage, saveToolPolicy, parseBridgeError, isAuthDeniedError, formatPanelError, buildDiagnosticReport, copyDiagnostics, action, poll};})()`, context);
   return {api, bridge, requests, getRequests, handlers, doc: context.document, get: id => elements.get(id)};
@@ -1925,7 +1925,7 @@ test("copy diagnostic report reuses sanitized state without extra requests, mark
       ],
     },
     providers: [
-      {id: "agy_setup_ok", model: "gemini-test", thought_level: "default", tools_mode: "chat", enabled: true, is_default: true, config_drifted: false, runtime_active: true},
+      {id: "agy_setup_ok", model: "gemini-3.8-flash-low", thought_level: "default", tools_mode: "chat", enabled: true, is_default: true, config_drifted: false, runtime_active: true},
       {id: secretEmail, model: secretProxy, thought_level: "high", tools_mode: "tools", enabled: false, is_default: false, config_drifted: true, config_errors: ["INVALID_TOOLS_MODE"], runtime_active: false},
     ],
     routing: {
@@ -1935,6 +1935,7 @@ test("copy diagnostic report reuses sanitized state without extra requests, mark
       last_observed_provider_id: "agy_setup_ok",
       last_observed_at: "2026-12-01T10:00:00+00:00",
       explicit_fallback_ids: ["backup-1"],
+      invalid_fallback_ids: ["backup-1"],
       non_default_profile_overrides: 1,
     },
     quota_diagnostic: {
@@ -1971,7 +1972,8 @@ test("copy diagnostic report reuses sanitized state without extra requests, mark
     instances: [
       {
         provider_id: "agy_setup_ok",
-        model: "gemini-test",
+        provider_tag: "abcdef0123456789abcdef0123456789",
+        model: "gemini-3.8-flash-low",
         enabled: true,
         tools_mode: "chat",
         effective_mode: "chat",
@@ -2052,19 +2054,23 @@ test("copy diagnostic report reuses sanitized state without extra requests, mark
   // 核对报告包含关键诊断信息且严格脱敏
   assert.match(copiedBuffer, /插件版本: 0\.9\.4/);
   assert.match(copiedBuffer, /AstrBot 版本: 4\.29\.4/);
-  assert.match(copiedBuffer, /AGY CLI 版本: 1\.5\.18/);
+  assert.match(copiedBuffer, /AGY CLI 版本（自检）: 1\.5\.18/);
   assert.match(copiedBuffer, /运行平台: Linux · Python 3\.12\.3 · 容器=是/);
   assert.match(copiedBuffer, /代理模式: custom · 认证桥接: 开启/);
   assert.match(copiedBuffer, /read_file=allow_once/);
-  assert.match(copiedBuffer, /实际解析主模型: agy_setup_ok \(reason=configured_primary\)/);
+  assert.match(copiedBuffer, /配置主模型: 实例 #1\n实际解析主模型: 实例 #1 \(reason=configured_primary\)/);
+  assert.match(copiedBuffer, /显式备用模型: 实例 #3/);
+  assert.match(copiedBuffer, /无效备用模型: 实例 #3/);
+  assert.match(copiedBuffer, /最近服务观测（插件历史）: 实例 #1 @/);
+  assert.match(copiedBuffer, /- 实例 #1 \| model=gemini-3\.8-flash-low \| mode=chat \| runtime=active/);
   assert.match(copiedBuffer, /复用率=80\.0%/);
   assert.match(copiedBuffer, /会话重建原因: cold_start×1, history_host_trim×1/);
   assert.match(copiedBuffer, /code=RATE_LIMIT \| elapsed=1450ms .*fallback=禁止\(visible_prefix\)/);
-  assert.match(copiedBuffer, /code=TIMEOUT \| mode=tools \| elapsed=30120ms .*fallback=禁止\(tool_handoff\)/);
-  assert.match(copiedBuffer, /\[额度查询诊断（仅缓存）\][\s\S]*错误码: TIMEOUT/);
+  assert.match(copiedBuffer, /实例 #1 \| status=error \| code=TIMEOUT \| mode=tools \| elapsed=30120ms .*fallback=禁止\(tool_handoff\)/);
+  assert.match(copiedBuffer, /\[额度查询诊断（已加载快照）\][\s\S]*错误码: TIMEOUT/);
   assert.match(copiedBuffer, /\[已脱敏\]/);
   for (const forbidden of [
-    secretToken, secretProxy, secretEmail, "secret-login-env-fingerprint",
+    secretToken, secretProxy, secretEmail, "secret-login-env-fingerprint", "agy_setup_ok", "backup-1",
     "RAW_STDERR_", "abcdef0123456789abcdef0123456789", "0123456789abcdef", "fedcba9876543210", "a1b2c3d4",
   ]) {
     assert.equal(copiedBuffer.includes(forbidden), false, `Diagnostic report leaked ${forbidden}`);
@@ -2102,9 +2108,198 @@ test("copy diagnostic report reuses sanitized state without extra requests, mark
   assert.equal(blockedUi.get("copy-diagnostics").disabled, false);
   const blockedReport = blockedUi.api.buildDiagnosticReport();
   assert.match(blockedReport, /AstrBot 版本: 未知/);
-  assert.match(blockedReport, /AGY CLI 版本: 未知/);
+  assert.match(blockedReport, /AGY CLI 版本（自检）: 未知/);
   assert.match(blockedReport, /自检状态: 未通过 · 阶段: discovery \(查找 CLI\)/);
   assert.match(blockedReport, /错误码: NOT_INSTALLED/);
   assert.match(blockedReport, /运行监控快照: 未知（尚未加载）/);
   assert.match(blockedReport, /额度诊断: 未知/);
+});
+
+test("diagnostic export accepts only known fields and keeps unknown evidence distinct from false or zero", async () => {
+  const [ip, ip6, port, qq, group, windows, linux, customId, fakeCode] = [
+    "192.0.2.172", "2001:db8::42", "45872", "928374615", "847362519", "D:/private/sign-in",
+    "/unlisted-volume/team/auth", "custom-private-provider", "UNRECOGNIZED_PRIVATE_CODE",
+  ];
+  const setup = {
+    ...base(),
+    environment: {plugin_version: ip, host_version: qq, python: ip6, system: windows},
+    report: {
+      status: "pending", stage: linux, cli_version: port, proxy_mode: ip6, error_message: group,
+      advertised_capabilities: {mcpCapabilities: {http: false, sse: "true"}, promptCapabilities: {image: true}},
+    },
+    global_effort: "constructor", action_error: fakeCode,
+    providers: [
+      {id: customId, model: `gemini-4-pro-${port}`, config_errors: [fakeCode]},
+      {id: qq, model: ip}, {id: group, model: windows}, {id: linux, model: ip6},
+    ],
+    routing: {configured_primary_id: customId, resolved_primary_id: customId, resolution_reason: "constructor",
+      primary_exists: true, explicit_fallback_ids: [group, qq]},
+    tool_policy: {tools: [
+      {id: group, source: "builtin", choices: ["deny", "allow"], policy: "allow"},
+      {id: "read_file", source: "builtin", capability: linux, policy: ip},
+    ]},
+    quota_diagnostic: {fetched_at: null, capability: "unknown", stale: false, groups_count: 0, error_code: null},
+  };
+  const ui = await boot(setup);
+  ui.api.renderMonitor({schema_version: 2, sampled_at: "2026-02-30T14:00:00Z",
+    failure_retention: {storage_state: "unavailable"},
+    instances: [{provider_id: customId, model: `${linux}/gemini-4-pro`, runtime_state: ip,
+      summary: {total_turns: -1, reuse_rate: 2, rebuild_reasons: [[group, -1]]},
+      recent_turns: [{status: "error", error_code: fakeCode, stop_reason: port, fallback_reason: windows,
+        elapsed_ms: 0, tool_handed_off: false, historical: "false"}]}],
+  });
+  const report = ui.api.buildDiagnosticReport();
+  for (const value of [ip, ip6, port, qq, group, windows, linux, customId, fakeCode, "constructor", "2026-02-30"]) {
+    assert.ok(!report.includes(value), `unvalidated value in diagnostic export: ${value}`);
+  }
+  assert.match(report, /错误码: 未执行 · 退出码=未知 · 最近操作错误=未知/);
+  assert.match(report, /MCP\(http=false, sse=未知\) · 模态\(img=true, audio=未知\)/);
+  assert.match(ui.get("env-diag-list").children.at(-1).children[1].textContent, /sse=未知.*audio=未知/);
+  assert.match(report, /显式备用模型: 实例 #3, 实例 #2/);
+  assert.match(report, /总轮次=未知.*复用率=未知/);
+  assert.match(report, /status=error \| code=未知 \| elapsed=0ms \| stop=未知 \| fallback=未知 \| tool_handoff=否/);
+  assert.doesNotMatch(report, /historical/);
+  assert.match(report, /存储状态: unavailable\n- 未知/);
+  assert.match(report, /额度获取时间: 无成功查询记录 · 快照标记过期=未知 · 额度组数=未知\n错误码: 未知/);
+  for (const [status, error] of [["checking", "检测中"], ["blocked", "未知"], ["passed", "无"], [undefined, "未知"]]) {
+    ui.api.render({...setup, providers: undefined, report: {status, exit_code: 0}, quota_diagnostic: null});
+    const updated = ui.api.buildDiagnosticReport();
+    assert.ok(updated.includes(`错误码: ${error} · 退出码=0`));
+    assert.ok(updated.includes("已配置实例: 未知"));
+  }
+});
+
+test("diagnostic routing keeps current config while using the newest historical service observation", async () => {
+  const old = "old-provider";
+  const current = "新".repeat(257);
+  const currentShort = "新".repeat(256);
+  const at = "2026-12-01T10:02:00";
+  const route = (id, observed, last_observed_at) => ({configured_primary_id: id, resolved_primary_id: id,
+    resolution_reason: "configured_primary", explicit_fallback_ids: [], last_observed_provider_id: observed, last_observed_at});
+  const setup = {...base(), providers: [{id: current, model: "models/gemini-2.5-pro"}], routing: route(current, currentShort, `${at}.123456+00:00`)};
+  const ui = await boot(setup);
+  const snapshot = {schema_version: 2, sampled_at: `${at}Z`, instances: [{provider_id: currentShort, model: "models/gemini-2.5-pro"}]};
+  ui.api.renderMonitor({...snapshot, routing: route(old, old, `${at}.123455Z`)});
+  const summary = () => ui.get("routing-summary").children.map(row => row.children[1].textContent);
+  assert.equal(summary()[0], current);
+  assert.equal(summary()[2], currentShort);
+  let report = ui.api.buildDiagnosticReport();
+  assert.match(report, /配置主模型: 实例 #1\n实际解析主模型: 实例 #1/);
+  assert.match(report, /最近服务观测（插件历史）: 实例 #1 @ 2026-12-01T10:02:00\.123456Z/);
+  assert.match(report, /\[运行监控（近 24 小时）\][\s\S]*- 实例 #1 \| model=models\/gemini-2\.5-pro/);
+
+  ui.api.renderMonitor({...snapshot, routing: route(old, old, `${at}.123457Z`)});
+  ui.api.render(setup);
+  assert.equal(summary()[0], current);
+  assert.equal(summary()[2], old);
+  report = ui.api.buildDiagnosticReport();
+  assert.match(report, /配置主模型: 实例 #1\n实际解析主模型: 实例 #1/);
+  assert.match(report, /最近服务观测（插件历史）: 实例 #2 @ 2026-12-01T10:02:00\.123457Z/);
+  assert.ok(!report.includes(old));
+  assert.ok(!report.includes(currentShort));
+
+  await ui.api.refreshMonitor(); // boot 的默认响应没有监控 schema。
+  ui.api.render(setup);
+  assert.match(ui.api.buildDiagnosticReport(), /快照时间: 2026-12-01T10:02:00Z（最近一次读取失败）/);
+
+  ui.api.render({...setup, routing: undefined});
+  report = ui.api.buildDiagnosticReport();
+  assert.match(report, /配置主模型: 未知\n实际解析主模型: 未知/);
+  assert.match(report, /最近服务观测（插件历史）: 实例 #2/);
+});
+
+test("diagnostic clipboard writes once per concurrent click, reselects failures, and clears on pagehide", async () => {
+  let failWrite, succeedWrite, writes = 0;
+  const timers = new Map();
+  let timerId = 0;
+  const ui = await boot(base(), {
+    clipboard: {writeText: () => {
+      writes++;
+      return new Promise((resolve, reject) => { succeedWrite = resolve; failWrite = reject; });
+    }},
+    setTimeout: (callback, delay) => { timers.set(++timerId, {callback, delay}); return timerId; },
+    clearTimeout: id => timers.delete(id),
+  });
+  const button = ui.get("copy-diagnostics");
+  const fallback = ui.get("diag-report-fallback");
+  const toast = ui.get("copy-status");
+  button.textContent = "复制脱敏诊断报告";
+  const first = button.onclick(), duplicate = button.onclick();
+  assert.equal(writes, 1);
+  assert.equal(ui.doc.body.children.length, 0);
+  failWrite(new Error("clipboard denied"));
+  assert.deepEqual(await Promise.all([first, duplicate]), [false, false]);
+  assert.equal(fallback.hidden, false);
+  assert.equal(fallback.focused, true);
+  assert.equal(fallback.selected, true);
+  assert.match(toast.textContent, /已选中/);
+  const firstToast = toast.textContent;
+
+  fallback.selected = false;
+  const retry = button.onclick();
+  failWrite(new Error("clipboard still denied"));
+  assert.equal(await retry, false);
+  assert.equal(fallback.selected, true);
+  assert.notEqual(toast.textContent, firstToast);
+  const success = button.onclick();
+  succeedWrite();
+  assert.equal(await success, true);
+  assert.equal(button.textContent, "已复制 ✓");
+  assert.equal(fallback.value, "");
+  assert.equal(fallback.hidden, true);
+
+  const failed = button.onclick();
+  failWrite(new Error("denied"));
+  await failed;
+  const late = button.onclick();
+  ui.handlers.pagehide({persisted: true});
+  assert.equal(fallback.hidden, true);
+  assert.equal(fallback.value, "");
+  assert.equal(toast.textContent, "");
+  assert.equal(button.textContent, "复制脱敏诊断报告");
+  assert.ok(![...timers.values()].some(t => [2000, 3000].includes(t.delay)));
+  const calls = writes;
+  assert.equal(await button.onclick(), false);
+  assert.equal(writes, calls);
+  ui.handlers.pageshow({persisted: true});
+  failWrite(new Error("late result"));
+  assert.equal(await late, false);
+  assert.equal(fallback.hidden, true);
+  assert.equal(toast.textContent, "");
+
+  ui.doc.execCommand = () => true;
+  assert.equal(await button.onclick(), true);
+  assert.equal(writes, calls);
+  ui.handlers.pagehide();
+  assert.equal(await button.onclick(), false);
+  assert.equal(toast.textContent, "");
+});
+
+test("diagnostic quota ignores an older setup reply and clears an unavailable snapshot", async () => {
+  const old = {capability: "supported", cli_version: "1.5.18", fetched_at: "2026-12-01T10:05:00Z",
+    stale: false, groups_count: 0, error_code: null};
+  const current = {capability: "unsupported", cli_version: "1.5.12", fetched_at: null,
+    stale: true, groups_count: null, error_code: "UNSUPPORTED"};
+  let status = {...base(), quota_diagnostic: old};
+  let read, allowStatus;
+  const ui = await boot(status, {apiGet: async endpoint => {
+    if (endpoint === "monitor/quota") return new Promise(resolve => { read = resolve; });
+    if (endpoint === "setup/status") return allowStatus ? allowStatus : status;
+    throw new Error("unavailable");
+  }});
+  assert.match(ui.api.buildDiagnosticReport(), /额度组数=0\n错误码: 无/);
+  let returnStatus;
+  allowStatus = new Promise(resolve => { returnStatus = resolve; });
+  const polling = ui.api.poll();
+  ui.api.renderQuota({schema_version: 1, groups: [], ...current, error: {code: "UNSUPPORTED"}});
+  returnStatus(status);
+  await polling;
+  assert.match(ui.api.buildDiagnosticReport(), /额度获取时间: 无成功查询记录 · 快照标记过期=是 · 额度组数=未知\n错误码: UNSUPPORTED/);
+
+  allowStatus = null;
+  status = {...status, quota_diagnostic: null};
+  await ui.api.poll();
+  read({schema_version: 1, groups: [], ...old});
+  await flushRequests();
+  assert.match(ui.api.buildDiagnosticReport(), /额度诊断: 未知/);
 });
