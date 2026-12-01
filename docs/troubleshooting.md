@@ -40,7 +40,11 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 
 独立 probe 继承终端代理，附加参数仅 `--data-root`。终端通过而面板失败时，对比服务的用户/HOME、command、代理与数据根。probe 退出 0 表示检查通过，2 为阻塞；报告里的 `exit_code` 来自 CLI，仍须结合握手/目录阶段。
 
+`PERMISSION` 在 POSIX 上会区分缺少执行权限位、已有执行位但无法执行，以及路径访问失败。同目录可执行的数字后缀 `.old` 备份是自更新失权的线索。确认文件来源后，可按安装方式手动恢复服务用户所需的执行位。已有执行位时，检查文件归属、父目录权限、ACL 及挂载点的 `noexec` 选项。
+
 `NETWORK`、`TLS`、`TIMEOUT` 先查阶段、出口/DNS、证书、代理与时限；`PROXY_AUTH` / `PROXY` 查 407、代理协议和容器可达性。`TRANSPORT` / `PROTOCOL` 查 JSON-RPC、EOF 和实际退出码。显式 RPC 错误不被泛化 stderr 覆盖，只有同阶段已识别的 stderr 信号才可辅助细化通用错误。通用 `-32000` 或 403 无法单独判断登录或封禁。错误映射见 [errors.py](../agy_provider/errors.py)。
+
+`AUTH` 表示认证检查未通过。此前已登录时，先核对 AstrBot 运行环境的代理和 Google 认证域名连通性，再重新检测。首次登录或确认授权失效时，用 AstrBot 服务用户完成官方登录。登录命令成功后仍需通过 ACP 会话检查。
 
 ## RATE_LIMIT / QUOTA 与 #14
 

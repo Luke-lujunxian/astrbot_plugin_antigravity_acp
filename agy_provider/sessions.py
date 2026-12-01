@@ -333,7 +333,6 @@ class Runtime:
         self.shutdown: asyncio.Task | None = None
         self.callers = 0
         self.stopped = False
-        self.info: LaunchInfo | None = None
         self.info_lock = asyncio.Lock()
         self.models_lock = asyncio.Lock()
         self.model_cache: list[str] = []
@@ -374,9 +373,7 @@ class Runtime:
         async with self.info_lock:
             if self.stopped:
                 raise AgyError("CLOSED", "插件已停用或重新加载。")
-            if self.info is None:
-                self.info = await discover(self.settings)
-            return self.info
+            return await discover(self.settings)
 
     def _retire(self, key: str, session: Session, reason: str | None = None) -> asyncio.Task:
         """Under the pool condition, transfer the key and its slot to one closer."""

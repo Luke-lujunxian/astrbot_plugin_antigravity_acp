@@ -42,8 +42,8 @@ const stages = {
   model_selection: "检查模型档位", complete: "检查通过",
 };
 const loginStates = {
-  idle: "等待登录", starting: "正在启动", waiting: "等待授权",
-  verifying: "正在验证", complete: "登录已验证", failed: "登录未完成", cancelled: "已取消",
+  starting: "正在启动", waiting: "等待授权",
+  verifying: "正在验证", failed: "登录操作未完成", cancelled: "已取消",
 };
 const effortLabels = {default: "CLI默认", low: "低", medium: "中", high: "高", invalid: "无效配置"};
 const toolsModeLabels = {chat: "纯聊天", inherit: "跟随总闸", tools: "工具模式", invalid: "无效配置"};
@@ -98,12 +98,23 @@ const faultLabels = {
   CANCELLED: "已取消", EMPTY: "空响应", UPSTREAM: "上游异常", PROTOCOL: "协议异常",
   TOOL_PERMISSION: "工具权限受限",
 };
+const permissionDetails = {
+  path_access_denied: "无法访问 CLI 路径",
+  missing_execute_bits: "CLI 缺少执行权限位",
+  missing_execute_bits_with_backup: "CLI 缺少执行权限位，同目录发现可执行的旧版备份",
+  execute_denied: "CLI 已有执行权限位但无法执行",
+};
 
 // 官方 CLI 额度固定脱敏错误文案（严格按契约 error.code 映射）
 const quotaErrorMessages = {
-  AUTH: "尚未登录或登录态已失效，请前往「环境与认证」完成登录后再刷新额度。",
-  TIMEOUT: "额度查询超时（超过 30 秒），请检查网络或代理设置后重试。",
+  AUTH: "额度查询的认证检查未通过。若此前已登录，请先检查网络或代理能否连接 Google 认证域名。需要登录时请前往「环境与认证」。",
+  NETWORK: "额度查询遇到网络异常，请检查网络、DNS 和代理后重试。",
+  TLS: "额度查询遇到 TLS 连接异常，请检查代理连通性、证书链和系统时间。",
+  PROXY: "额度查询无法通过代理连接，请检查代理配置和连接状态。",
+  PROXY_AUTH: "额度查询的代理认证失败，请检查代理认证配置。",
+  TIMEOUT: "额度查询超时，请检查网络或代理设置后重试。",
   NOT_INSTALLED: "未检测到官方 AGY CLI，请先在「环境与认证」完成安装配置。",
+  PERMISSION: "无法执行 AGY CLI，请在「环境与认证」重新检测并检查权限。",
   UNSUPPORTED: "当前官方 CLI 版本暂不支持额度查询，请升级 CLI 后重试。",
   QUOTA_FORMAT: "未能解析官方 CLI 返回的额度信息，请稍后重试或检查 CLI 版本。",
   QUOTA_FAILED: "官方 CLI 额度查询失败，请稍后重试。",
@@ -474,12 +485,14 @@ function buildDiagnosticReport() {
   const stageText = stage === diagUnknown ? diagChoice(report.stage, ["configuration", "interrupted"]) : `${stage} (${stages[stage]})`;
   const doctorError = report.status === "pending" ? "未执行" : report.status === "checking" ? "检测中"
     : report.status === "passed" && report.error_code == null ? "无" : diagError(report.error_code);
+  const permissionDetail = report.error_code === "PERMISSION" ? diagKey(report.permission_detail, permissionDetails) : diagUnknown;
 
   lines.push(
     "",
     "[环境自检]",
     `自检状态: ${doctorStatusLabels[diagKey(report.status, doctorStatusLabels)] ?? diagUnknown} · 阶段: ${stageText}`,
     `错误码: ${doctorError} · 退出码=${Number.isSafeInteger(report.exit_code) ? report.exit_code : diagUnknown}${data.action_error ? ` · 最近操作错误=${diagError(data.action_error)}` : ""}`,
+    ...(permissionDetail === diagUnknown ? [] : [`CLI 权限: ${permissionDetails[permissionDetail]}`]),
     `可用模型数: ${diagCount(report.model_count)}`,
     `代理模式: ${diagChoice(report.proxy_mode, ["inherit", "custom", "direct"])} · 认证桥接: ${formatDiagBool(report.auth_bridge, "开启", "关闭")}`,
     `组件模式: ${diagChoice(report.customizations_mode, ["inherit", "minimal"])} · 精简状态: ${diagKey(report.minimal_tools_status, minimalToolsLabels)}`,
@@ -3289,8 +3302,8 @@ function render(data, diagRequest = ++quotaDiagRequest) {
     caps ? kvItem("ACP 能力声明", formatDiagCapabilities(caps)) : null,
   ].filter(Boolean));
 
-  const errorLabels = {NOT_INSTALLED: "未找到 CLI", COMMAND_NOT_FOUND: "配置路径无效", STARTUP_EXIT: "握手前退出", CLI_WRAPPER: "启动脚本不兼容"};
-  badge("check-badge", data.busy ? stages[r.stage] || "正在检测" : passed ? "环境就绪" : errorLabels[r.error_code] || r.error_code || "等待检测", passed ? "ready" : r.error_code ? "error" : "");
+  const errorLabels = {NOT_INSTALLED: "未找到 CLI", COMMAND_NOT_FOUND: "配置路径无效", STARTUP_EXIT: "握手前退出", CLI_WRAPPER: "启动脚本不兼容", PERMISSION: "CLI 权限异常", AUTH: "认证检查未通过"};
+  badge("check-badge", data.busy ? stages[r.stage] || "正在检测" : passed ? "环境就绪" : errorLabels[r.error_code] || faultLabels[r.error_code] || r.error_code || "等待检测", passed ? "ready" : r.error_code ? "error" : "");
   $("check-hint").textContent = data.busy
     ? `正在${stages[r.stage] || "检查环境"}…`
     : passed
@@ -3302,15 +3315,19 @@ function render(data, diagRequest = ++quotaDiagRequest) {
   if (r.error_code !== previousInstallError && ["NOT_INSTALLED", "COMMAND_NOT_FOUND", "STARTUP_EXIT", "CLI_WRAPPER"].includes(r.error_code)) $("install-details").open = true;
   previousInstallError = r.error_code;
 
-  badge("login-badge", passed ? "已连接" : loginStates[login.state] || "等待登录", passed ? "ready" : login.state === "failed" ? "error" : "");
+  const loginCheckFailed = login.state === "failed" && login.cli_login_completed === true;
+  const loginStatus = loginCheckFailed ? "登录后检查未通过" : loginStates[login.state] || "待验证";
+  badge("login-badge", passed ? "已连接" : loginStatus, passed ? "ready" : login.state === "failed" ? "error" : "");
   $("login").disabled = busy || !r.cli_version;
   $("login").textContent = passed ? "重新登录" : "开始官方登录";
   $("cancel-login").hidden = !activeLogin(login) || !login.owned;
   $("cancel-login").disabled = pending;
   $("login-hint").textContent = activeLogin(login)
-    ? `${login.owned ? "请在浏览器完成授权" : "另一位管理员正在登录"}（剩余 ${login.expires_in}s）`
+    ? `${!login.owned ? "另一位管理员正在登录" : login.state === "verifying" ? "正在验证，请稍候" : "请在浏览器完成授权"}（剩余 ${login.expires_in}s）`
     : passed ? ""
-    : login.state === "failed" ? `登录未完成（${login.error_code}），请重试或使用终端登录。`
+    : loginCheckFailed ? `官方登录命令已完成，后续检查未通过（${diagError(login.error_code)}）。请根据上方检测提示排查。`
+    : login.state === "failed" ? `官方登录操作未完成（${diagError(login.error_code)}），请排查后重试。`
+    : r.status === "blocked" ? ""
     : "请启动官方登录并在浏览器完成授权。";
   $("authorization").hidden = !login.url || !login.owned;
   setInputValue("auth-url", login.owned ? login.url : "");

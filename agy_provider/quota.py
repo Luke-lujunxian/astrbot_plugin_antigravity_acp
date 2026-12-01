@@ -14,18 +14,21 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .errors import AgyError, remote_error
+from .errors import AUTH_HINT, AgyError, classified_error, remote_error
 from .process import build_child_env, capture, cli_version, resolve_binary, spawn, stop_process
 
 CACHE_TTL_SECONDS = 60
 RETRY_COOLDOWN_SECONDS = 60
 MANUAL_RETRY_ERRORS = {"AUTH", "NOT_INSTALLED", "UNSUPPORTED"}
 CONNECTION_ERRORS = {"PROXY", "PROXY_AUTH", "NETWORK", "TLS"}
+QUERY_DIAGNOSTICS = CONNECTION_ERRORS | {"TIMEOUT", "AUTH"}
 
 MESSAGES = {
-    "AUTH": "请在环境与认证页完成官方 CLI 登录。",
+    **{code: classified_error(code).public_message for code in CONNECTION_ERRORS},
+    "AUTH": AUTH_HINT,
     "TIMEOUT": "额度查询超时。",
     "NOT_INSTALLED": "未找到配置的 AGY CLI。",
+    "PERMISSION": "无法执行 AGY CLI，请在环境与认证页重新检测并检查权限。",
     "UNSUPPORTED": "此 CLI 未确认支持无生成的额度查询。",
     "QUOTA_FORMAT": "CLI 返回的额度格式无法识别。",
     "QUOTA_FAILED": "官方 CLI 未能完成额度查询。",
@@ -39,19 +42,25 @@ def _label(value):
     return value
 
 
-def _groups(raw):
+def _query_error(reason, stderr, default, exit_code):
+    detail = remote_error(f"{reason[:4096]}\n{stderr}", strict_auth=True)
+    if detail.code in QUERY_DIAGNOSTICS:
+        detail.exit_code = exit_code
+        return detail
+    return AgyError(default, MESSAGES[default], exit_code=exit_code)
+
+
+def _groups(raw, *, stderr="", exit_code=None):
     try:
         payload = json.loads(raw)
         if not isinstance(payload, dict) or not isinstance(payload.get("status"), str):
             raise ValueError
         if payload["status"].lower() not in {"success", "complete"}:
             reason = str(payload.get("error", ""))
-            detail = remote_error(reason[:4096])
-            if detail.code in CONNECTION_ERRORS:
-                raise detail
-            if "authenticat" in reason.lower():
-                raise AgyError("AUTH", MESSAGES["AUTH"])
-            raise AgyError("QUOTA_FAILED", MESSAGES["QUOTA_FAILED"])
+            default = "AUTH" if "authenticat" in reason.lower() else "QUOTA_FAILED"
+            raise _query_error(reason, stderr, default, exit_code)
+        if exit_code:
+            raise ValueError
         command = payload["command"]
         if command["name"] != "usage" or ("num_turns" in payload and (type(payload["num_turns"]) is not int or payload["num_turns"] != 0)):
             raise ValueError
@@ -85,7 +94,11 @@ def _groups(raw):
             projected.append({"name": _label(group["name"]), "models_shared": models, "buckets": buckets})
         return projected
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
-        raise AgyError("QUOTA_FORMAT", MESSAGES["QUOTA_FORMAT"]) from None
+        if exit_code:
+            tail = raw[-4096:]
+            reason = tail if isinstance(tail, str) else tail.decode("utf-8", "replace")
+            raise _query_error(reason, stderr, "QUOTA_FAILED", exit_code) from None
+        raise _query_error("", stderr, "QUOTA_FORMAT", exit_code) from None
 
 
 async def _usage(binary, env, cwd):
@@ -102,10 +115,13 @@ async def _usage(binary, env, cwd):
         tail = b""
         while chunk := await proc.stderr.read(4096):
             window = tail + chunk.lower()
-            if any(marker in window for marker in (b"accounts.google.com/", b"oauth2/auth",
-                    b"authentication failed", b"authorization code", b"sign in to continue")):
-                detail = remote_error(window.decode("utf-8", "replace"))
-                if detail.code == "PROXY_AUTH":
+            if any(marker in window for marker in (
+                b"accounts.google.com/o/oauth2/auth?",
+                b"accounts.google.com/o/oauth2/v2/auth?",
+                b"authorization code", b"sign in to continue",
+            )):
+                detail = remote_error(window.decode("utf-8", "replace"), strict_auth=True)
+                if detail.code in QUERY_DIAGNOSTICS:
                     raise detail
                 raise AgyError("AUTH", MESSAGES["AUTH"])
             if b"unknown flag" in window or b"unknown command" in window:
@@ -118,19 +134,7 @@ async def _usage(binary, env, cwd):
         proc.stdin.close()
         out, err = await asyncio.gather(*tasks)
         rc = await proc.wait()
-        if rc != 0:
-            detail = remote_error(err.decode("utf-8", "replace"))
-            if detail.code in CONNECTION_ERRORS:
-                detail.exit_code = rc
-                raise detail
-            if b"authentication failed" in out.lower():
-                raise AgyError("AUTH", MESSAGES["AUTH"], exit_code=rc)
-            raise AgyError("QUOTA_FAILED", MESSAGES["QUOTA_FAILED"], exit_code=rc)
-        try:
-            return _groups(out)
-        except AgyError as exc:
-            exc.exit_code = rc
-            raise
+        return _groups(out, stderr=err.decode("utf-8", "replace"), exit_code=rc)
     finally:
         try:
             await stop_process(proc)
