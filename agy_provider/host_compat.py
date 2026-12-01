@@ -29,6 +29,8 @@ class _Patch:
     fallback: Any = None
     responses_wrapper: Any = None
     fallback_wrapper: Any = None
+    follow_up: Any = None
+    follow_up_wrapper: Any = None
 
 
 _patches: dict[type, _Patch] = {}
@@ -36,7 +38,7 @@ _replay_scope: ContextVar[Any] = ContextVar("agy_replay_scope", default=None)
 
 
 def max_steps_notice(provider, signal) -> str | None:
-    """Read the 4.29.4 runner's forced step from the current request scope."""
+    """Read the native runner's forced step from the current request scope."""
     scope = _replay_scope.get()
     if scope is None or signal is None:
         return None
@@ -54,7 +56,7 @@ def max_steps_notice(provider, signal) -> str | None:
 
 
 def _install_replay_guard(runner_cls, state):
-    """4.29.4 catches all Exception instances even after stream output.
+    """Both checked runners advance to another candidate on a provider exception.
 
     Keep its native fallback policy before output. After an ACP no-replay
     failure, intercept subsequent candidates at the request boundary, so none
@@ -73,6 +75,14 @@ def _install_replay_guard(runner_cls, state):
             return state.responses(self, *args, **kwargs)
 
         provider = getattr(self, "provider", None)
+        # A foreign primary may promote ACP midway through a skills_like run.
+        # Choose the schema before the native candidate builds its payload and
+        # keep it through host tool execution. A later foreign candidate gets
+        # its original schema back. reset() creates a fresh signal per run.
+        signal = getattr(self, "_abort_signal", None)
+        if (scope["blocked"] is None and signal is not None
+                and getattr(self, "_agy_skills_like_signal", None) is signal):
+            self.tool_schema_mode = "full" if _owned(provider, state) else "skills_like"
         if scope["blocked"] is None and not _owned(provider, state):
             return state.responses(self, *args, **kwargs)
 
@@ -163,7 +173,7 @@ class _AcpContextCounter:
         return self.counter.count_tokens(messages, trusted_token_usage)
 
 
-async def _close_matching_turns(provider, signal, logger):
+async def _close_matching_turns(providers, signal, logger):
     """Await full ToolTurn.close, including stream/session lease release.
 
     Snapshot by signal identity, never by shared chat/session ID. ToolTurn.close
@@ -172,9 +182,10 @@ async def _close_matching_turns(provider, signal, logger):
     """
     if signal is None:
         return
-    runtime = getattr(provider, "runtime", None)
-    turns = getattr(runtime, "turns", {})
-    selected = [turn for turn in list(turns.values()) if turn.signal is signal]
+    selected = []
+    for provider in providers:
+        runtime = getattr(provider, "runtime", None)
+        selected.extend(turn for turn in getattr(runtime, "turns", {}).values() if turn.signal is signal)
     if not selected:
         return
 
@@ -257,9 +268,12 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
             bound.arguments["custom_token_counter"] = _AcpContextCounter(
                 counter, self, state
             )
-        if not uses_acp:
-            return await state.reset(*bound.args, **bound.kwargs)
         requested_mode = bound.arguments.get("tool_schema_mode", "full")
+        if not uses_acp:
+            result = await state.reset(*bound.args, **bound.kwargs)
+            if requested_mode == "skills_like":
+                self._agy_skills_like_signal = getattr(self, "_abort_signal", None)
+            return result
         bound.arguments["tool_schema_mode"] = "full"
         if requested_mode != "full":
             state.logger.info(
@@ -268,9 +282,9 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
                 requested_mode,
             )
         request = bound.arguments["request"]
-        if not getattr(request, "session_id", None) and not getattr(
-            request, "conversation_id", None
-        ):
+        if not (getattr(request, "session_id", None)
+                or getattr(request, "conversation_id", None)
+                or getattr(getattr(request, "conversation", None), "cid", None)):
             # A request may be shared by nested runners; never write onto the
             # caller's object, model or global config. Each reset owns one ID.
             request = copy.copy(request)
@@ -279,16 +293,20 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
             state.logger.info(
                 "AGY ACP 原生 runner：缺省会话使用独立 run 身份，不复用 QQ/父任务身份。"
             )
-        return await state.reset(*bound.args, **bound.kwargs)
+        result = await state.reset(*bound.args, **bound.kwargs)
+        if requested_mode == "skills_like" and fallback_providers:
+            self._agy_skills_like_signal = getattr(self, "_abort_signal", None)
+        return result
 
     @wraps(state.step)
     def step_wrapper(self, *args, **kwargs):
         # Capture before yielding: a later reset must not redirect cleanup to
         # the new runner's signal/runtime. None can never authorize cleanup.
-        provider = getattr(self, "provider", None)
+        providers = [getattr(self, "provider", None), *(getattr(self, "fallback_providers", None) or [])]
+        owned = [provider for provider in providers if _owned(provider, state)]
         signal = getattr(self, "_abort_signal", None)
         source = state.step(self, *args, **kwargs)
-        if not _owned(provider, state):
+        if not owned:
             # Even generator identity/close semantics remain exactly native
             # for other providers and disabled third-party wrapper chains.
             return source
@@ -302,7 +320,7 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
                     await source.aclose()
                 finally:
                     if state.enabled:
-                        await _close_matching_turns(provider, signal, state.logger)
+                        await _close_matching_turns(owned, signal, state.logger)
 
         return scoped_step()
 
@@ -310,6 +328,17 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
     _patches[runner_cls] = state
     runner_cls.reset, runner_cls.step_until_done = reset_wrapper, step_wrapper
     _install_replay_guard(runner_cls, state)
+    state.follow_up = getattr(runner_cls, "follow_up", None)
+    if callable(state.follow_up):
+        @wraps(state.follow_up)
+        def follow_up(self, *args, **kwargs):
+            # 4.30 restarts the same step, potentially after a built-in side effect
+            # invisible to the host. A declined ticket routes input to its own turn.
+            if hasattr(self, "_steering_signal") and _owned(getattr(self, "provider", None), state):
+                return None
+            return state.follow_up(self, *args, **kwargs)
+
+        state.follow_up_wrapper = runner_cls.follow_up = follow_up
     state.logger.info(
         "AGY ACP 原生 runner 兼容已安装：仅本插件 provider 使用 full、独立 run 身份和结束清理。"
     )
@@ -333,6 +362,8 @@ def uninstall_host_compat(runner_cls=None):
         runner_cls.reset = state.reset
     if runner_cls.step_until_done is state.step_wrapper:
         runner_cls.step_until_done = state.step
+    if state.follow_up_wrapper is not None and runner_cls.follow_up is state.follow_up_wrapper:
+        runner_cls.follow_up = state.follow_up
     if state.responses_wrapper is not None and runner_cls._iter_llm_responses is state.responses_wrapper:
         runner_cls._iter_llm_responses = state.responses
     if state.fallback_wrapper is not None and runner_cls._iter_llm_responses_with_fallback is state.fallback_wrapper:

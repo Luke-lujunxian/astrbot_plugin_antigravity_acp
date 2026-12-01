@@ -14,7 +14,7 @@ from pathlib import Path
 from .auth import bridge_auth
 from .config import Settings
 from .errors import AgyError, remote_error
-from .paths import windows_long_path
+from .paths import remove_tree_robust, windows_long_path
 from .windows_job import WindowsJob
 
 
@@ -369,6 +369,60 @@ def _guardrails(
     )
 
 
+def allocate_home(root: Path, *, canonical: bool) -> Path:
+    root = windows_long_path(root)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if canonical:
+        # Resolve the configured data-root alias before creating the private home.
+        # The CLI cwd and read_target then share the same canonical workspace.
+        root = root.resolve(strict=True)
+    return Path(tempfile.mkdtemp(prefix="session-", dir=root))
+
+
+def populate_home(
+    home: Path,
+    system: str,
+    tools_mode: bool = False,
+    *,
+    settings: Settings | None = None,
+    read_allowed: bool = False,
+    search_allowed: bool | None = None,
+    has_mcp: bool | None = None,
+) -> None:
+    app_dir = home / "agy"
+    app_dir.mkdir(mode=0o700)
+    workspace = home / "workspace"
+    workspace.mkdir(mode=0o700)
+    # All sessions (tools and text-only chat) run on the default agent with
+    # workspace AGENTS.md rather than a custom --agent, because CLI >= 1.5.17
+    # bills custom agents at a 4x quota multiplier. Built-in tools in chat
+    # mode remain blocked by strict toolPermission and transport ToolBroker=None.
+    if tools_mode:
+        search_flag = (
+            (settings is not None and settings.enable_tools and settings.builtin_search_web == "allow")
+            if search_allowed is None else bool(search_allowed)
+        )
+        guardrails = _guardrails(
+            mcp_tools=True,
+            read_allowed=read_allowed,
+            search_allowed=search_flag,
+            has_mcp=has_mcp,
+        )
+    else:
+        guardrails = _guardrails(mcp_tools=False)
+    files = {
+        workspace / "AGENTS.md": guardrails + system + "\n",
+        app_dir / "settings.json": json.dumps(
+            {"toolPermission": "strict", "agentMode": ""}
+        ),
+    }
+    if settings is not None and settings.auth_bridge:
+        bridge_auth(home)
+    for path, content in files.items():
+        path.write_text(content, encoding="utf-8")
+        path.chmod(0o600)
+
+
 def make_home(
     root: Path,
     system: str,
@@ -379,48 +433,12 @@ def make_home(
     search_allowed: bool | None = None,
     has_mcp: bool | None = None,
 ) -> Path:
-    root = windows_long_path(root)
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if tools_mode and read_allowed:
-        # Resolve the configured data-root alias before creating the private home.
-        # The CLI cwd and read_target then share the same canonical workspace.
-        root = root.resolve(strict=True)
-    home = Path(tempfile.mkdtemp(prefix="session-", dir=root))
+    home = allocate_home(root, canonical=tools_mode and read_allowed)
     try:
-        app_dir = home / "agy"
-        app_dir.mkdir(mode=0o700)
-        workspace = home / "workspace"
-        workspace.mkdir(mode=0o700)
-        # All sessions (tools and text-only chat) run on the default agent with
-        # workspace AGENTS.md rather than a custom --agent, because CLI >= 1.5.17
-        # bills custom agents at a 4x quota multiplier. Built-in tools in chat
-        # mode remain blocked by strict toolPermission and transport ToolBroker=None.
-        if tools_mode:
-            search_flag = (
-                (settings is not None and settings.enable_tools and settings.builtin_search_web == "allow")
-                if search_allowed is None else bool(search_allowed)
-            )
-            guardrails = _guardrails(
-                mcp_tools=True,
-                read_allowed=read_allowed,
-                search_allowed=search_flag,
-                has_mcp=has_mcp,
-            )
-        else:
-            guardrails = _guardrails(mcp_tools=False)
-        files = {
-            workspace / "AGENTS.md": guardrails + system + "\n",
-            app_dir / "settings.json": json.dumps(
-                {"toolPermission": "strict", "agentMode": ""}
-            ),
-        }
-        if settings is not None and settings.auth_bridge:
-            bridge_auth(home)
-        for path, content in files.items():
-            path.write_text(content, encoding="utf-8")
-            path.chmod(0o600)
+        populate_home(home, system, tools_mode, settings=settings, read_allowed=read_allowed,
+                      search_allowed=search_allowed, has_mcp=has_mcp)
     except BaseException:
-        shutil.rmtree(home, ignore_errors=True)
+        remove_tree_robust(home, strict=True)
         raise
     return home
 

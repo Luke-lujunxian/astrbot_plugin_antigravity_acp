@@ -2,7 +2,6 @@
 
 import asyncio
 import re
-import shutil
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -27,7 +26,7 @@ from .messages import (
 )
 from .models import catalog, select
 from .paths import remove_tree_robust, windows_long_path
-from .process import LaunchInfo, discover, launch_args, make_home
+from .process import LaunchInfo, allocate_home, discover, launch_args, populate_home
 from .telemetry import TelemetryTracker, TurnMeter
 from .tools import ToolBroker, ToolSnapshot
 from .transport import AcpClient, Event
@@ -227,6 +226,23 @@ class TimedOutTool:
     transient_hash: str
 
 
+async def _join_owned(task):
+    """Finish a resource transition before delivering even repeated cancellation."""
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        except Exception:
+            break
+    try:
+        return task.result()
+    finally:
+        if cancelled is not None:
+            raise cancelled
+
+
 @dataclass
 class Session:
     client: AcpClient | None = None
@@ -243,6 +259,7 @@ class Session:
     host_expected: list[str] = field(default_factory=list)
     sent_window: SentWindow | None = None
     busy: bool = False
+    retire_on_release: bool = False
     used_at: float = field(default_factory=time.monotonic)
     lifecycle: asyncio.Lock = field(default_factory=asyncio.Lock)
     finalization_signal: asyncio.Event | None = None
@@ -273,18 +290,21 @@ class Session:
             await self.close_unlocked()
 
     async def close_unlocked(self) -> None:
+        await _join_owned(asyncio.create_task(self._cleanup()))
+
+    async def _cleanup(self) -> None:
         try:
             try:
                 if self.broker:
                     await self.broker.close()
+                    self.broker = None
             finally:
-                self.broker = None
                 if self.client:
                     await self.client.close()
+                    self.client = None
         finally:
-            self.client = None
-            if self.home:
-                await asyncio.to_thread(remove_tree_robust, self.home)
+            if self.home and self.client is None:
+                await asyncio.to_thread(remove_tree_robust, self.home, strict=True)
                 self.home = None
             self.host_expected.clear()
             self.sent_window = None
@@ -304,9 +324,13 @@ class Runtime:
         self.settings = settings
         self.root = windows_long_path(root / ("runtime-" + uuid.uuid4().hex))
         self.sessions: dict[str, Session] = {}
-        self.key_locks: dict[str, tuple[asyncio.Lock, int]] = {}
-        self.pool_lock = asyncio.Lock()
-        self.slots = asyncio.Semaphore(settings.max_concurrent)
+        self.pool = asyncio.Condition()
+        self.retiring: dict[str, tuple[Session, asyncio.Task]] = {}
+        # Each cold waiter may claim one retiring slot. None means the close
+        # finished and that slot is reserved until admission or cancellation.
+        self.reservations: dict[str, str | None] = {}
+        self.active_leases = 0
+        self.shutdown: asyncio.Task | None = None
         self.callers = 0
         self.stopped = False
         self.info: LaunchInfo | None = None
@@ -327,13 +351,15 @@ class Runtime:
         self.failure_guard = FailureGuard(clock=clock)
 
     def pool_stats(self) -> dict[str, int]:
-        live_processes = sum(
-            1
-            for s in self.sessions.values()
-            if s.client is not None and s.client.alive
-        )
+        owned = [*self.sessions.values(), *(s for s, _ in self.retiring.values())]
+        live_processes = 0
+        for session in owned:
+            client = session.client
+            if client is not None:
+                proc = getattr(client, "proc", None)
+                live_processes += (proc.returncode is None if proc is not None else client.alive)
         return {
-            "active_sessions": len(self.sessions),
+            "active_sessions": len(owned),
             "max_sessions": self.settings.max_sessions,
             "live_processes": live_processes,
             "active_tool_turns": len(self.turns),
@@ -352,80 +378,123 @@ class Runtime:
                 self.info = await discover(self.settings)
             return self.info
 
+    def _retire(self, key: str, session: Session, reason: str | None = None) -> asyncio.Task:
+        """Under the pool condition, transfer the key and its slot to one closer."""
+        async def close():
+            try:
+                await session.close()
+            except Exception:
+                # Keep the slot and path for a later sweep or shutdown retry.
+                logger.error("AGY 会话回收失败，将重试。")
+                raise
+            async with self.pool:
+                del self.retiring[key]
+                for target, victim in self.reservations.items():
+                    if victim == key:
+                        self.reservations[target] = None
+                        break
+                self.pool.notify_all()
+
+        self.sessions.pop(key, None)
+        task = asyncio.create_task(close(), name="agy:retire-session")
+        self.retiring[key] = (session, task)
+        # An eviction can outlive the requesting waiter.
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        if reason:
+            self.telemetry.record_eviction(key, reason)
+        return task
+
+    def _claim_retiring_slot(self, key: str) -> bool:
+        claimed = self.reservations.values()
+        for retiring_key, (_, closer) in self.retiring.items():
+            if retiring_key not in claimed and not closer.done():
+                self.reservations[key] = retiring_key
+                return True
+        idle = ((k, s) for k, s in self.sessions.items() if not s.busy)
+        victim = min(idle, key=lambda pair: pair[1].used_at, default=None)
+        if victim is None:
+            return False
+        old_key, session = victim
+        self._retire(old_key, session, "pool_evicted")
+        self.reservations[key] = old_key
+        return True
+
+    async def _reserve(self, key: str, deadline: float) -> Session:
+        claimed = False
+        async with self.pool:
+            try:
+                while True:
+                    if self.stopped:
+                        raise AgyError("CLOSED", "插件已停用或重新加载。")
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise TimeoutError
+                    if self.sweeper is None:
+                        self.sweeper = asyncio.create_task(self._sweep(), name="agy:idle-reaper")
+                    if (self.active_leases >= self.settings.max_concurrent
+                            or key in self.retiring or (not claimed and key in self.reservations)):
+                        await self.pool.wait()
+                        continue
+                    session = self.sessions.get(key)
+                    if session is None:
+                        held = len(self.sessions) + len(self.retiring)
+                        held += sum(victim is None for victim in self.reservations.values())
+                        slot_ready = claimed and self.reservations[key] is None
+                        if slot_ready or held < self.settings.max_sessions:
+                            session = self.sessions[key] = Session()
+                        elif not claimed:
+                            claimed = self._claim_retiring_slot(key)
+                    if session is not None and not session.busy:
+                        self.active_leases += 1
+                        session.busy = True
+                        return session
+                    await self.pool.wait()
+            finally:
+                if claimed:
+                    del self.reservations[key]
+                    self.pool.notify_all()
+
+    async def _release(self, key: str, session: Session, temporary: bool) -> None:
+        async with self.pool:
+            self.callers -= 1
+            self.active_leases -= 1
+            session.busy = False
+            session.used_at = time.monotonic()
+            cleanup = None
+            if self.sessions.get(key) is session:
+                dead = session.client is not None and not session.client.alive
+                if temporary or self.stopped or session.retire_on_release or session.client is None or dead:
+                    reason = ("process_dead" if dead and not temporary and not self.stopped
+                              and self.telemetry.peek_tombstone(key) is None else None)
+                    cleanup = self._retire(key, session, reason)
+            elif key in self.retiring and self.retiring[key][0] is session:
+                cleanup = self.retiring[key][1]
+            self.pool.notify_all()
+        if cleanup:
+            await cleanup
+
     @asynccontextmanager
-    async def lease(self, key: str, temporary: bool):
+    async def lease(self, key: str, temporary: bool, *, deadline: float | None = None):
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用或重新加载。")
         if self.callers >= self.settings.max_pending + self.settings.max_concurrent:
             raise AgyError("BUSY", "AGY 等待队列已满，请稍后再试。")
         self.callers += 1
-        lock, refs = self.key_locks.get(key, (asyncio.Lock(), 0))
-        self.key_locks[key] = (lock, refs + 1)
-        locked = acquired = False
         session = None
         try:
+            loop = asyncio.get_running_loop()
+            if deadline is None:
+                deadline = loop.time() + self.settings.queue_timeout
             try:
-                async with asyncio.timeout(self.settings.queue_timeout):
-                    await lock.acquire()
-                    locked = True
-                    await self.slots.acquire()
-                    acquired = True
+                async with asyncio.timeout_at(deadline):
+                    session = await self._reserve(key, deadline)
             except TimeoutError:
                 raise AgyError("BUSY", "等待 AGY 会话超时，请稍后再试。") from None
-            async with self.pool_lock:
-                if self.stopped:
-                    raise AgyError("CLOSED", "插件已停用或重新加载。")
-                if self.sweeper is None:
-                    self.sweeper = asyncio.create_task(
-                        self._sweep(), name="agy:idle-reaper"
-                    )
-                session = self.sessions.get(key)
-                if session is None:
-                    if len(self.sessions) >= self.settings.max_sessions:
-                        idle = [(k, s) for k, s in self.sessions.items() if not s.busy]
-                        if not idle:
-                            raise AgyError("BUSY", "AGY 会话池已满。")
-                        old_key, old = min(idle, key=lambda pair: pair[1].used_at)
-                        await old.close()
-                        del self.sessions[old_key]
-                        self.telemetry.record_eviction(old_key, "pool_evicted")
-                    session = self.sessions[key] = Session()
-                session.busy = True
-            yield session
-        finally:
             try:
-                if session:
-                    async with self.pool_lock:
-                        session.used_at = time.monotonic()
-                        session.busy = False
-                        if (
-                            temporary
-                            or self.stopped
-                            or session.client is None
-                            or not session.client.alive
-                        ):
-                            dead_idle = (
-                                not temporary
-                                and not self.stopped
-                                and session.client is not None
-                                and not session.client.alive
-                                and self.telemetry.peek_tombstone(key) is None
-                            )
-                            await session.close()
-                            if self.sessions.get(key) is session:
-                                del self.sessions[key]
-                            if dead_idle:
-                                self.telemetry.record_eviction(key, "process_dead")
+                yield session
             finally:
-                if acquired:
-                    self.slots.release()
-                if locked:
-                    lock.release()
-                _, refs = self.key_locks[key]
-                if refs == 1:
-                    del self.key_locks[key]
-                else:
-                    self.key_locks[key] = (lock, refs - 1)
+                await _join_owned(asyncio.create_task(self._release(key, session, temporary)))
+        finally:
+            if session is None:
                 self.callers -= 1
 
     async def open(
@@ -466,18 +535,20 @@ class Runtime:
             and self.settings.builtin_search_web == "allow"
         )
         tools_mode = has_mcp or read_allowed or search_allowed
-        session.home = await asyncio.to_thread(
-            make_home,
-            self.root,
-            system,
-            tools_mode=tools_mode,
-            settings=self.settings,
-            read_allowed=read_allowed,
-            search_allowed=search_allowed,
-            has_mcp=has_mcp,
-        )
-        session.client = AcpClient(self.settings)
+        def create_home():
+            # The lifecycle lock covers the worker until it has stopped writing.
+            # Publish ownership immediately after exclusive directory creation.
+            session.home = allocate_home(self.root, canonical=tools_mode and read_allowed)
+            populate_home(
+                session.home, system, tools_mode=tools_mode, settings=self.settings,
+                read_allowed=read_allowed, search_allowed=search_allowed, has_mcp=has_mcp,
+            )
+
         try:
+            await _join_owned(asyncio.create_task(asyncio.to_thread(create_home)))
+            if self.stopped:
+                raise AgyError("CLOSED", "插件已停用。")
+            session.client = AcpClient(self.settings)
             await session.client.start(
                 launch_args(
                     info,
@@ -539,6 +610,7 @@ class Runtime:
         host_signal: asyncio.Event | None = None,
         finalizing: bool = False,
         late_tool_result: bool = False,
+        queue_deadline: float | None = None,
     ) -> AsyncIterator[Event]:
         temporary = key is None
         local_meter = meter
@@ -554,7 +626,7 @@ class Runtime:
                 tool_schema_bytes=getattr(snapshot, "schema_bytes", 0) if snapshot else 0,
             )
 
-        async with self.lease(key or uuid.uuid4().hex, temporary) as session:
+        async with self.lease(key or uuid.uuid4().hex, temporary, deadline=queue_deadline) as session:
             tail = tool_continuation_tail(request.messages)
             if late_tool_result:
                 timed_out_tool = session.timed_out_tool
@@ -891,6 +963,8 @@ class Runtime:
                         if (
                             host_signal is not None
                             and not host_signal.is_set()
+                            and not self.stopped
+                            and session.client is not None
                             and session.client.alive
                         ):
                             # Never reuse the interrupted native prompt. Keep the
@@ -944,46 +1018,55 @@ class Runtime:
                         status="cancelled" if cancelled else "error",
                         error_code=error_code,
                     )
-                    if not retain_for_late_result:
-                        await session.close()
+                    session.retire_on_release = not retain_for_late_result
                 elif local_meter.context["upstream_compaction_detected"]:
                     # Delivery/host tool continuations have reached a terminal
                     # state. Never retire midway through a tool side effect.
                     if not temporary and not self.stopped:
                         self.telemetry.record_eviction(key, "upstream_compaction_detected")
-                    await session.close()
+                    session.retire_on_release = True
 
     async def _sweep(self) -> None:
-        try:
-            while True:
-                await asyncio.sleep(min(30, self.settings.idle_ttl))
-                async with self.pool_lock:
-                    now = time.monotonic()
-                    for key, session in list(self.sessions.items()):
-                        if (
-                            not session.busy
-                            and now - session.used_at >= self.settings.idle_ttl
-                        ):
-                            await session.close()
-                            del self.sessions[key]
-                            self.telemetry.record_eviction(key, "idle_expired")
-        except asyncio.CancelledError:
-            return
+        while True:
+            await asyncio.sleep(min(30, self.settings.idle_ttl))
+            async with self.pool:
+                now = time.monotonic()
+                for key, (session, task) in list(self.retiring.items()):
+                    if task.done():
+                        self._retire(key, session)
+                for key, session in list(self.sessions.items()):
+                    if not session.busy and now - session.used_at >= self.settings.idle_ttl:
+                        self._retire(key, session, "idle_expired")
 
     async def close(self) -> None:
         self.stopped = True
-        await asyncio.gather(*(turn.close() for turn in list(self.turns.values())))
-        self.turns.clear()
+        if self.shutdown is not None and self.shutdown.done():
+            if self.shutdown.cancelled() or self.shutdown.exception() is not None:
+                self.shutdown = None
+        if self.shutdown is None:
+            self.shutdown = asyncio.create_task(self._shutdown(), name="agy:runtime-close")
+        await _join_owned(self.shutdown)
+
+    async def _shutdown(self) -> None:
+        async with self.pool:
+            self.pool.notify_all()
         if self.sweeper:
             self.sweeper.cancel()
             await asyncio.gather(self.sweeper, return_exceptions=True)
-        async with self.pool_lock:
-            await asyncio.gather(
-                *(session.close() for session in self.sessions.values())
-            )
-            self.sessions.clear()
-        # Busy callers own their final release; avoid deleting their files during
-        # cleanup races. Empty runtime directories can always be removed safely.
+        turns = list(self.turns.values())
+        turn_results = await asyncio.gather(*(turn.close() for turn in turns), return_exceptions=True)
+        self.turns.clear()
+        async with self.pool:
+            for key, (session, task) in list(self.retiring.items()):
+                if task.done():
+                    self._retire(key, session)
+            for key, session in list(self.sessions.items()):
+                self._retire(key, session)
+            pending = [task for _, task in self.retiring.values()]
+        results = await asyncio.gather(*pending, return_exceptions=True)
+        for result in (*turn_results, *results):
+            if isinstance(result, BaseException):
+                raise result
         try:
             self.root.rmdir()
         except OSError:

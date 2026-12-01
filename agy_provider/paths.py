@@ -35,21 +35,26 @@ def plugin_data_root(base: Path | None = None) -> Path:
     return base / "astrbot_plugin_antigravity_acp"
 
 
-def remove_tree_robust(path: Path) -> None:
+def remove_tree_robust(path: Path, *, strict: bool = False) -> None:
     """在线程中删除隔离目录；在 Windows 上对短暂的子进程句柄释放延迟做有界重试。"""
     target = windows_long_path(path)
     attempts = 6 if os.name == "nt" else 1
     for idx in range(attempts):
-        if not target.exists():
-            return
-        if idx < attempts - 1:
-            try:
-                shutil.rmtree(target)
-                return
-            except OSError:
-                time.sleep(0.03 * (idx + 1))
-        else:
+        if idx == attempts - 1 and not strict:
             shutil.rmtree(target, ignore_errors=True)
+            return
+        try:
+            shutil.rmtree(target)
+            return
+        except FileNotFoundError:
+            if not target.exists():
+                return
+            if idx == attempts - 1:
+                raise
+        except OSError:
+            if idx == attempts - 1:
+                raise
+        time.sleep(0.03 * (idx + 1))
 
 
 def cleanup_stale_dirs(

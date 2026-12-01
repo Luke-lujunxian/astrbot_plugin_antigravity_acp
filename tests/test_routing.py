@@ -311,6 +311,29 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         service.register()
         return service
 
+    async def test_430_route_uses_agent_runtime_even_with_legacy_config_present(self):
+        manager = self.Manager(self.conf_file, self._initial_config())
+        config = manager.acm.default_conf
+        legacy = copy.deepcopy(config["agent_runner"])
+        model = {"provider_id": "zhipu_vlm", "fallback_provider_ids": ["acp_tools"]}
+        config["agent"] = {"runtime": "astrbot", "config": {"model": model}}
+
+        def resolve(provider_type, umo):
+            self.assertIsNone(umo)
+            return manager.inst_map[model["provider_id"]]
+
+        manager._resolve_using_provider = resolve
+        await select_default(manager, "acp_tools")
+        self.assertEqual(model["provider_id"], "acp_tools")
+        self.assertEqual(config["agent_runner"], legacy)
+        route = routing_snapshot(manager)
+        self.assertEqual(route["resolved_primary_id"], "acp_tools")
+        self.assertEqual(route["explicit_fallback_ids"], ["acp_tools"])
+        config["agent"]["runtime"] = "external"
+        with self.assertRaises(AgyError):
+            await select_default(manager, "acp_tools")
+        self.assertEqual(routing_snapshot(manager)["resolution_reason"], "non_local_runner")
+
     @unittest.skipUnless(_HOST_METHODS is not None, "Captured 4.29.4 host-manager.py unavailable")
     async def test_b01_use_default_persists_real_4294_resolver_and_survives_rebuild(self):
         manager = self.Manager(self.conf_file, self._initial_config())

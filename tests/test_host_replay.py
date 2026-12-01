@@ -6,6 +6,7 @@ The optional source is read/AST-selected locally; tests never fetch code.
 
 import ast
 import asyncio
+from contextlib import aclosing
 import os
 import sys
 import types
@@ -19,6 +20,8 @@ from agy_provider.host_compat import install_host_compat, uninstall_host_compat
 
 
 class Response:
+    is_chunk = False
+
     def __init__(self, **kwargs):
         self.__dict__.update(kwargs)
 
@@ -85,7 +88,9 @@ def runner_type(official_source=None):
                      "EmptyModelOutputError": type("EmptyModelOutputError", (Exception,), {}),
                      "retry_if_exception_type": lambda *a, **k: None,
                      "stop_after_attempt": lambda *a, **k: None, "wait_exponential": lambda *a, **k: None,
-                     "logger": Mock()}
+                     "logger": Mock(), "asyncio": asyncio, "aclosing": aclosing,
+                     "_ModelInterruptedBySteering": type("Steering", (Exception,), {}),
+                     "ConversationPersistenceError": type("PersistenceError", (Exception,), {})}
         # Deferred annotations avoid importing AstrBot/typing/tenacity modules.
         code = "from __future__ import annotations\n" + ast.unparse(method)
         exec(compile(code, str(official_source), "exec"), namespace)
@@ -136,6 +141,59 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(os.environ.get("AGY_HOST_RUNNER_SOURCE"), "Optional official source not supplied")
     async def test_official_4294_fallback_contract(self):
         await self.exercise(runner_type(os.environ["AGY_HOST_RUNNER_SOURCE"]))
+
+    @unittest.skipUnless(os.environ.get("AGY_HOST_430_RUNNER_SOURCE"), "Optional 4.30 source not supplied")
+    async def test_official_430_fallback_contract(self):
+        await self.exercise(runner_type(os.environ["AGY_HOST_430_RUNNER_SOURCE"]))
+
+    async def test_430_input_uses_separate_turn_and_preserves_host_conversation_identity(self):
+        class Runner(runner_type()):
+            def follow_up(self, **kwargs):
+                return "native ticket"
+
+            async def reset(self, provider, request, tool_schema_mode="full"):
+                self.provider = provider
+                self.request = request
+
+        original = Runner.follow_up
+        install_host_compat(Runner, owner="test-owner", logger=Mock())
+        self.addCleanup(uninstall_host_compat, Runner)
+        runner = Runner()
+        request = SimpleNamespace(session_id="", conversation=SimpleNamespace(cid="existing"))
+        await runner.reset(SimpleNamespace(agy_plugin_owner="test-owner"), request)
+        self.assertIs(runner.request, request)
+        self.assertEqual(runner.follow_up(message_text="legacy"), "native ticket")
+        runner._steering_signal = asyncio.Event()
+        self.assertIsNone(runner.follow_up(message_text="new turn"))
+        runner.provider = SimpleNamespace()
+        self.assertEqual(runner.follow_up(message_text="foreign"), "native ticket")
+        uninstall_host_compat(Runner)
+        self.assertIs(Runner.follow_up, original)
+
+    async def test_mixed_fallback_selects_schema_per_candidate(self):
+        class Runner(runner_type()):
+            async def reset(self, provider, request, tool_schema_mode="full", fallback_providers=()):
+                self.provider = provider
+                self.fallback_providers = fallback_providers
+                self.tool_schema_mode = tool_schema_mode
+                self._abort_signal = asyncio.Event()
+
+            async def _iter_llm_responses(self, **kwargs):
+                modes.append(self.tool_schema_mode)
+                if self.provider is not last:
+                    raise AgyError("UPSTREAM", "before output")
+                yield Response(role="assistant", completion_text="ok")
+
+        modes = []
+        first, last = SimpleNamespace(), SimpleNamespace()
+        acp = SimpleNamespace(agy_plugin_owner="test-owner")
+        install_host_compat(Runner, owner="test-owner", logger=Mock())
+        self.addCleanup(uninstall_host_compat, Runner)
+        runner = Runner()
+        await runner.reset(first, SimpleNamespace(), "skills_like", [acp, last])
+        responses = [item async for item in runner._iter_llm_responses_with_fallback()]
+        self.assertEqual(responses[-1].completion_text, "ok")
+        self.assertEqual(modes, ["skills_like", "full", "skills_like"])
 
     async def test_uninstall_preserves_third_party_wrappers(self):
         runner = runner_type()

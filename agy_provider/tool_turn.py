@@ -76,6 +76,7 @@ class ToolTurn:
         request_fingerprint=None,
         claimed_half_open=None,
         allow_builtins: bool = False,
+        queue_deadline: float | None = None,
     ):
         self.runtime, self.request, self.key = runtime, request, key
         self.model, self.effort, self.snapshot, self.signal = (
@@ -84,6 +85,7 @@ class ToolTurn:
             snapshot,
             signal,
         )
+        self.queue_deadline = queue_deadline
         self.meter = meter
         self.provider_id = provider_id
         self.logical_request_id = logical_request_id
@@ -161,6 +163,7 @@ class ToolTurn:
             claimed_half_open=self.claimed_half_open,
             allow_builtins=self.allow_builtins,
             host_signal=self.signal,
+            queue_deadline=self.queue_deadline,
         )
         final_status = "error"
         final_code = "TOOL_PROTOCOL"
@@ -336,6 +339,17 @@ class ToolTurn:
                 cancelled = cancelled or exc
                 if cleanup.done():
                     break
+        if not self.finished and self.task.cancelled():
+            # Shutdown may cancel the newly registered task before _run enters
+            # its try/finally. Wake both the host consumer and same-key waiters.
+            await self._error(AgyError("CANCELLED", "工具轮已取消。"))
+            self.finished = True
+            self.runtime.failure_guard.release_probe(self.claimed_half_open)
+            if self.meter is not None:
+                self.meter.finish(status="cancelled", error_code="CANCELLED")
+            if self.runtime.turns.get(self.key) is self:
+                del self.runtime.turns[self.key]
+            self.done_event.set()
         if cancelled:
             raise cancelled
 
@@ -357,8 +371,11 @@ async def chat_events(
     claimed_half_open=None,
     allow_builtins: bool = False,
     finalizing: bool = False,
+    queue_deadline: float | None = None,
 ):
     """Per-entry lock releases on host handoff; retained job owns original lease."""
+    if runtime.stopped:
+        raise AgyError("CLOSED", "插件已停用或重新加载。")
     tail = tool_continuation_tail(request.messages)
     result_tail = tail is not None
     session = runtime.sessions.get(key)
@@ -400,6 +417,7 @@ async def chat_events(
                 host_signal=signal,
                 finalizing=finalizing,
                 late_tool_result=late_tool_result,
+                queue_deadline=queue_deadline,
             )
         elif turn:
             if signal is None or signal is not turn.signal:
@@ -442,6 +460,7 @@ async def chat_events(
                 request_fingerprint=request_fingerprint,
                 claimed_half_open=claimed_half_open,
                 allow_builtins=allow_builtins,
+                queue_deadline=queue_deadline,
             )
             runtime.turns[key] = turn
             source = turn.events()

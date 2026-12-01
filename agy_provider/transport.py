@@ -817,6 +817,9 @@ class AcpClient:
     async def close(self) -> None:
         async with self.close_lock:
             if self.closed:
+                # A failed OS stop still owns the process and its pool slot.
+                if self.proc and self.proc.returncode is None:
+                    await stop_process(self.proc)
                 return
             self.closed = True
             self._fail(AgyError("CLOSED", "AGY 会话已关闭。"))

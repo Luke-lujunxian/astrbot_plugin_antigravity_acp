@@ -241,6 +241,7 @@ class _ScriptedRuntime:
         )
         self.turns = {}
         self.entry_locks = {}
+        self.stopped = False
         self.callers = 0
         self.model_cache = []
         self._stream_fn = stream_fn
