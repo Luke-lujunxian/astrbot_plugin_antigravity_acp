@@ -11,7 +11,7 @@
 
 通过 Google 官方 `agy` 客户端内置的 ACP（Agent Client Protocol）协议，把 Antigravity 模型接入 AstrBot，作为日常对话主力。
 
-> 💡 **主分支 v0.9.5（2026-12-01）**：会话生命周期与并发回收稳定性修复（冷启动目录独占、池锁只保护状态、淘汰/回收/停机共用关闭任务与绝对截止时间）；混合 fallback 按候选切换工具 schema 与临时会话身份，兼容 AstrBot 4.30 beta 的 steering 与两参数路由；修复深色主题热力图深浅绿反向；新增一键复制脱敏诊断报告与 GitHub Bug Report 模板（[#63](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/63) / [PR #64](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/64) / [PR #65](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/65)）。详见 [CHANGELOG](CHANGELOG.md#0952026-12-01)。
+> 💡 **主分支 v0.9.6（2026-12-02）**：CLI 执行权限与认证诊断增强——POSIX 下区分执行位缺失、启动被拒与路径访问失败，并提示上游自更新失权的可能；`credential` 与 `UNEXPECTED_EOF_WHILE_READING` 组合改归 `TLS`，DNS 失败/连接重置归 `NETWORK`，避免代理断流被误判为登录失效；修复 CLI 原子替换后能力缓存不失效的缺口（[#66](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/66) / [PR #67](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/67)）。详见 [CHANGELOG](CHANGELOG.md#0962026-12-02)。
 
 ---
 

@@ -36,6 +36,8 @@
 
 v0.9.5 发布前已在 `shanghai` 实机完成宿主契约复核：宿主 Python 3.13.5 与 AstrBot 4.29.4 容器（Python 3.12.13）各自注入官方 4.29.4 runner/manager 与 v4.30.0-beta.2 runner/manager 源码，全量 428 项通过（11 项 Windows 专属跳过），`test_b06_side_effects` 4/4（含 #32 配对副作用用例）、`test_host_replay` + `test_routing` 20 项无跳过，会话/工具回填/诊断/故障守卫交叉回归 87 项通过。4.30 阶段适配证据与退役条件见 [兼容登记](compatibility.md)。
 
+v0.9.6 发布前，PR #67 完成 Windows 本地全量回归（Python 3.11：413 通过、29 跳过；3.12 注入宿主源码：422 通过、20 跳过）、Node 55 项、字节编译/JS 语法/`git diff --check` 与全仓敏感扫描，CI Ubuntu/Windows × Python 3.11/3.12 四组全绿；注入 AstrBot 4.29.4（`6133541`）与 4.30.0-beta.2（`6ee16ac`）runner/manager 源码的 52 项路由、fallback 和工具回归通过。真实官方 CLI 静默更新失权、容器卷/ACL/noexec、真实 Google 刷新或代理断流、真实 iframe 与生产部署未验收。
+
 ## 全量离线回归
 
 ```sh

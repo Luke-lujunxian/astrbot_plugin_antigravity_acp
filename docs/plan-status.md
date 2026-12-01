@@ -1,6 +1,6 @@
 # 计划与历史资料状态索引
 
-基线核对于 2026-12-01，main `2d723a9`（含 #63 的会话生命周期、并发回收、混合 fallback 修复与 AstrBot 4.30 beta 阶段性适配，以及热力图配色、脱敏诊断报告与 Bug 模板，随 v0.9.5 发布）。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据仅适用于所述提交、环境和场景。Issue 的关闭与验收是独立状态。
+基线核对于 2026-12-02，main `cbbc499`（含 PR #67 的 CLI 执行权限细分诊断、认证与网络错误分类修正、CLI 能力缓存失效修复，随 v0.9.6 发布）。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据仅适用于所述提交、环境和场景。Issue 的关闭与验收是独立状态。
 
 ## 近期已实现及证据范围
 
@@ -18,6 +18,7 @@
 | [#60](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/60) / [#61](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/61) | 额度查询阶段诊断、CLI 版本探测复用、临时目录清理隔离与 `/agy quota refresh` | [发行记录](../CHANGELOG.md#0942026-11-30) 记载 CI 八任务通过、合并后本地回归 408 项与 Node 47 项通过。Windows 自定义代理现场的耗时来源、阶段日志可读性与真实 Windows/macOS 实机未验证；PR 交接明确离线与实机验证由维护者接手。 |
 | [#63](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/63) / [#64](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/64) | 会话生命周期与冷启动目录独占、池锁状态化、淘汰/回收/停机统一关闭任务、绝对截止时间；混合 fallback 按候选切换 schema 与临时会话身份；AstrBot 4.30 beta runner/manager 阶段性适配 | [发行记录](../CHANGELOG.md#0952026-12-01) 记载 PR CI 与合并后 `2d723a9` 回归全绿；2026-12-01 `shanghai` 实机（宿主 Python 3.13.5 与 AstrBot 4.29.4 容器 Python 3.12.13）全量 428 项通过、11 项 Windows 专属跳过，B06 4/4、`test_host_replay` + `test_routing` 20 项未跳过（注入官方 v4.30.0-beta.2 源码），交叉回归 87 项通过。真实 iframe、真实 CLI 生成与工具调用、Windows/macOS、4.30 完整宿主与生产部署未验证。 |
 | [#63](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/63) / [#65](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/65) | 深浅主题热力图色阶修正；一键复制脱敏诊断报告与 `.github/ISSUE_TEMPLATE/bug_report.yml` | [发行记录](../CHANGELOG.md#0952026-12-01) 记载 Node 53/53、Python 全量回归与 CI 全绿。诊断报告的真实 iframe 交互（360px、主题切换、HTTP/HTTPS 剪贴板与降级）未在实机执行；报告字段白名单与脱敏由离线回归覆盖。 |
+| [#66](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/66) / [#67](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/67) | POSIX CLI 执行权限细分诊断、`credential` + EOF 归 `TLS` 的分类修正、额度查询同分类、CLI 原子替换后能力缓存重新核对 | [发行记录](../CHANGELOG.md#0962026-12-02) 记载 PR #67 CI 四矩阵全绿；Windows 本地 413 项通过（3.12 注入宿主源码 422 项）、Node 55 项、注入 4.29.4/4.30.0-beta.2 runner/manager 52 项回归通过。真实 CLI 自更新失权、容器卷/ACL/noexec、真实 Google 刷新或代理断流、真实 iframe 与生产部署未验证。 |
 
 #45 Issue 正文混合了主 runner 和子 Agent 的步数日志。原线上触发为工具交接后的执行超时，主 runner 的耗尽收尾是另一路。见[维护者的根因更正](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/45#issuecomment-7199090573)。PR #40 已关闭，文档说明随后随 #42 合入。
 
