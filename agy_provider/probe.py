@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from .config import Settings
-from .errors import AgyError
+from .errors import AgyError, PERMISSION_HINTS
 from .models import catalog_names, choices, find_option, options, select
 from .paths import plugin_data_root, windows_long_path
 from .process import cli_version, discover, launch_args, make_home
@@ -60,6 +60,9 @@ async def probe(
         report.setdefault("error_code", "TIMEOUT")
     except AgyError as exc:
         report["error_code"] = exc.code
+        detail = exc.permission_detail
+        if exc.code == "PERMISSION" and isinstance(detail, str) and detail in PERMISSION_HINTS:
+            report["permission_detail"] = detail
         if exc.exit_code is not None:
             report["exit_code"] = exc.exit_code
     except Exception:

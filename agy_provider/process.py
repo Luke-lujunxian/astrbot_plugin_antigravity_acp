@@ -2,18 +2,20 @@
 
 import asyncio
 from collections import OrderedDict
+import errno
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from .auth import bridge_auth
 from .config import Settings
-from .errors import AgyError, remote_error
+from .errors import AgyError, PERMISSION_HINTS, remote_error
 from .paths import remove_tree_robust, windows_long_path
 from .windows_job import WindowsJob
 
@@ -84,6 +86,8 @@ async def spawn(
                 await stop_process(proc)
         raise
     except PermissionError:
+        if os.name == "posix":
+            raise _execute_permission_error(Path(argv[0])) from None
         raise AgyError(
             "PERMISSION", "无法执行 AGY，请检查可执行权限和服务用户权限。"
         ) from None
@@ -238,6 +242,54 @@ def cli_version(banner: object) -> str | None:
     return match[1] if match else None
 
 
+def _permission_error(detail: str) -> AgyError:
+    return AgyError("PERMISSION", PERMISSION_HINTS[detail], permission_detail=detail)
+
+
+def _execute_permission_error(binary: Path) -> AgyError:
+    try:
+        mode = binary.stat().st_mode
+    except PermissionError:
+        return _permission_error("path_access_denied")
+    except OSError:
+        return AgyError("PERMISSION", "无法执行 AGY，请检查可执行文件和服务用户权限。")
+    if not stat.S_ISREG(mode):
+        return AgyError("PERMISSION", "无法执行 AGY，请检查可执行文件和服务用户权限。")
+    if mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
+        return _permission_error("execute_denied")
+
+    # An executable, regular sibling in the observed backup format is a clue.
+    # Do not follow backup links or report any file names or paths.
+    backup_name = re.compile(re.escape(binary.name) + r"\.[0-9]+\.old")
+    try:
+        with os.scandir(binary.parent) as entries:
+            for entry in entries:
+                if not backup_name.fullmatch(entry.name):
+                    continue
+                try:
+                    backup_mode = entry.stat(follow_symlinks=False).st_mode
+                except OSError:
+                    continue
+                if stat.S_ISREG(backup_mode) and backup_mode & (
+                    stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+                ):
+                    return _permission_error("missing_execute_bits_with_backup")
+    except OSError:
+        pass
+    return _permission_error("missing_execute_bits")
+
+
+def _cli_is_file(path: Path) -> bool:
+    if os.name != "posix":
+        return path.is_file()
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+            return False
+        raise
+
+
 def resolve_binary(settings: Settings) -> str:
     try:
         if settings.command:
@@ -251,14 +303,22 @@ def resolve_binary(settings: Settings) -> str:
                     candidates.append(local / "agy" / "bin" / "agy.exe")
                 candidates.append(Path.home() / ".local" / "bin" / ("agy.exe" if os.name == "nt" else "agy"))
                 for candidate in candidates:
-                    if candidate.is_file():
+                    if _cli_is_file(candidate):
                         binary = str(candidate)
                         break
-        is_file = bool(binary) and Path(binary).is_file()
+            if not binary and os.name == "posix" and os.environ.get("PATH") != "":
+                # which() skips denied entries. Report a known file only after
+                # exhausting executable PATH entries and the existing defaults.
+                for directory in os.get_exec_path():
+                    candidate = Path(directory) / "agy"
+                    try:
+                        if _cli_is_file(candidate) and not os.access(candidate, os.X_OK):
+                            raise _execute_permission_error(candidate)
+                    except PermissionError:
+                        continue
+        is_file = bool(binary) and _cli_is_file(Path(binary))
     except PermissionError:
-        raise AgyError(
-            "PERMISSION", "无权访问 AGY 路径，请检查服务用户权限。"
-        ) from None
+        raise _permission_error("path_access_denied") from None
     if not is_file:
         raise AgyError(
             "COMMAND_NOT_FOUND" if settings.command else "NOT_INSTALLED",
@@ -270,7 +330,7 @@ def resolve_binary(settings: Settings) -> str:
     if Path(binary).suffix.lower() in {".cmd", ".bat"}:
         raise AgyError("CONFIG", "请指定原生 agy.exe，不支持通过 cmd/bat 包装器启动。")
     if os.name == "posix" and not os.access(binary, os.X_OK):
-        raise AgyError("PERMISSION", "AGY 文件不可执行，请检查文件权限和服务用户。")
+        raise _execute_permission_error(Path(binary))
     return binary
 
 
@@ -281,6 +341,8 @@ async def discover(settings: Settings) -> LaunchInfo:
         st = Path(binary).stat()
         cache_key = (
             binary,
+            st.st_dev,
+            st.st_ino,
             st.st_mtime_ns,
             st.st_size,
             settings.agy_customizations_mode,

@@ -56,7 +56,7 @@ POST `setup/quota-refresh` 仅接受 `csrf` 与可选严格布尔值 `force`，�
 
 快照为 schema v1，`source="official_cli"`。`fetched_at` 是实际 UTC 采样时间，初始为 `null`，`groups=[]`、`error=null`。`groups[]` 含 `name`、`models_shared` 和 `buckets`，每个 bucket 有 `id`、`name`、`window`、`remaining_fraction`（0–1）、`reset_time`（UTC 或 `null`）。同组共享额度，不推算绝对额度。`capability` 为 `unknown/supported/unsupported`，`cli_version` 可为 `null`。
 
-查询失败通过 HTTP 200 快照内的脱敏 `error.code/message` 表达，代码见 [quota.py](../agy_provider/quota.py)。同环境暂态失败可保留上次成功值并标 `stale=true`。登录流程、环境变更及认证失效废弃旧值；`login_env` 为服务内匿名标记。不可观察的原生认证环境只返回当次查询结果，后续不复用快照和冷却。插件停用取消查询并清空缓存。
+查询失败通过 HTTP 200 快照内的脱敏 `error.code/message` 表达，代码见 [quota.py](../agy_provider/quota.py)。同环境的 `TLS`、`NETWORK` 等暂态失败可保留上次成功值并标 `stale=true`。登录流程、环境变更及额度查询返回 `AUTH` 时废弃旧值，`login_env` 为服务内匿名标记。不可观察的原生认证环境只返回当次查询结果，后续不复用快照和冷却。插件停用取消查询并清空缓存。
 
 ## 近 24 小时运行统计
 

@@ -69,6 +69,18 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "AUTH")
         self.assertNotIn("FAKE-PRIVATE", str(result))
 
+    async def test_refresh_tls_failure_and_oauth_rejection_are_distinct(self):
+        for scenario, expected in (("refresh-tls", "TLS"), ("refresh-denied", "AUTH")):
+            with self.subTest(scenario=scenario):
+                result = await self.run_probe(scenario)
+                self.assertEqual(
+                    (result["status"], result["stage"], result["error_code"]),
+                    ("blocked", "session/new", expected),
+                )
+                self.assertFalse(result["model_prompt_sent"])
+                self.assertNotIn("FAKE-PRIVATE", str(result))
+                self.assertNotIn("/private/test", str(result))
+
     async def test_startup_exit_reports_phase_and_exit_code_without_raw_output(self):
         result = await self.run_probe("startup-exit")
         self.assertEqual(

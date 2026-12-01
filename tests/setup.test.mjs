@@ -146,6 +146,49 @@ test("configured path and wrapper failures get distinct labels", async () => {
   }
 });
 
+test("a failed authentication check keeps login status neutral and suggests network troubleshooting", async () => {
+  const data = base();
+  data.report = {status: "blocked", stage: "session/new", error_code: "AUTH", cli_version: "1.5.21"};
+  data.hint = "若此前已登录，请先检查网络或代理能否连接 Google 认证域名。";
+  const ui = await boot(data);
+  assert.equal(ui.get("check-badge").textContent, "认证检查未通过");
+  assert.match(ui.get("check-hint").textContent, /Google 认证域名/);
+  assert.equal(ui.get("login-badge").textContent, "待验证");
+  assert.equal(ui.get("login-hint").textContent, "");
+  assert.equal(ui.get("login").disabled, false);
+  data.report.error_code = "TLS";
+  data.login = {...data.login, state: "failed", cli_login_completed: true, error_code: "TLS"};
+  ui.api.render(data);
+  assert.match(ui.get("check-badge").textContent, /TLS/);
+  assert.equal(ui.get("login-badge").textContent, "登录后检查未通过");
+  assert.match(ui.get("login-hint").textContent, /官方登录命令已完成.*TLS/);
+  data.login = {...data.login, cli_login_completed: false, error_code: "AUTH"};
+  ui.api.render(data);
+  assert.equal(ui.get("login-badge").textContent, "登录操作未完成");
+});
+
+test("CLI permission hints and diagnostic export use the allowlisted detail", async () => {
+  const data = base();
+  data.report = {
+    status: "blocked", stage: "discovery", error_code: "PERMISSION",
+    permission_detail: "missing_execute_bits_with_backup",
+    raw_error: "fake-secret /private/local/agy.123.old",
+  };
+  data.hint = "CLI 文件缺少执行权限位，可能在自更新后丢失权限。";
+  const ui = await boot(data);
+  assert.equal(ui.get("check-badge").textContent, "CLI 权限异常");
+  assert.match(ui.get("check-hint").textContent, /缺少执行权限位/);
+  assert.equal(ui.get("login").disabled, true);
+  let report = ui.api.buildDiagnosticReport();
+  assert.match(report, /CLI 权限: CLI 缺少执行权限位，同目录发现可执行的旧版备份/);
+  assert.doesNotMatch(report, /fake-secret|\/private\/local/);
+  for (const detail of [data.report.raw_error, "__proto__"]) {
+    ui.api.render({...data, report: {...data.report, permission_detail: detail}});
+    report = ui.api.buildDiagnosticReport();
+    assert.doesNotMatch(report, /CLI 权限:|fake-secret|\/private\/local|__proto__/);
+  }
+});
+
 test("duplicate actions are blocked and nonce is sent", async () => {
   const ui = await boot();
   let release;
@@ -886,7 +929,7 @@ test("tool policy page stays concise without redundant per-row descriptions or d
   }
 });
 
-test("quota panel handles unqueried, loading, populated, null reset/fraction, stale, unsupported, and all 7 sanitized error codes", async () => {
+test("quota panel handles loading, data, stale snapshots, and sanitized diagnostic codes", async () => {
   const unqueried = {
     schema_version: 1, source: "official_cli", login_env: "env-a", cli_version: "1.5.17",
     capability: "supported", fetched_at: null, stale: false, groups: [], error: null,
@@ -963,11 +1006,16 @@ test("quota panel handles unqueried, loading, populated, null reset/fraction, st
   assert.equal(ui.get("quota-alert").textContent.includes("raw stderr secret"), false);
   assert.ok(collectNodes(ui.get("quota-body")).some(n => n.textContent === "Gemini 组"));
 
-  // 所有 7 个契约 error.code 均有固定脱敏文案（不回显原始 message）
+  // 额度错误按固定错误码显示脱敏文案。
   for (const [code, expected] of [
-    ["AUTH", /尚未登录|登录态/],
+    ["AUTH", /认证检查未通过.*Google 认证域名/],
+    ["NETWORK", /网络异常/],
+    ["TLS", /TLS 连接异常/],
+    ["PROXY", /无法通过代理连接/],
+    ["PROXY_AUTH", /代理认证失败/],
     ["TIMEOUT", /超时/],
     ["NOT_INSTALLED", /未检测到官方/],
+    ["PERMISSION", /检查权限/],
     ["UNSUPPORTED", /暂不支持/],
     ["QUOTA_FORMAT", /未能解析/],
     ["QUOTA_FAILED", /查询失败/],

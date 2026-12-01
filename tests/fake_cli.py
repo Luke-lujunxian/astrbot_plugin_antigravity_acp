@@ -118,13 +118,17 @@ for line in sys.stdin:
         record("new")
         if scenario == "post-init-exit":
             raise SystemExit(23)
-        if scenario in {"auth", "auth-with-wrapper-warning"}:
+        if scenario in {"auth", "auth-with-wrapper-warning", "refresh-tls", "refresh-denied"}:
+            message = {
+                "refresh-tls": "Could not refresh credential: [SSL: UNEXPECTED_EOF_WHILE_READING]",
+                "refresh-denied": 'Could not refresh credential: OAuth response {"error":"invalid_grant"}',
+            }.get(scenario, "Authentication required")
             send(
                 {
                     "id": request["id"],
                     "error": {
                         "code": -32000,
-                        "message": "Authentication required FAKE-PRIVATE",
+                        "message": message + " FAKE-PRIVATE /private/test",
                     },
                 }
             )

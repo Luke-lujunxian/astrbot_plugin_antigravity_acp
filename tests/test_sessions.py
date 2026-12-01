@@ -83,7 +83,7 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_during_home_creation_and_cleanup_with_concurrent_shutdown(self):
         runtime = Runtime(Settings(auth_bridge=False), self.root)
-        runtime.info = LaunchInfo("fake", "1.5.2", False)
+        self.enterContext(patch.object(runtime, "launch_info", AsyncMock(return_value=LaunchInfo("fake", "1.5.2", False))))
         loop = asyncio.get_running_loop()
         created, removing = asyncio.Event(), asyncio.Event()
         finish_write, finish_remove = threading.Event(), threading.Event()
@@ -143,7 +143,7 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
     async def test_partial_home_write_failure_rolls_back_before_lease_returns(self):
         runtime = Runtime(Settings(auth_bridge=False), self.root)
         self.addAsyncCleanup(runtime.close)
-        runtime.info = LaunchInfo("fake", "1.5.2", False)
+        self.enterContext(patch.object(runtime, "launch_info", AsyncMock(return_value=LaunchInfo("fake", "1.5.2", False))))
 
         def fail(home, *args, **kwargs):
             (home / "partial").write_text("synthetic")
@@ -155,6 +155,34 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
                     await runtime.open(session, "synthetic persona")
         self.assertEqual(list(runtime.root.iterdir()), [])
         self.assertEqual(runtime.callers, 0)
+
+    async def test_runtime_discovery_refreshes_version_and_flags_after_atomic_replacement(self):
+        binary = self.root / "agy.exe"
+        incoming = self.root / "new-agy.exe"
+        binary.write_bytes(b"v1")
+        incoming.write_bytes(b"v2")
+        if os.name == "posix":
+            binary.chmod(0o755)
+            incoming.chmod(0o755)
+        stamp = binary.stat()
+        os.utime(incoming, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        runtime = Runtime(Settings(command=str(binary)), self.root)
+        self.addAsyncCleanup(runtime.close)
+        capture = AsyncMock(side_effect=[
+            "agy 1.5.20", "--gemini-dir --app-data-dir --login",
+            "agy 1.5.21", "--gemini-dir --app-data-dir --disable-telemetry",
+        ])
+        with patch("agy_provider.process.capture", capture):
+            first = await runtime.launch_info()
+            self.assertIs(await runtime.launch_info(), first)
+            self.assertEqual(capture.await_count, 2)
+            incoming.replace(binary)
+            second = await runtime.launch_info()
+            self.assertEqual(capture.await_count, 4)
+        self.assertEqual((first.version, second.version), ("agy 1.5.20", "agy 1.5.21"))
+        self.assertTrue(first.supports_login)
+        self.assertFalse(second.supports_login)
+        self.assertTrue(second.disable_telemetry)
 
     async def test_eviction_keeps_slot_without_blocking_an_unrelated_lease(self):
         runtime = Runtime(Settings(max_sessions=2, max_concurrent=2), self.root)

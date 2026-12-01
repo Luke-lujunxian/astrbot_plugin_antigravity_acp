@@ -24,6 +24,7 @@ class LoginFlow:
         self.url = ""
         self.state = "idle"
         self.error = ""
+        self.cli_login_completed = False
         self.expires_at = 0.0
         self.submitted = False
 
@@ -35,6 +36,7 @@ class LoginFlow:
         own = owner == self.owner
         return {
             "state": self.state, "busy": self.busy, "error_code": self.error,
+            "cli_login_completed": self.cli_login_completed,
             "owned": own, "ticket": self.ticket if own and self.busy else "",
             "url": self.url if own and self.state == "waiting" else "",
             "expires_in": max(0, int(self.expires_at - asyncio.get_running_loop().time())) if self.busy else 0,
@@ -45,6 +47,7 @@ class LoginFlow:
             raise AgyError("BUSY", "登录正在进行，请完成或取消当前登录。")
         self.owner, self.ticket = owner, secrets.token_urlsafe(24)
         self.state, self.error, self.url = "starting", "", ""
+        self.cli_login_completed = False
         self.submitted = False
         self.expires_at = asyncio.get_running_loop().time() + 300
         self.task = asyncio.create_task(self._run(), name="agy:login")
@@ -145,9 +148,10 @@ class LoginFlow:
                         self.state, self.url = "verifying", ""
                         if code != 0:
                             raise AgyError("AUTH", "官方登录未成功，请重新登录或使用终端完成。")
+                        self.cli_login_completed = True
                         report = await self.verify()
                         if report.get("status") != "passed":
-                            raise AgyError(report.get("error_code", "AUTH"), "登录后 ACP 检查未通过。")
+                            raise AgyError(report.get("error_code") or "UPSTREAM", "登录后 ACP 检查未通过。")
                         self.state = "complete"
                     finally:
                         if self.proc:

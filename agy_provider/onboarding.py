@@ -18,7 +18,7 @@ from ._version import PLUGIN_VERSION
 from .builtin_tools import supports_read, tool_policy
 from .quota import QuotaService
 from .turn_history import HISTORY_ID, valid_history_id
-from .errors import AgyError
+from .errors import AUTH_HINT, PERMISSION_HINTS, AgyError
 from .web_errors import WEB_HEADERS, web_error
 from .login import LoginFlow
 from .paths import plugin_data_root
@@ -45,7 +45,7 @@ HINTS = {
     "STARTUP_EXIT": "CLI 已启动，但在完成 ACP 握手前退出。请检查原生可执行文件、脚本依赖和运行用户；旧包装脚本可能不接受升级后的隔离目录。不要仅凭此错误重新安装或登录。",
     "CLI_WRAPPER": "启动脚本拒绝了当前隔离目录或认证链接。请把 command 改为官方原生可执行文件，或更新旧脚本的目录限制；插件升级后数据目录可能已变化。保存并重载后重新检测。",
     "TRANSPORT": "CLI 的 ACP 输出管道已关闭。请检查进程状态、启动脚本与 ACP 兼容性；仅此错误不能确定是网络或认证问题。",
-    "AUTH": "点击「开始官方登录」。终端兜底：用运行 AstrBot 的同一用户执行 agy acp --login，再重新检测。",
+    "AUTH": AUTH_HINT,
     "AUTH_BRIDGE": "检查官方认证文件及父目录权限。Windows 文件桥需要符号链接权限；若使用系统钥匙串，可在插件配置关闭 auth_bridge 后重载并检测。",
     "CONFIG": "检查插件配置中的 CLI 路径、代理模式和代理地址；保存后重载插件。",
     "PERMISSION": "当前 AstrBot 用户无权执行 CLI 或访问所需目录，请检查安装用户和文件权限。",
@@ -54,7 +54,7 @@ HINTS = {
     "PROXY_AUTH": "代理认证失败，请检查插件代理配置或 AstrBot 服务的代理环境变量。",
     "PROXY": "检查代理是否启动、地址是否可达。Docker 中的 127.0.0.1 是容器自身。",
     "NETWORK": "检查 AstrBot 所在环境的 DNS、网络出口和代理，再重新检测。",
-    "TLS": "检查系统时间、证书链和代理证书。",
+    "TLS": "检查 AstrBot 所在环境的代理连通性、证书链和系统时间，再重新检测。",
     "TIMEOUT": "操作超时，请检查网络和 CLI 状态；需要时调整插件超时配置后重载。",
     "NO_MODELS": "当前账号没有返回可用 Gemini 模型，请检查登录账号和模型权限。",
     "MODEL": "模型目录可能已变化，请重新检测并选择当前返回的模型。",
@@ -78,7 +78,10 @@ def next_step(report):
         and report.get("minimal_tools_status") == "unsupported"
     ):
         return "当前 CLI 不支持组件精简参数（--include-default-customizations）。请恢复 agy_customizations_mode=inherit 并重载后重新检测。"
-    return HINTS.get(report.get("error_code"), "请重新检测；仍失败时用 /agy doctor 获取脱敏诊断。")
+    code = report.get("error_code")
+    if code == "PERMISSION":
+        return PERMISSION_HINTS.get(report.get("permission_detail"), HINTS[code])
+    return HINTS.get(code, "请重新检测；仍失败时用 /agy doctor 获取脱敏诊断。")
 
 
 def _host_version():
