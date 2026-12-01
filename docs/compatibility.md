@@ -1,6 +1,6 @@
 # 兼容补丁登记与退役条件
 
-> 插件版本和宿主范围见 [metadata.yaml](../metadata.yaml)。4.30 仅作为已知宿主提示文案样本，不代表兼容 4.30 的 runner/API。退役前固定宿主、CLI、模型、复现和基线 SHA，按[测试规范](testing.md)核验。
+> 插件版本和宿主范围见 [metadata.yaml](../metadata.yaml)。AstrBot 4.30.0-beta.2 已完成官方 runner/manager 源码契约核对与阶段性适配（混合 fallback schema、两参数路由、steering、`conversation.cid`），但宿主范围仍为 `>=4.29.4,<4.30`，不代表完整兼容或实机验收。退役前固定宿主、CLI、模型、复现和基线 SHA，按[测试规范](testing.md)核验。
 
 ## 宿主/上游定点兼容
 
@@ -9,6 +9,7 @@
 | #14 `system_prompt.py::filter_host_capabilities` | 仅过滤已知 AstrBot 4.29.4/4.30 的失实“本地电脑能力”独立行或可验证完整块；未知结构保留 | 宿主声明超出当前受限工具范围的本机能力；原报告曾独立复现内容相关 429 | 宿主真实提供可协商的能力合同，或目标版本不再注入该声明；与原宿主 system 做字节级差异回归，再按宿主版本逐步删除 |
 | #19 `system_prompt.py::_rewrite_safe_mode_rules` | 仅匹配完整 Safe Mode 规则列表内的第 4 条，将 `style/role-play` 等义改成 `style and role-play`，保留规则与语义 | 4.29.4 真实样本出现无明细 429，定点改写在记录的实机链路恢复 | 上游规则文本/服务策略稳定修复；以新旧真实模板和合成规则测试证明无误删、无回归，再撤销 |
 | 4.29.4 `host_compat.py` | 仅拦截本 Provider 触发的交付后 fallback/retry，其他 Provider 自身的运行原样透传。#45 通过 runner 步数和 signal 识别无工具收尾 | 宿主 runner 异常处理可能重复生成，甚至重复有副作用工具 | 目标 AstrBot 版本原生保证不重放；须核对该版本真实 runner 的备用 Provider 调用数，并回归正常收尾、超时恢复与拒绝旧结果 |
+| 4.30 `host_compat.py` / `routing.py` | 按每轮实际候选切换 `tool_schema_mode`、`req.func_tool` 与临时 `session_id`；结束清理按本次 `_abort_signal` 匹配；读取 4.30 的 `agent.runtime=astrbot`、两参数路由解析和 `request.conversation.cid` | 4.30 runner 可取消并重启同一步，混合备用链会中途切换 Provider；旧逻辑会在原生候选上残留 ACP schema，或在 steering 后误清后续 run | 目标版本原生按候选提供 schema 与独立 run 身份；用真实 runner/manager 回归混合链、steering、工具回填与结束清理后，再按版本拆分或退役 |
 | #56 `host_compat.py` / `provider.py` | ACP 请求每步调用宿主计数器，按当前消息估算压缩所需的上下文占用。ACP 累计用量由插件监控与 `/agy cost` 提供 | 4.29.4 将 `LLMResponse.usage.total` 同时用于统计和上下文压缩，累计工具轮用量会让短会话反复压缩 | 核对目标宿主能分开记录用量和上下文，并验证旧会话、工具结果和切换 Provider 后的压缩判断 |
 | #33 `provider.py` / `messages.py` | 仅将确认带临时标记的当前用户文本从预期回放中排除；字典缺标记时按原始附加文本顺序及位置逐项核对 | AstrBot 4.29.4 序列化消息时会丢失私有标记，但持久化时仍会丢弃对应内容 | 宿主向 Provider 保留临时标记或直接提供持久化视图，并通过临时文本、真实编辑、工具回填回归后，可移除字典匹配 |
 | #58 `messages.py` / `transport.py` / `sessions.py` | 历史、工具交换和瞬态上下文的 JSON 包装体将斜杠编码为 `\u002f`。发送前在纯文本中的内置及当前会话通告的命令斜杠后插入 `\u200b`，宿主消息与指纹保持原值。含斜杠的首轮最多等待 250 ms 接收通告，超时使用内置命令名单 | `agy acp` 1.5.20 扫描整个 prompt，且无 `--disable-slash-commands` 参数 | 官方 CLI 提供显式禁用参数，或确认其仅解析显式命令。用真实 CLI 验证历史、工具结果、附加文本与复用轮后可退役 |
@@ -28,7 +29,7 @@
 ## 仍需关注的验证边界
 
 - **历史图片预算（#32）**：v0.8.0 历史媒体仅占位并保留指纹，当前附件执行媒体校验及预算；不能以跳过当前图片校验或损坏会话复用指纹作为后续修复。实机证据范围见[状态索引](plan-status.md)。
-- **4.30 宿主尚未完成兼容验收**，macOS、长期认证刷新、生产高并发、QQ 工具链也不能用离线模拟替代。
+- **4.30 宿主仅完成 4.30.0-beta.2 runner/manager 源码契约与阶段性适配**，未做完整宿主、真实 iframe、真实 CLI 生成与工具调用验收；宿主范围仍为 `>=4.29.4,<4.30`。macOS、长期认证刷新、生产高并发、QQ 工具链也不能用离线模拟替代。
 - 新版可能让旧补丁不再触发；应先用诊断或测试记录命中率与真实模板，再逐项退役，不要一次性全删。
 
 见[无工具收尾与超时恢复](architecture.md#无工具收尾与超时恢复)和[故障定位索引](troubleshooting.md#故障定位索引)。

@@ -34,6 +34,8 @@
 
 路由契约测试读取 `AGY_HOST_MANAGER_SOURCE` 指定的 4.29.4 原版 `manager.py`。检查 4.30.0-beta.2 时，将 `AGY_HOST_430_RUNNER_SOURCE` 和 `AGY_HOST_430_MANAGER_SOURCE` 分别指向该版本的 runner 和 manager，再运行 `python -m unittest tests.test_host_replay tests.test_routing -v`。依赖这些源码的用例在缺少源码时可跳过。CLI 与模型由离线夹具模拟。
 
+v0.9.5 发布前已在 `shanghai` 实机完成宿主契约复核：宿主 Python 3.13.5 与 AstrBot 4.29.4 容器（Python 3.12.13）各自注入官方 4.29.4 runner/manager 与 v4.30.0-beta.2 runner/manager 源码，全量 428 项通过（11 项 Windows 专属跳过），`test_b06_side_effects` 4/4（含 #32 配对副作用用例）、`test_host_replay` + `test_routing` 20 项无跳过，会话/工具回填/诊断/故障守卫交叉回归 87 项通过。4.30 阶段适配证据与退役条件见 [兼容登记](compatibility.md)。
+
 ## 全量离线回归
 
 ```sh
