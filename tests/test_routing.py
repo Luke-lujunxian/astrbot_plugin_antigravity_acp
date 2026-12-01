@@ -22,6 +22,7 @@ from agy_provider.onboarding import Onboarding
 from agy_provider.routing import (
     OverrideObservations,
     dashboard_admin,
+    delete_acp_provider,
     enable_provider,
     provider_impact,
     routing_snapshot,
@@ -56,12 +57,9 @@ class _UnrelatedProvider:
     pass
 
 
-def _extract_host_manager_methods():
-    source_path = os.environ.get("AGY_HOST_MANAGER_SOURCE") or (
-        str(DEFAULT_HOST_MANAGER) if DEFAULT_HOST_MANAGER.is_file() else None
-    )
+def _extract_host_manager_methods(source_path):
     if not source_path:
-        return None, None
+        return None
     source = Path(source_path)
     tree = ast.parse(source.read_text(encoding="utf-8"))
     cls = next(
@@ -97,10 +95,13 @@ def _extract_host_manager_methods():
         "logger": Mock(),
     }
     exec(compile(module, str(source), "exec"), ns)
-    return {name: ns[name] for name in extracted}, source_path
+    return {name: ns[name] for name in extracted}
 
 
-_HOST_METHODS, _HOST_SOURCE_PATH = _extract_host_manager_methods()
+_HOST_SOURCE_PATH = os.environ.get("AGY_HOST_MANAGER_SOURCE") or (
+    DEFAULT_HOST_MANAGER if DEFAULT_HOST_MANAGER.is_file() else None
+)
+_HOST_METHODS = _extract_host_manager_methods(_HOST_SOURCE_PATH)
 
 
 class _PersistingConfig(dict):
@@ -310,6 +311,73 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
             service = Onboarding(ctx, Settings())
         service.register()
         return service
+
+    async def test_430_route_uses_agent_runtime_even_with_legacy_config_present(self):
+        manager = self.Manager(self.conf_file, self._initial_config())
+        config = manager.acm.default_conf
+        legacy = copy.deepcopy(config["agent_runner"])
+        model = {"provider_id": "zhipu_vlm", "fallback_provider_ids": ["acp_tools"]}
+        config["agent"] = {"runtime": "astrbot", "config": {"model": model}}
+
+        def resolve(provider_type, umo):
+            self.assertIsNone(umo)
+            return manager.inst_map[model["provider_id"]]
+
+        manager._resolve_using_provider = resolve
+        await select_default(manager, "acp_tools")
+        self.assertEqual(model["provider_id"], "acp_tools")
+        self.assertEqual(config["agent_runner"], legacy)
+        route = routing_snapshot(manager)
+        self.assertEqual(route["resolved_primary_id"], "acp_tools")
+        self.assertEqual(route["explicit_fallback_ids"], ["acp_tools"])
+        config["agent"]["runtime"] = "external"
+        with self.assertRaises(AgyError):
+            await select_default(manager, "acp_tools")
+        self.assertEqual(routing_snapshot(manager)["resolution_reason"], "non_local_runner")
+
+    async def test_malformed_agent_config_reports_error_and_blocks_changes(self):
+        manager = self.Manager(self.conf_file, self._initial_config())
+        for invalid in (None, [], "astrbot"):
+            with self.subTest(agent=invalid):
+                manager.acm.default_conf["agent"] = invalid
+                self.assertEqual(routing_snapshot(manager)["resolution_reason"], "unknown")
+                self.assertFalse(sync_current_provider_pointer(manager))
+                with self.assertRaises(AgyError) as caught:
+                    provider_impact(manager, "acp_tools", OverrideObservations())
+                self.assertEqual(caught.exception.code, "CONFIG")
+                with self.assertRaises(AgyError) as caught:
+                    await select_default(manager, "acp_tools")
+                self.assertEqual(caught.exception.code, "CONFIG")
+                with self.assertRaises(AgyError) as caught:
+                    await delete_acp_provider(manager, "acp_tools", force_confirm=True)
+                self.assertEqual(caught.exception.code, "CONFIG")
+                self.assertIn("acp_tools", manager.inst_map)
+
+    @unittest.skipUnless(os.environ.get("AGY_HOST_430_MANAGER_SOURCE"), "Optional 4.30 manager source not supplied")
+    async def test_official_430_manager_resolves_selects_and_deletes_with_agent_config(self):
+        methods = _extract_host_manager_methods(os.environ["AGY_HOST_430_MANAGER_SOURCE"])
+        config = self._initial_config()
+        legacy = copy.deepcopy(config["agent_runner"])
+        config["agent"] = {
+            "runtime": "astrbot",
+            "config": {"model": {"provider_id": "zhipu_vlm", "fallback_provider_ids": ["acp_tools"]}},
+        }
+        manager = self.Manager(self.conf_file, config)
+        for name, method in methods.items():
+            setattr(manager, name, types.MethodType(method, manager))
+
+        self.assertEqual(routing_snapshot(manager)["resolved_primary_id"], "zhipu_vlm")
+        await select_default(manager, "acp_tools")
+        self.assertIs(manager.curr_provider_inst, manager.inst_map["acp_tools"])
+        self.assertEqual(routing_snapshot(manager)["resolved_primary_id"], "acp_tools")
+        await manager.delete_provider(provider_id="zhipu_vlm")
+
+        persisted = json.loads(self.conf_file.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["agent_runner"], legacy)
+        self.assertEqual(persisted["agent"]["config"]["model"]["provider_id"], "acp_tools")
+        self.assertNotIn("zhipu_vlm", [row["id"] for row in persisted["provider"]])
+        self.assertNotIn("zhipu_vlm", manager.inst_map)
+        self.assertEqual(routing_snapshot(manager)["resolved_primary_id"], "acp_tools")
 
     @unittest.skipUnless(_HOST_METHODS is not None, "Captured 4.29.4 host-manager.py unavailable")
     async def test_b01_use_default_persists_real_4294_resolver_and_survives_rebuild(self):

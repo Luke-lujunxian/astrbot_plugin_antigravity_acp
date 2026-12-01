@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from tests.test_b07_b08_regressions import _png_data_url
 from tests.test_host_replay import Response, runner_type
 from tests.test_media import _baseline_jpeg
 from tests.test_tools_mode import _load_provider_module
+from agy_provider import sessions
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
 from agy_provider.host_compat import install_host_compat, uninstall_host_compat
@@ -832,6 +834,68 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
             await turn.close()
         self.assertFalse(client.alive)
         self.assertEqual(broker.audit[call.id], "unknown")
+
+    async def test_tool_turn_wait_and_lease_share_deadline_without_limiting_generation(self):
+        with patch.dict(sys.modules, _load_provider_module(self.root)):
+            sys.modules.pop("agy_provider.provider", None)
+            provider_module = importlib.import_module("agy_provider.provider")
+            settings = replace(self.settings, queue_timeout=0.5, max_concurrent=1, max_sessions=2)
+            provider_module.configure(settings)
+            provider = provider_module.AgyProvider({"id": "deadline", "model": "gemini-test"}, {})
+            runtime = provider.runtime
+            self.addAsyncCleanup(provider.terminate)
+
+            key = provider_module.digest(["session", None])
+            waiting_for_turn, turn_done, waiting_for_lease = (asyncio.Event() for _ in range(3))
+
+            async def wait_for_turn():
+                waiting_for_turn.set()
+                await turn_done.wait()
+
+            runtime.turns[key] = SimpleNamespace(
+                signal=object(), done_event=SimpleNamespace(wait=wait_for_turn),
+            )
+            reserve = runtime._reserve
+
+            async def observe_reserve(session_key, deadline):
+                if session_key == key:
+                    waiting_for_lease.set()
+                return await reserve(session_key, deadline)
+
+            async with runtime.lease("occupied", False):
+                with patch.object(runtime, "_reserve", side_effect=observe_reserve):
+                    queued = asyncio.create_task(provider.text_chat(prompt="hi", session_id="session"))
+                    try:
+                        await asyncio.wait_for(waiting_for_turn.wait(), 2)
+                        await asyncio.sleep(0.25)
+                        runtime.turns.pop(key)
+                        turn_done.set()
+                        await asyncio.wait_for(waiting_for_lease.wait(), 2)
+                        with self.assertRaises(AgyError) as caught:
+                            await asyncio.wait_for(asyncio.shield(queued), 0.38)
+                        self.assertEqual(caught.exception.code, "BUSY")
+                    finally:
+                        runtime.turns.pop(key, None)
+                        queued.cancel()
+                        await asyncio.gather(queued, return_exceptions=True)
+            self.assertEqual(runtime.callers, 0)
+
+            tool_events = sessions.tool_events
+
+            async def slow_generation(*args, **kwargs):
+                self.assertEqual(runtime.active_leases, 1)
+                await asyncio.sleep(settings.queue_timeout + 0.05)
+                async with aclosing(tool_events(*args, **kwargs)) as events:
+                    async for event in events:
+                        yield event
+
+            fixture = Path(__file__).with_name("fake_cli.py")
+            with patch.object(sessions, "tool_events", slow_generation), patch.object(
+                sessions, "launch_args", return_value=[sys.executable, str(fixture), "normal"],
+            ):
+                response = await asyncio.wait_for(provider.text_chat(prompt="hi", session_id="session"), 5)
+            self.assertEqual(response.completion_text, "fake answer")
+            self.assertEqual(runtime.active_leases, 0)
 
     async def test_concurrent_same_session_requests_do_not_kill_active_tool_turn(self):
         toolset = SimpleNamespace(tools=[SimpleNamespace(

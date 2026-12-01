@@ -66,6 +66,51 @@ asyncio.run(main())
             await asyncio.gather(stop_process(proc), stop_process(proc), stop_process(proc))
         cleanup.assert_awaited_once_with(proc)
 
+    async def test_failed_or_cancelled_cleanup_can_be_retried(self):
+        for failure in (OSError("transient cleanup failure"), asyncio.CancelledError()):
+            with self.subTest(failure=type(failure).__name__):
+                proc = SimpleNamespace(returncode=None)
+
+                async def fail_then_stop(child):
+                    if cleanup.await_count == 1:
+                        raise failure
+                    child.returncode = -9
+
+                with patch("agy_provider.process._stop_process", side_effect=fail_then_stop) as cleanup:
+                    with self.assertRaises(type(failure)):
+                        await stop_process(proc)
+                    self.assertIsNone(proc.returncode)
+                    await asyncio.gather(stop_process(proc), stop_process(proc))
+                    await stop_process(proc)
+                self.assertEqual(cleanup.await_count, 2)
+                self.assertEqual(proc.returncode, -9)
+
+    async def test_repeated_stop_cancellation_does_not_interrupt_shared_cleanup(self):
+        proc = SimpleNamespace()
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def stop(child):
+            started.set()
+            await finish.wait()
+
+        with patch("agy_provider.process._stop_process", side_effect=stop) as cleanup:
+            first = asyncio.create_task(stop_process(proc))
+            await started.wait()
+            second = asyncio.create_task(stop_process(proc))
+            try:
+                first.cancel()
+                await asyncio.sleep(0)
+                first.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(first.done())
+                self.assertFalse(second.done())
+            finally:
+                finish.set()
+                results = await asyncio.gather(first, second, return_exceptions=True)
+            self.assertIsInstance(results[0], asyncio.CancelledError)
+            self.assertIsNone(results[1])
+        cleanup.assert_awaited_once_with(proc)
+
     async def test_repeated_spawn_cancel_does_not_abandon_child(self):
         started, finish = asyncio.Event(), asyncio.Event()
         child = SimpleNamespace(pid=999999)

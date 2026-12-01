@@ -139,13 +139,24 @@ def _merged_enabled(manager, row: dict | None) -> bool:
     return bool(manager.get_merged_provider_config(row).get("enable"))
 
 
+def _runner_config(config):
+    """Use the host's authoritative schema, including for non-default profiles."""
+    if "agent" in config:
+        agent = config["agent"]
+        if not isinstance(agent, dict):
+            raise AgyError("CONFIG", "宿主 agent 配置必须为对象。")
+        return agent.get("runtime"), agent.get("runtime") == "astrbot", agent.get("config", {})
+    runner = config.get("agent_runner", {})
+    return runner.get("runner_type"), runner.get("runner_type") == "local", runner.get("config", {})
+
+
 def sync_current_provider_pointer(manager) -> bool:
     """插件热重载后，将内存指针 curr_provider_inst 对齐到当前配置主模型。"""
     try:
-        runner = manager.acm.default_conf.get("agent_runner", {})
-        if runner.get("runner_type") != "local":
+        _, local, runner = _runner_config(manager.acm.default_conf)
+        if not local:
             return False
-        primary_id = runner.get("config", {}).get("model", {}).get("provider_id")
+        primary_id = runner.get("model", {}).get("provider_id")
         if not isinstance(primary_id, str) or not primary_id:
             return False
         inst = (getattr(manager, "inst_map", None) or {}).get(primary_id)
@@ -156,7 +167,7 @@ def sync_current_provider_pointer(manager) -> bool:
         if hasattr(manager, "default_chat_provider_id"):
             manager.default_chat_provider_id = primary_id
         return True
-    except (AttributeError, KeyError, TypeError):
+    except (AgyError, AttributeError, KeyError, TypeError):
         return False
 
 
@@ -185,6 +196,8 @@ def _acp_row(manager, provider_id):
 def _resolve(manager):
     from astrbot.core.provider.entities import ProviderType
 
+    if "agent" in manager.acm.default_conf:
+        return manager._resolve_using_provider(ProviderType.CHAT_COMPLETION, None)
     return manager._resolve_using_provider(ProviderType.CHAT_COMPLETION, None, None)
 
 
@@ -199,13 +212,13 @@ def routing_snapshot(manager):
         **last_service_observation(),
     }
     try:
-        runner = manager.acm.default_conf["agent_runner"]
-        if not runner.get("runner_type"):
+        kind, local, runner = _runner_config(manager.acm.default_conf)
+        if not kind:
             return result
-        if runner["runner_type"] != "local":
+        if not local:
             result["resolution_reason"] = "non_local_runner"
             return result
-        model = runner["config"]["model"]
+        model = runner["model"]
         primary = model.get("provider_id") or None
         fallbacks = model.get("fallback_provider_ids", [])
         if (primary is not None and not isinstance(primary, str)
@@ -225,9 +238,9 @@ def routing_snapshot(manager):
             for prof in profiles.values():
                 if not isinstance(prof, dict) or prof is manager.acm.default_conf:
                     continue
-                prof_runner = prof.get("agent_runner", {})
-                if prof_runner.get("runner_type") == "local":
-                    prof_pid = prof_runner.get("config", {}).get("model", {}).get("provider_id") or None
+                _, local_profile, prof_runner = _runner_config(prof)
+                if local_profile:
+                    prof_pid = prof_runner.get("model", {}).get("provider_id") or None
                     if prof_pid != primary:
                         overrides += 1
             result["non_default_profile_overrides"] = overrides
@@ -243,7 +256,7 @@ def routing_snapshot(manager):
             result.update(resolved_primary_id=actual,
                           resolution_reason="configured_primary" if primary == actual else "implicit_first_provider",
                           is_acp=adapter_type == "agy_acp" if adapter_type else None)
-    except (AttributeError, KeyError, TypeError, ValueError, ImportError):
+    except (AgyError, AttributeError, KeyError, TypeError, ValueError, ImportError):
         pass
     return result
 
@@ -255,10 +268,10 @@ async def _select_locked(manager, provider_id, *, acp_only=True):
     row = _acp_row(manager, provider_id) if acp_only else _row(manager, provider_id)
     if row is None:
         raise AgyError("CONFIG", "目标实例不存在或 ID 不唯一。")
-    runner = config["agent_runner"]
-    if runner.get("runner_type") != "local":
+    _, local, runner = _runner_config(config)
+    if not local:
         raise AgyError("ROUTE_MISMATCH", "当前全局 runner 无法选择本地聊天模型。")
-    model = runner["config"]["model"]
+    model = runner["model"]
     target = manager.inst_map.get(provider_id)
     is_acp = manager.get_merged_provider_config(row).get("type") == "agy_acp"
     if (not _merged_enabled(manager, row) or target is None or target not in manager.provider_insts
@@ -271,9 +284,9 @@ async def _select_locked(manager, provider_id, *, acp_only=True):
     previous_inst = manager.curr_provider_inst
 
     def verify():
-        live = manager.acm.get_conf(None)["agent_runner"]
-        if (live.get("runner_type") != "local"
-                or live["config"]["model"].get("provider_id") != provider_id
+        _, local, live = _runner_config(manager.acm.get_conf(None))
+        if (not local
+                or live["model"].get("provider_id") != provider_id
                 or _resolve(manager) is not target):
             raise AgyError("ROUTE_MISMATCH", "全局主 ID 或宿主解析结果未匹配目标实例。")
 
@@ -381,7 +394,7 @@ def provider_impact(manager, provider_id, observations):
         configs.extend(c for c in profiles.values() if isinstance(c, dict) and c is not conf)
     hits = {"primary": 0, "fallback": 0, "auxiliary": 0}
     for config in configs:
-        runner = config.get("agent_runner", {}).get("config", {})
+        _, _, runner = _runner_config(config)
         model = runner.get("model", {})
         primary = int(model.get("provider_id") == provider_id)
         fallback = int(provider_id in (model.get("fallback_provider_ids") or []))
@@ -468,8 +481,8 @@ async def _prepare_offboard_locked(manager, provider_id, migrate_default_to, for
     impact = provider_impact(manager, provider_id, observations)
     is_primary = impact["requires_migration"]
     config = manager.acm.default_conf
-    runner = config.get("agent_runner", {})
-    model_cfg = runner.get("config", {}).get("model", {}) if runner.get("runner_type") == "local" else {}
+    _, local, runner = _runner_config(config)
+    model_cfg = runner.get("model", {}) if local else {}
     had_primary = "provider_id" in model_cfg
     prev_primary = model_cfg.get("provider_id")
     had_fallbacks = "fallback_provider_ids" in model_cfg

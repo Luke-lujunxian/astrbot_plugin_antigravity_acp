@@ -727,6 +727,7 @@ class AgyProvider(Provider):
                 raise AgyError("UPSTREAM", "工具交接后失败，已停止本轮。", no_retry=True, no_fallback=True) from None
             raise
 
+        queue_deadline = asyncio.get_running_loop().time() + self.settings.queue_timeout
         if key is not None and not owns_existing_turn and not meter.tool_result_supplied:
             # 同一会话存在其他调用方持有的进行中工具轮时，排队等待其结束而不误杀原会话。
             if (
@@ -736,9 +737,12 @@ class AgyProvider(Provider):
                 self.runtime.failure_guard.release_probe(claimed_half_open)
                 meter.finish(status="error", error_code="BUSY")
                 raise AgyError("BUSY", "AGY 等待队列已满，请稍后再试。")
+            self.runtime.callers += 1
             try:
-                async with asyncio.timeout(self.settings.queue_timeout):
+                async with asyncio.timeout_at(queue_deadline):
                     while True:
+                        if self.runtime.stopped:
+                            raise AgyError("CLOSED", "插件已停用或重新加载。")
                         foreign = self.runtime.turns.get(key)
                         if foreign is None or (
                             signal is not None and signal is foreign.signal
@@ -759,9 +763,11 @@ class AgyProvider(Provider):
                 cancelled = isinstance(exc, asyncio.CancelledError)
                 meter.finish(
                     status="cancelled" if cancelled else "error",
-                    error_code="CANCELLED" if cancelled else "BUSY",
+                    error_code=exc.code if isinstance(exc, AgyError) else ("CANCELLED" if cancelled else "BUSY"),
                 )
                 raise
+            finally:
+                self.runtime.callers -= 1
 
         if snapshot.tools or owns_existing_turn or continuation or finalizing:
             source = chat_events(
@@ -779,6 +785,7 @@ class AgyProvider(Provider):
                 request_fingerprint=request_fingerprint,
                 claimed_half_open=claimed_half_open,
                 allow_builtins=allow_builtins,
+                queue_deadline=queue_deadline,
                 finalizing=finalizing,
             )
         else:
@@ -795,6 +802,7 @@ class AgyProvider(Provider):
                 continuation=False,
                 claimed_half_open=claimed_half_open,
                 allow_builtins=allow_builtins,
+                queue_deadline=queue_deadline,
             )
         events = abortable(source, signal)
         text_parts, thoughts = [], []

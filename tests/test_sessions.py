@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import binascii
 import json
@@ -5,8 +6,10 @@ import os
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 import zlib
+from contextlib import aclosing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -23,7 +26,8 @@ from agy_provider.messages import (
     normalize,
     prepare_context,
 )
-from agy_provider.process import LaunchInfo, launch_args as real_launch_args
+from agy_provider.paths import remove_tree_robust
+from agy_provider.process import LaunchInfo, launch_args as real_launch_args, populate_home
 from agy_provider.sessions import (
     Runtime,
     SentWindow,
@@ -76,6 +80,200 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
             elif event.kind == "done":
                 done_event = event
         return "".join(text_parts), done_event
+
+    async def test_cancel_during_home_creation_and_cleanup_with_concurrent_shutdown(self):
+        runtime = Runtime(Settings(auth_bridge=False), self.root)
+        runtime.info = LaunchInfo("fake", "1.5.2", False)
+        loop = asyncio.get_running_loop()
+        created, removing = asyncio.Event(), asyncio.Event()
+        finish_write, finish_remove = threading.Event(), threading.Event()
+        other = runtime.root / "session-other"
+        other.mkdir(parents=True)
+        sentinel = other / "keep"
+        sentinel.touch()
+
+        def populate(home, *args, **kwargs):
+            populate_home(home, *args, **kwargs)
+            loop.call_soon_threadsafe(created.set)
+            if not finish_write.wait(5):
+                raise AssertionError("creation barrier timed out")
+
+        def remove(home, *, strict):
+            self.assertNotEqual(home, other)
+            loop.call_soon_threadsafe(removing.set)
+            if not finish_remove.wait(5):
+                raise AssertionError("cleanup barrier timed out")
+            remove_tree_robust(home, strict=strict)
+
+        async def open_session():
+            async with runtime.lease("cold", False) as session:
+                await runtime.open(session, "synthetic persona")
+
+        with (patch("agy_provider.sessions.populate_home", populate),
+              patch("agy_provider.sessions.remove_tree_robust", remove),
+              patch("agy_provider.sessions.AcpClient") as client):
+            request = asyncio.create_task(open_session())
+            try:
+                await asyncio.wait_for(created.wait(), 2)
+                home = runtime.sessions["cold"].home
+                self.assertTrue((home / "workspace" / "AGENTS.md").is_file())
+                request.cancel()
+                close = asyncio.create_task(runtime.close())
+                await asyncio.sleep(0)
+                request.cancel()
+                finish_write.set()
+                await asyncio.wait_for(removing.wait(), 2)
+                request.cancel()
+                close.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(close.done())
+                self.assertFalse(request.done())
+            finally:
+                finish_write.set()
+                finish_remove.set()
+            for task in (request, close):
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+            await runtime.close()
+            client.assert_not_called()
+        self.assertFalse(home.exists())
+        self.assertTrue(sentinel.exists())
+        self.assertEqual(runtime.pool_stats()["active_sessions"], 0)
+
+    async def test_partial_home_write_failure_rolls_back_before_lease_returns(self):
+        runtime = Runtime(Settings(auth_bridge=False), self.root)
+        self.addAsyncCleanup(runtime.close)
+        runtime.info = LaunchInfo("fake", "1.5.2", False)
+
+        def fail(home, *args, **kwargs):
+            (home / "partial").write_text("synthetic")
+            raise OSError("write failed")
+
+        with patch("agy_provider.sessions.populate_home", fail):
+            with self.assertRaisesRegex(OSError, "write failed"):
+                async with runtime.lease("cold", False) as session:
+                    await runtime.open(session, "synthetic persona")
+        self.assertEqual(list(runtime.root.iterdir()), [])
+        self.assertEqual(runtime.callers, 0)
+
+    async def test_eviction_keeps_slot_without_blocking_an_unrelated_lease(self):
+        runtime = Runtime(Settings(max_sessions=2, max_concurrent=2), self.root)
+        started, finish = asyncio.Event(), asyncio.Event()
+        self.addAsyncCleanup(runtime.close)
+        self.addCleanup(finish.set)
+
+        async def slow_close():
+            started.set()
+            await finish.wait()
+
+        victim = Session(client=SimpleNamespace(alive=True, close=AsyncMock(side_effect=slow_close)), used_at=0)
+        survivor = Session(client=SimpleNamespace(alive=True, close=AsyncMock()))
+        runtime.sessions.update(old=victim, live=survivor)
+
+        async def acquire(key, deadline=None):
+            async with runtime.lease(key, False, deadline=deadline) as session:
+                return session
+
+        waiter = asyncio.create_task(acquire("new"))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            self.assertIs(await asyncio.wait_for(acquire("live"), 1), survivor)
+            self.assertEqual(runtime.pool_stats()["live_processes"], 2)
+            async with runtime.lease("live", False):
+                for key in ("old", "another", "new"):
+                    with self.assertRaises(AgyError) as failure:
+                        await acquire(key, asyncio.get_running_loop().time() + 0.05)
+                    self.assertEqual(failure.exception.code, "BUSY")
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+            self.assertEqual(runtime.pool_stats()["active_sessions"], 2)
+        finally:
+            finish.set()
+        await acquire("replacement")
+        self.assertEqual(runtime.callers, 0)
+        self.assertFalse(runtime.retiring)
+        self.assertFalse(runtime.reservations)
+
+    async def test_pool_lock_and_capacity_waits_honor_deadline(self):
+        runtime = Runtime(Settings(max_concurrent=1, max_sessions=1), self.root)
+        self.addAsyncCleanup(runtime.close)
+        loop = asyncio.get_running_loop()
+
+        async def queued():
+            with self.assertRaises(AgyError) as failure:
+                async with runtime.lease("other", False, deadline=loop.time() + 0.04):
+                    self.fail("unexpected admission")
+            self.assertEqual(failure.exception.code, "BUSY")
+
+        async with runtime.pool:
+            await asyncio.wait_for(queued(), 1)
+        async with runtime.lease("active", False, deadline=loop.time() + 0.02):
+            await asyncio.wait_for(queued(), 1)
+        self.assertEqual(runtime.callers, 0)
+
+    async def test_shutdown_after_history_trim_stops_before_prompt(self):
+        runtime = Runtime(Settings(auth_bridge=False, history_bytes=4096), self.root)
+        self.addAsyncCleanup(runtime.close)
+        request = ConversationInput(system="", messages=[
+            {"role": "user", "content": "old" * 2000},
+            {"role": "assistant", "content": "old response"},
+            {"role": "user", "content": "current"},
+        ])
+        client = SimpleNamespace(alive=True, close=AsyncMock(), wait_for_available_commands=AsyncMock())
+
+        async def open_session(session, *args):
+            session.client = client
+            return {}
+
+        with patch.object(runtime, "open", side_effect=open_session), \
+                patch("agy_provider.sessions.select", new_callable=AsyncMock), \
+                patch("agy_provider.sessions.tool_events") as generate:
+            async with aclosing(runtime.stream(request, "session", "gemini-test", "low")) as stream:
+                trimmed = await anext(stream)
+                self.assertEqual(trimmed.kind, "history_trimmed")
+                self.assertGreater(trimmed.result["omitted_messages"], 0)
+                await asyncio.wait_for(runtime.close(), 3)
+                with self.assertRaises(AgyError) as caught:
+                    await anext(stream)
+                self.assertEqual(caught.exception.code, "CLOSED")
+        generate.assert_not_called()
+        client.close.assert_awaited_once()
+        self.assertEqual(runtime.active_leases, 0)
+
+    async def test_close_before_tool_task_starts_wakes_waiting_consumer(self):
+        runtime = Runtime(Settings(), self.root)
+        self.addAsyncCleanup(runtime.close)
+        turn = ToolTurn(runtime, None, "key", "model", "low", ToolSnapshot(None), asyncio.Event())
+        runtime.turns["key"] = turn
+        await turn.close()
+        self.assertTrue(turn.done_event.is_set())
+        self.assertNotIn("key", runtime.turns)
+        with self.assertRaises(AgyError) as failure:
+            await asyncio.wait_for(anext(turn.events()), 1)
+        self.assertEqual(failure.exception.code, "CANCELLED")
+
+    async def test_shutdown_joins_sweeper_retirement_once(self):
+        runtime = Runtime(Settings(idle_ttl=0.01), self.root)
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def slow_close():
+            started.set()
+            await finish.wait()
+
+        close_client = AsyncMock(side_effect=slow_close)
+        runtime.sessions["idle"] = Session(client=SimpleNamespace(alive=True, close=close_client), used_at=0)
+        async with runtime.lease("active", False):
+            await asyncio.wait_for(started.wait(), 2)
+            shutdown = asyncio.create_task(runtime.close())
+            try:
+                await asyncio.sleep(0)
+                self.assertFalse(shutdown.done())
+            finally:
+                finish.set()
+            await asyncio.wait_for(shutdown, 2)
+        close_client.assert_awaited_once()
+        self.assertEqual(runtime.pool_stats()["active_sessions"], 0)
 
     async def test_two_rounds_matching_prefix_open_only_once(self):
         settings = Settings(auth_bridge=False, session_reuse_mode="strict")
