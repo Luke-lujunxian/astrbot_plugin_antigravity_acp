@@ -33,6 +33,15 @@ class _Patch:
     follow_up_wrapper: Any = None
 
 
+@dataclass
+class _MixedRun:
+    signal: Any
+    skills_like: bool
+    light_tools: Any = None
+    temporary_id: str | None = None
+    original_id: str | None = None
+
+
 _patches: dict[type, _Patch] = {}
 _replay_scope: ContextVar[Any] = ContextVar("agy_replay_scope", default=None)
 
@@ -75,15 +84,27 @@ def _install_replay_guard(runner_cls, state):
             return state.responses(self, *args, **kwargs)
 
         provider = getattr(self, "provider", None)
-        # A foreign primary may promote ACP midway through a skills_like run.
-        # Choose the schema before the native candidate builds its payload and
-        # keep it through host tool execution. A later foreign candidate gets
-        # its original schema back. reset() creates a fresh signal per run.
         signal = getattr(self, "_abort_signal", None)
+        mixed = getattr(self, "_agy_mixed_run", None)
+        uses_acp = _owned(provider, state)
         if (scope["blocked"] is None and signal is not None
-                and getattr(self, "_agy_skills_like_signal", None) is signal):
-            self.tool_schema_mode = "full" if _owned(provider, state) else "skills_like"
-        if scope["blocked"] is None and not _owned(provider, state):
+                and mixed is not None and mixed.signal is signal):
+            if mixed.skills_like:
+                self.tool_schema_mode = "full" if uses_acp else "skills_like"
+                # 4.29.4 also reads req.func_tool at execution time. Only
+                # swap the two sets owned by this reset; max-steps clears it.
+                if mixed.light_tools is not None:
+                    raw = self._skill_like_raw_tool_set
+                    current = self.req.func_tool
+                    if current is raw or current is mixed.light_tools:
+                        self.req.func_tool = raw if uses_acp else mixed.light_tools
+            if mixed.temporary_id is not None:
+                current_id = getattr(self.req, "session_id", None)
+                if uses_acp and current_id == mixed.original_id:
+                    self.req.session_id = mixed.temporary_id
+                elif not uses_acp and current_id == mixed.temporary_id:
+                    self.req.session_id = mixed.original_id
+        if scope["blocked"] is None and not uses_acp:
             return state.responses(self, *args, **kwargs)
 
         async def guarded():
@@ -252,6 +273,7 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
         if not state.enabled:
             return await state.reset(self, *args, **kwargs)
         bound = signature.bind(self, *args, **kwargs)
+        self._agy_mixed_run = None
         provider = bound.arguments.get("provider")
         uses_acp = _owned(provider, state)
         fallback_providers = bound.arguments.get("fallback_providers") or ()
@@ -269,33 +291,45 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
                 counter, self, state
             )
         requested_mode = bound.arguments.get("tool_schema_mode", "full")
-        if not uses_acp:
-            result = await state.reset(*bound.args, **bound.kwargs)
-            if requested_mode == "skills_like":
-                self._agy_skills_like_signal = getattr(self, "_abort_signal", None)
-            return result
-        bound.arguments["tool_schema_mode"] = "full"
-        if requested_mode != "full":
-            state.logger.info(
-                "AGY ACP 原生 runner：tool_schema_mode=%s -> full；"
-                "避免 skills_like 二次参数请求破坏 retained prompt 续接。",
-                requested_mode,
-            )
+        mixed = not uses_acp or any(not _owned(candidate, state) for candidate in fallback_providers)
+        if uses_acp:
+            bound.arguments["tool_schema_mode"] = "full"
+            if requested_mode != "full":
+                state.logger.info(
+                    "AGY ACP 原生 runner：tool_schema_mode=%s -> full；"
+                    "避免 skills_like 二次参数请求破坏 retained prompt 续接。",
+                    requested_mode,
+                )
         request = bound.arguments["request"]
-        if not (getattr(request, "session_id", None)
-                or getattr(request, "conversation_id", None)
+        original_id = getattr(request, "session_id", None)
+        temporary_id = None
+        if not (original_id or getattr(request, "conversation_id", None)
                 or getattr(getattr(request, "conversation", None), "cid", None)):
             # A request may be shared by nested runners; never write onto the
             # caller's object, model or global config. Each reset owns one ID.
             request = copy.copy(request)
-            request.session_id = "agy-native-run:" + uuid.uuid4().hex
+            temporary_id = "agy-native-run:" + uuid.uuid4().hex
+            if uses_acp:
+                request.session_id = temporary_id
             bound.arguments["request"] = request
             state.logger.info(
                 "AGY ACP 原生 runner：缺省会话使用独立 run 身份，不复用 QQ/父任务身份。"
             )
         result = await state.reset(*bound.args, **bound.kwargs)
-        if requested_mode == "skills_like" and fallback_providers:
-            self._agy_skills_like_signal = getattr(self, "_abort_signal", None)
+        skills_like = requested_mode == "skills_like"
+        if mixed and (skills_like or temporary_id is not None):
+            run = _MixedRun(getattr(self, "_abort_signal", None), skills_like,
+                            temporary_id=temporary_id, original_id=original_id)
+            if skills_like and hasattr(self, "_skill_like_raw_tool_set"):
+                # The newer runner selects tools without replacing req.func_tool.
+                if uses_acp and self.req.func_tool:
+                    raw = self.req.func_tool
+                    run.light_tools = raw.get_light_tool_set()
+                    self._skill_like_raw_tool_set = raw
+                    self._tool_schema_param_set = raw.get_param_only_tool_set()
+                elif self._skill_like_raw_tool_set is not None:
+                    run.light_tools = self.req.func_tool
+            self._agy_mixed_run = run
         return result
 
     @wraps(state.step)

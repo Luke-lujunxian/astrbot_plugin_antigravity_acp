@@ -9,6 +9,7 @@ import tempfile
 import threading
 import unittest
 import zlib
+from contextlib import aclosing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -194,7 +195,7 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(runtime.retiring)
         self.assertFalse(runtime.reservations)
 
-    async def test_pool_lock_and_capacity_share_deadline_but_active_work_is_unbounded(self):
+    async def test_pool_lock_and_capacity_waits_honor_deadline(self):
         runtime = Runtime(Settings(max_concurrent=1, max_sessions=1), self.root)
         self.addAsyncCleanup(runtime.close)
         loop = asyncio.get_running_loop()
@@ -210,6 +211,35 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         async with runtime.lease("active", False, deadline=loop.time() + 0.02):
             await asyncio.wait_for(queued(), 1)
         self.assertEqual(runtime.callers, 0)
+
+    async def test_shutdown_after_history_trim_stops_before_prompt(self):
+        runtime = Runtime(Settings(auth_bridge=False, history_bytes=4096), self.root)
+        self.addAsyncCleanup(runtime.close)
+        request = ConversationInput(system="", messages=[
+            {"role": "user", "content": "old" * 2000},
+            {"role": "assistant", "content": "old response"},
+            {"role": "user", "content": "current"},
+        ])
+        client = SimpleNamespace(alive=True, close=AsyncMock(), wait_for_available_commands=AsyncMock())
+
+        async def open_session(session, *args):
+            session.client = client
+            return {}
+
+        with patch.object(runtime, "open", side_effect=open_session), \
+                patch("agy_provider.sessions.select", new_callable=AsyncMock), \
+                patch("agy_provider.sessions.tool_events") as generate:
+            async with aclosing(runtime.stream(request, "session", "gemini-test", "low")) as stream:
+                trimmed = await anext(stream)
+                self.assertEqual(trimmed.kind, "history_trimmed")
+                self.assertGreater(trimmed.result["omitted_messages"], 0)
+                await asyncio.wait_for(runtime.close(), 3)
+                with self.assertRaises(AgyError) as caught:
+                    await anext(stream)
+                self.assertEqual(caught.exception.code, "CLOSED")
+        generate.assert_not_called()
+        client.close.assert_awaited_once()
+        self.assertEqual(runtime.active_leases, 0)
 
     async def test_close_before_tool_task_starts_wakes_waiting_consumer(self):
         runtime = Runtime(Settings(), self.root)

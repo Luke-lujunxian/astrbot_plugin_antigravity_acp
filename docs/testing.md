@@ -30,7 +30,9 @@
 
 ### 宿主源码离线检查
 
-`AGY_HOST_RUNNER_SOURCE` 设为 AstrBot 4.29.4 原版 `tool_loop_agent_runner.py` 的本地绝对路径，再运行 #45 定向命令。`test_tool_pipeline` 用真实 runner 方法或内置替身，`test_host_replay` 的可选真实源码用例未提供时跳过。`test_b06_side_effects` 单独从夹具指定的 `evidence/astrbot-v4.29.4` 读取源码，缺失时跳过。CLI 与模型仍由夹具替代。对照 `test_late_tool_result_*`、`test_max_steps_*`，检查一次无工具 prompt、无额外工具调用与零 fallback；覆盖跨运行、篡改、重复、已死会话和生成失败后重交。
+`AGY_HOST_RUNNER_SOURCE` 设为 AstrBot 4.29.4 原版 `tool_loop_agent_runner.py` 的本地绝对路径，再运行 #45 定向命令。`test_host_replay`、`test_tool_pipeline` 和 `test_b06_side_effects` 均读取该变量。未设变量时，B06 会尝试读取 `evidence/astrbot-v4.29.4` 中的源码。对照 `test_late_tool_result_*` 和 `test_max_steps_*` 检查一次无工具 prompt、无额外工具调用与零 fallback，并覆盖跨运行、篡改、重复、已死会话和生成失败后重交。
+
+路由契约测试读取 `AGY_HOST_MANAGER_SOURCE` 指定的 4.29.4 原版 `manager.py`。检查 4.30.0-beta.2 时，将 `AGY_HOST_430_RUNNER_SOURCE` 和 `AGY_HOST_430_MANAGER_SOURCE` 分别指向该版本的 runner 和 manager，再运行 `python -m unittest tests.test_host_replay tests.test_routing -v`。依赖这些源码的用例在缺少源码时可跳过。CLI 与模型由离线夹具模拟。
 
 ## 全量离线回归
 

@@ -143,6 +143,8 @@ def _runner_config(config):
     """Use the host's authoritative schema, including for non-default profiles."""
     if "agent" in config:
         agent = config["agent"]
+        if not isinstance(agent, dict):
+            raise AgyError("CONFIG", "宿主 agent 配置必须为对象。")
         return agent.get("runtime"), agent.get("runtime") == "astrbot", agent.get("config", {})
     runner = config.get("agent_runner", {})
     return runner.get("runner_type"), runner.get("runner_type") == "local", runner.get("config", {})
@@ -165,7 +167,7 @@ def sync_current_provider_pointer(manager) -> bool:
         if hasattr(manager, "default_chat_provider_id"):
             manager.default_chat_provider_id = primary_id
         return True
-    except (AttributeError, KeyError, TypeError):
+    except (AgyError, AttributeError, KeyError, TypeError):
         return False
 
 
@@ -254,7 +256,7 @@ def routing_snapshot(manager):
             result.update(resolved_primary_id=actual,
                           resolution_reason="configured_primary" if primary == actual else "implicit_first_provider",
                           is_acp=adapter_type == "agy_acp" if adapter_type else None)
-    except (AttributeError, KeyError, TypeError, ValueError, ImportError):
+    except (AgyError, AttributeError, KeyError, TypeError, ValueError, ImportError):
         pass
     return result
 

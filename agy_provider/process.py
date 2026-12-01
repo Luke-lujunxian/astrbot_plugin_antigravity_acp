@@ -111,6 +111,9 @@ async def stop_process(proc: asyncio.subprocess.Process) -> None:
     # until it finishes. A lone shield would leave background cleanup behind;
     # an unshielded second await would let a repeated cancel interrupt SIGKILL.
     cleanup = getattr(proc, "_agy_stop_task", None)
+    if cleanup is not None and cleanup.done():
+        if cleanup.cancelled() or cleanup.exception() is not None:
+            cleanup = None
     if cleanup is None:
         cleanup = asyncio.create_task(_stop_process(proc), name="agy:stop-process")
         proc._agy_stop_task = cleanup

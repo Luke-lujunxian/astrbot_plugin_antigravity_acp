@@ -788,6 +788,8 @@ class Runtime:
 
                 if omitted:
                     yield Event("history_trimmed", result={"omitted_messages": omitted})
+                    if self.stopped:
+                        raise AgyError("CLOSED", "插件已停用。")
                 assert session.client
                 if any(
                     p.get("type") == "image" for p in prompt
