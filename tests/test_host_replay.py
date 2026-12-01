@@ -44,7 +44,7 @@ class _OneAttempt:
         yield _Attempt()
 
 
-def runner_type(official_source=None, *, legacy_tool_schema=False):
+def runner_type(official_source=None, *, legacy_tool_schema=False, native_step_budget=False):
     class Runner:
         async def reset(self, provider, request, tool_schema_mode="full"):
             self.provider = provider
@@ -85,6 +85,15 @@ def runner_type(official_source=None, *, legacy_tool_schema=False):
         module = ast.parse(Path(official_source).read_text(encoding="utf-8"))
         cls = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "ToolLoopAgentRunner")
         targets = {"_iter_llm_responses_with_fallback"}
+        if native_step_budget:
+            targets.add("step_until_done")
+            Runner.MAX_STEPS_REACHED_PROMPT = next(
+                ast.literal_eval(node.value) for node in cls.body
+                if isinstance(node, ast.Assign) and any(
+                    isinstance(target, ast.Name) and target.id == "MAX_STEPS_REACHED_PROMPT"
+                    for target in node.targets
+                )
+            )
         if legacy_tool_schema:
             targets.update({
                 "reset", "_iter_llm_responses", "_func_tool_for_provider",
@@ -109,7 +118,8 @@ def runner_type(official_source=None, *, legacy_tool_schema=False):
                      "ConversationPersistenceError": type("PersistenceError", (Exception,), {}),
                      "time": time, "ContextConfig": SimpleNamespace, "AgentStats": SimpleNamespace,
                      "ContextManager": lambda config: config, "AgentState": SimpleNamespace(IDLE="idle"),
-                     "EstimateTokenCounter": Mock, "bind_checkpoint_messages": list}
+                     "EstimateTokenCounter": Mock, "bind_checkpoint_messages": list,
+                     "Message": dict}
         # Deferred annotations avoid importing AstrBot/typing/tenacity modules.
         code = "from __future__ import annotations\n" + "\n".join(ast.unparse(method) for method in methods)
         exec(compile(code, str(official_source), "exec"), namespace)

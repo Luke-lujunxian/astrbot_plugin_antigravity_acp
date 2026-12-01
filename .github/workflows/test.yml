@@ -36,3 +36,24 @@ jobs:
         run: node --check views/setup/app.js
       - name: Setup view interaction regressions
         run: node --test tests/setup.test.mjs
+
+  astrbot-runner-contract:
+    name: AstrBot v4.29.4 runner contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: AstrBotDevs/AstrBot
+          ref: 61335414433db721b3f7ecc93f90deafe0a59d78
+          path: .host-contract/astrbot
+          persist-credentials: false
+          sparse-checkout: astrbot/core/agent/runners/tool_loop_agent_runner.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Require real runner contract checks
+        env:
+          AGY_HOST_RUNNER_SOURCE: ${{ github.workspace }}/.host-contract/astrbot/astrbot/core/agent/runners/tool_loop_agent_runner.py
+        run: python -m tests.host_runner_contract

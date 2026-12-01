@@ -46,8 +46,8 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch("agy_provider.sessions.discover", AsyncMock(return_value=LaunchInfo("fake", "1.5.9", False))))
         self.enterContext(patch("agy_provider.sessions.launch_args", return_value=[sys.executable, str(Path(__file__).with_name("fake_tool_cli.py"))]))
 
-    async def tool_runner(
-        self, *, builtins=False, execution_timeout=2, initial_user=None, **settings,
+    async def prepare_tool_runner(
+        self, *, builtins=False, execution_timeout=2, initial_user=None, native_step_budget=False, **settings,
     ):
         class RunnerResponse(Response):
             is_chunk = False
@@ -84,8 +84,7 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.log.write_text("", encoding="utf-8")
         launches = self.enterContext(patch("agy_provider.sessions.launch_args", side_effect=launch))
 
-        class Runner(runner_type(os.environ.get("AGY_HOST_RUNNER_SOURCE"))):
-            MAX_STEPS_REACHED_PROMPT = "Step budget exhausted. Summarize the results."
+        class Runner(runner_type(os.environ.get("AGY_HOST_RUNNER_SOURCE"), native_step_budget=native_step_budget)):
             EMPTY_OUTPUT_RETRY_ATTEMPTS = 3
             EMPTY_OUTPUT_RETRY_WAIT_MIN_S, EMPTY_OUTPUT_RETRY_WAIT_MAX_S = 1, 4
 
@@ -126,12 +125,19 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         runner.run_context = SimpleNamespace(messages=[
             {"role": "user", "content": "echo" if initial_user is None else initial_user},
         ])
+        if not native_step_budget:
+            runner.MAX_STEPS_REACHED_PROMPT = "Step budget exhausted. Summarize the results."
+        return runner, provider, fallback, launches, self.log
+
+    async def tool_runner(self, **settings):
+        state = await self.prepare_tool_runner(**settings)
+        runner = state[0]
         initial = await self.run_step(runner)
         call = initial[-1]
         runner.run_context.messages.extend(self.exchange(
             call.tools_call_ids[0], call.tools_call_args[0], "completed tool result",
         ))
-        return runner, provider, fallback, launches, self.log
+        return state
 
     async def max_steps_runner(self, *, builtins=False):
         runner, provider, fallback, launches, log = await self.tool_runner(builtins=builtins)
@@ -141,6 +147,37 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
             "role": "user", "content": runner.MAX_STEPS_REACHED_PROMPT,
         })
         return runner, provider, fallback, launches, log
+
+    @unittest.skipUnless(os.environ.get("AGY_HOST_RUNNER_SOURCE"), "Optional official source not supplied")
+    async def test_official_4294_step_budget_retires_tool_prompt(self):
+        runner, _, fallback, launches, log = await self.prepare_tool_runner(native_step_budget=True)
+        tool_executions = []
+        runner.done = lambda: False  # The first step is a tool exchange, not an answer.
+
+        async def step():
+            runner._step_budget_used += 1  # Native step increments before querying the provider.
+            responses = await self.run_step(runner)
+            response = responses[-1]
+            if getattr(response, "tools_call_ids", None):
+                tool_executions.append(response.tools_call_ids[0])
+                runner.run_context.messages.extend(self.exchange(
+                    response.tools_call_ids[0], response.tools_call_args[0], "completed tool result",
+                ))
+            yield response
+
+        runner.step = step
+        responses = [response async for response in runner.step_until_done(max_step=1)]
+        self.assertEqual(len(responses), 2)
+        self.assertEqual(tool_executions, responses[0].tools_call_ids)
+        self.assertEqual(len(tool_executions), 1)
+        self.assertEqual(responses[-1].completion_text, "reply:1")
+        self.assertIsNone(runner.req.func_tool)
+        self.assertEqual(runner._step_budget_used, 2)
+        self.assertEqual(launches.side_effect.tools_modes, [True, False])
+        self.assertEqual(fallback.calls, 0)
+        prompts = self.prompts(log)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("completed tool result", "".join(prompts[0]["texts"]))
 
     @staticmethod
     async def run_step(runner):
