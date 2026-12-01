@@ -182,6 +182,11 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("CLI：1.5.18 · 可用模型 10 个", doc)
         self.assertIn("默认路由：agy-main（生效中）", doc)
 
+        partial = doctor_text({"status": "passed", "advertised_capabilities": {
+            "mcpCapabilities": {"http": False}, "promptCapabilities": {},
+        }}, "")
+        self.assertIn("能力支持：识图未知 · MCP(sse 未知)", partial)
+
     async def test_doctor_command_uses_human_readable_summary(self):
         async def job():
             self.plugin.setup_service.report = {

@@ -247,11 +247,15 @@ def doctor_text(report, hint):
 
     caps = report.get("advertised_capabilities") or {}
     if isinstance(caps, dict) and caps:
-        img_ok = bool((caps.get("promptCapabilities") or {}).get("image"))
+        image = (caps.get("promptCapabilities") or {}).get("image")
+        image_label = "支持" if image is True else "不支持" if image is False else "未知"
         mcp_caps = caps.get("mcpCapabilities") or {}
-        mcp_list = [name for name in ("http", "sse") if mcp_caps.get(name)]
+        mcp_list = [name for name in ("http", "sse") if mcp_caps.get(name) is True]
+        mcp_unknown = [name for name in ("http", "sse") if not isinstance(mcp_caps.get(name), bool)]
+        if mcp_unknown:
+            mcp_list.append(f"{'/'.join(mcp_unknown)} 未知")
         mcp_text = "/".join(mcp_list) if mcp_list else "无"
-        lines.append(f"能力支持：识图{'支持' if img_ok else '不支持'} · MCP({mcp_text})")
+        lines.append(f"能力支持：识图{image_label} · MCP({mcp_text})")
 
     read_text = "支持" if report.get("verified_read") else "未验证"
     custom_text = "精简" if report.get("customizations_mode") == "minimal" else "标准"

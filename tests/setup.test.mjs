@@ -89,10 +89,10 @@ async function boot(initial = base(), hooks = {}) {
     hidden: false,
     addEventListener: (name, cb) => {handlers[name] = cb;}},
     Option: class {constructor(name, value) {this.text = name; this.value = value;}},
-    navigator: {clipboard: {writeText: async () => {throw new Error("iframe clipboard unavailable");}}},
-    setTimeout: () => 1, clearTimeout: () => {},
+    navigator: {clipboard: hooks.clipboard ?? {writeText: async () => {throw new Error("iframe clipboard unavailable");}}},
+    setTimeout: hooks.setTimeout ?? (() => 1), clearTimeout: hooks.clearTimeout ?? (() => {}),
   });
-  const api = await vm.runInContext(`(async () => {${source}\n; return {render, renderMonitor, renderQuota, renderDaily, renderTurnHistory, toggleTurnHistory, loadTurnHistory, refreshMonitor, refreshQuotaCache, refreshQuotaManual, loadDailyUsage, saveToolPolicy, parseBridgeError, isAuthDeniedError, formatPanelError, action, poll};})()`, context);
+  const api = await vm.runInContext(`(async () => {${source}\n; return {render, renderMonitor, renderQuota, renderDaily, renderTurnHistory, toggleTurnHistory, loadTurnHistory, refreshMonitor, refreshQuotaCache, refreshQuotaManual, loadDailyUsage, saveToolPolicy, parseBridgeError, isAuthDeniedError, formatPanelError, buildDiagnosticReport, copyDiagnostics, action, poll};})()`, context);
   return {api, bridge, requests, getRequests, handlers, doc: context.document, get: id => elements.get(id)};
 }
 
@@ -1799,4 +1799,507 @@ test("collapsible turn history card defaults collapsed, fetches monitor/turns on
   ui.get("turn-history-toggle").onclick();
   assert.equal(ui.get("turn-history-panel").hidden, true);
   assert.equal(ui.get("turn-history-toggle").getAttribute("aria-expanded"), "false");
+});
+
+test("heatmap color scale goes from light green to dark green across light and dark themes with matching legend and accessible contrast", async () => {
+  const css = readFileSync(new URL("../views/setup/style.css", import.meta.url), "utf8");
+  const parseHex = (hex) => {
+    const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex.trim());
+    assert.ok(m, `Expected 6-digit hex color, got ${hex}`);
+    return [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)];
+  };
+  const relLum = ([r, g, b]) => {
+    const lin = c => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  };
+  const contrastRatio = (c1, c2) => {
+    const l1 = relLum(c1), l2 = relLum(c2);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  // 提取全部 5 处主题块中的 --hm-l1..--hm-l4 定义（浅色 2 处 + 深色 3 处）
+  const scales = [...css.matchAll(/--hm-l1:\s*(#[0-9a-f]{6});\s*--hm-l2:\s*(#[0-9a-f]{6});\s*--hm-l3:\s*(#[0-9a-f]{6});\s*--hm-l4:\s*(#[0-9a-f]{6});/gi)];
+  assert.equal(scales.length, 5, "Expected 2 light and 3 dark heatmap scale blocks");
+
+  const darkSurface = parseHex("#1f1f1f");
+  scales.forEach((match, idx) => {
+    const rgbList = [match[1], match[2], match[3], match[4]].map(parseHex);
+    const lums = rgbList.map(relLum);
+    // 每档均为绿色系，且少→多亮度严格递减（浅绿→深绿）
+    for (const [r, g, b] of rgbList) {
+      assert.ok(g > r && g > b, `Theme block #${idx} color must be green-dominant`);
+    }
+    assert.ok(
+      lums[0] > lums[1] && lums[1] > lums[2] && lums[2] > lums[3],
+      `Theme block #${idx} must go from light green to dark green, got ${match.slice(1).join(" -> ")}`,
+    );
+    // 深色主题块（idx 1, 2, 4）最深档在 #1f1f1f 深色卡片底上仍满足非文本 ≥ 3:1 对比度
+    if ([1, 2, 4].includes(idx)) {
+      assert.ok(
+        contrastRatio(rgbList[3], darkSurface) >= 3.0,
+        `Dark theme block #${idx} level 4 contrast too low: ${contrastRatio(rgbList[3], darkSurface).toFixed(2)}`,
+      );
+    }
+  });
+
+  // 格子与图例均映射到相同的 --hm-l1..--hm-l4 变量，且图例渲染严格按 少 -> 1..4 -> 多
+  for (const level of ["1", "2", "3", "4"]) {
+    assert.match(css, new RegExp(`\\.hm-cell\\[data-level="${level}"\\]\\s*\\{[^}]*background:\\s*var\\(--hm-l${level}\\)`));
+    assert.match(css, new RegExp(`\\.hm-swatch\\[data-level="${level}"\\]\\s*\\{[^}]*background:\\s*var\\(--hm-l${level}\\)`));
+  }
+
+  const ui = await boot(base(), {
+    apiGet: async (ep) => ep.startsWith("monitor/daily/")
+      ? {
+        schema_version: 1, timezone: "host_local",
+        range: {days: 90, start: "2026-11-23", end: "2026-11-26"},
+        models: ["gemini-test"],
+        days: [
+          {date: "2026-11-23", requests: 1, success: 1, failed: 0, input_tokens: 10, cached_tokens: 0, output_tokens: 5, total_tokens: 15, usage_unknown_turns: 0, by_model: {}},
+          {date: "2026-11-24", requests: 4, success: 4, failed: 0, input_tokens: 40, cached_tokens: 0, output_tokens: 20, total_tokens: 60, usage_unknown_turns: 0, by_model: {}},
+          {date: "2026-11-25", requests: 8, success: 8, failed: 0, input_tokens: 80, cached_tokens: 0, output_tokens: 40, total_tokens: 120, usage_unknown_turns: 0, by_model: {}},
+          {date: "2026-11-26", requests: 20, success: 20, failed: 0, input_tokens: 200, cached_tokens: 0, output_tokens: 100, total_tokens: 300, usage_unknown_turns: 0, by_model: {}},
+        ],
+      }
+      : base(),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  const legendItems = ui.get("daily-legend").children;
+  const scaleItem = legendItems[legendItems.length - 1];
+  const scaleChildren = scaleItem.children;
+  assert.equal(scaleChildren[0].textContent, "少");
+  assert.deepEqual(
+    scaleChildren.filter(n => n.className === "hm-swatch").map(n => n.dataset.level),
+    ["1", "2", "3", "4"],
+  );
+  assert.equal(scaleChildren[scaleChildren.length - 1].textContent, "多");
+
+  const cells = collectNodes(ui.get("daily-heatmap")).filter(n => n.className === "hm-cell");
+  const levels = cells.map(c => Number(c.dataset.level));
+  assert.deepEqual(levels, [1, 2, 3, 4]);
+});
+
+test("copy diagnostic report reuses sanitized state without extra requests, marks unknowns honestly, redacts sensitive tokens, and degrades cleanly when clipboard fails", async () => {
+  const secretToken = "ya29." + "SECRET_TOKEN_SAMPLE_1234567890";
+  const secretProxy = "http://ops" + ":Pass123@" + "10.0.0.9:7890";
+  const secretEmail = "private.user" + "@corp.internal";
+  const data = {
+    ...base(),
+    environment: {
+      plugin_version: "0.9.4",
+      host_version: "4.29.4",
+      system: "Linux",
+      python: "3.12.3",
+      container: true,
+      install_url: "https://example.test/install",
+    },
+    report: {
+      status: "passed",
+      stage: "complete",
+      cli_version: "1.5.18",
+      model_count: 2,
+      proxy_mode: "custom",
+      auth_bridge: true,
+      customizations_mode: "minimal",
+      minimal_tools_status: "flag_available_unverified",
+      tool_bridge_transport: "unix_socket",
+      process_supervision: "posix_process_group",
+      verified_read: true,
+      advertised_capabilities: {mcpCapabilities: {http: false, sse: true}, promptCapabilities: {image: true, audio: false}},
+      models: [{id: "gemini-test", name: "Gemini Test"}],
+      efforts: ["low", "high"],
+    },
+    global_effort: "medium",
+    global_enable_tools: true,
+    global_enable_images: true,
+    tool_policy: {
+      enable_tools: true,
+      reload_required: true,
+      tools: [
+        {id: "read_file", source: "builtin", purpose: "读文件", risk: "high", capability: "supported", choices: ["deny", "allow_once"], policy: "allow_once", effective: false, reload_required: true},
+        {id: "search_web", source: "builtin", purpose: "搜索", risk: "network", capability: "experimental", choices: ["deny", "allow"], policy: "deny", effective: false, reload_required: false},
+      ],
+    },
+    providers: [
+      {id: "agy_setup_ok", model: "gemini-3.8-flash-low", thought_level: "default", tools_mode: "chat", enabled: true, is_default: true, config_drifted: false, runtime_active: true},
+      {id: secretEmail, model: secretProxy, thought_level: "high", tools_mode: "tools", enabled: false, is_default: false, config_drifted: true, config_errors: ["INVALID_TOOLS_MODE"], runtime_active: false},
+    ],
+    routing: {
+      configured_primary_id: "agy_setup_ok",
+      resolved_primary_id: "agy_setup_ok",
+      resolution_reason: "configured_primary",
+      last_observed_provider_id: "agy_setup_ok",
+      last_observed_at: "2026-12-01T10:00:00+00:00",
+      explicit_fallback_ids: ["backup-1"],
+      invalid_fallback_ids: ["backup-1"],
+      non_default_profile_overrides: 1,
+    },
+    quota_diagnostic: {
+      capability: "supported",
+      cli_version: "1.5.18",
+      fetched_at: "2026-12-01T10:05:00+00:00",
+      stale: false,
+      groups_count: 2,
+      error_code: null,
+    },
+  };
+  const mon = {
+    schema_version: 2,
+    sampled_at: "2026-12-01T10:06:00+00:00",
+    routing: data.routing,
+    failure_retention: {storage_state: "available"},
+    failure_events: [
+      {
+        recorded_at: "2026-12-01T09:50:00+00:00",
+        provider_tag: "abcdef0123456789abcdef0123456789",
+        turn_id: "0123456789abcdef",
+        status: "error",
+        error_code: "TIMEOUT",
+        mode: "tools",
+        elapsed_ms: 30120,
+        attempt: 1,
+        stop_reason: "error",
+        fallback_allowed: false,
+        fallback_reason: "tool_handoff",
+        tool_handed_off: true,
+        permission_denial_count: 2,
+      },
+    ],
+    instances: [
+      {
+        provider_id: "agy_setup_ok",
+        provider_tag: "abcdef0123456789abcdef0123456789",
+        model: "gemini-3.8-flash-low",
+        enabled: true,
+        tools_mode: "chat",
+        effective_mode: "chat",
+        tools_enabled: false,
+        runtime_state: "active",
+        history_storage: "available",
+        pool: {active_sessions: 1, max_sessions: 8, live_processes: 1, active_tool_turns: 0},
+        summary: {
+          total_turns: 6, request_sent_turns: 5, success_turns: 4, failed_turns: 2,
+          reuse_rate: 0.8, cache_token_ratio: 0.5, unavailable_usage_turns: 1,
+          reported_usage_turns: 4, missing_cache_field_turns: 0,
+          total_input_other: 1000, total_input_cached: 1000, total_output: 500,
+          rebuild_reasons: [["cold_start", 1], ["history_host_trim", 1]],
+        },
+        recent_turns: [
+          {
+            recorded_at: "2026-12-01T10:04:00+00:00",
+            turn_id: "fedcba9876543210",
+            model: "gemini-test",
+            mode: "chat",
+            status: "error",
+            error_code: "RATE_LIMIT",
+            elapsed_ms: 1450,
+            stop_reason: "error",
+            fallback_allowed: false,
+            fallback_reason: "visible_prefix",
+            tool_handed_off: false,
+            rebuild_reasons: ["cold_start"],
+            content_429_candidate: {system_hash8: "a1b2c3d4"},
+          },
+        ],
+      },
+    ],
+  };
+  const quotaPayload = {
+    schema_version: 1,
+    source: "official_cli",
+    login_env: "secret-login-env-fingerprint",
+    cli_version: "1.5.18",
+    capability: "supported",
+    fetched_at: "2026-12-01T10:05:00+00:00",
+    stale: true,
+    groups: [{name: "Gemini", buckets: []}],
+    error: {code: "TIMEOUT", message: `RAW_STDERR_${secretToken}`},
+  };
+
+  const ui = await boot(data, {
+    apiGet: async (ep) => {
+      if (ep === "monitor/status") return mon;
+      if (ep === "monitor/quota") return quotaPayload;
+      if (ep.startsWith("monitor/daily/")) return {schema_version: 1, range: {days: 90, start: "2026-11-26", end: "2026-11-26"}, models: [], days: []};
+      return data;
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  // 切到环境与认证页后，仍保留只读额度诊断摘要；且点击复制不发任何新请求
+  ui.get("tab-btn-setup").onclick();
+  assert.equal(ui.get("copy-diagnostics").disabled, false);
+  const reqBefore = ui.requests.length;
+  const getBefore = ui.getRequests.length;
+
+  let copiedBuffer = "";
+  const origAppend = ui.doc.body.appendChild.bind(ui.doc.body);
+  ui.doc.body.appendChild = (node) => {
+    if (node.tag === "textarea") copiedBuffer = node.value;
+    return origAppend(node);
+  };
+  ui.doc.execCommand = (name) => name === "copy";
+
+  await ui.get("copy-diagnostics").onclick();
+  assert.equal(ui.requests.length, reqBefore);
+  assert.equal(ui.getRequests.length, getBefore);
+  assert.equal(ui.get("copy-status").textContent, "已复制");
+  assert.equal(ui.get("diag-report-fallback").hidden, true);
+  assert.equal(ui.get("diag-report-fallback").value, "");
+
+  // 核对报告包含关键诊断信息且严格脱敏
+  assert.match(copiedBuffer, /插件版本: 0\.9\.4/);
+  assert.match(copiedBuffer, /AstrBot 版本: 4\.29\.4/);
+  assert.match(copiedBuffer, /AGY CLI 版本（自检）: 1\.5\.18/);
+  assert.match(copiedBuffer, /运行平台: Linux · Python 3\.12\.3 · 容器=是/);
+  assert.match(copiedBuffer, /代理模式: custom · 认证桥接: 开启/);
+  assert.match(copiedBuffer, /read_file=allow_once/);
+  assert.match(copiedBuffer, /配置主模型: 实例 #1\n实际解析主模型: 实例 #1 \(reason=configured_primary\)/);
+  assert.match(copiedBuffer, /显式备用模型: 实例 #3/);
+  assert.match(copiedBuffer, /无效备用模型: 实例 #3/);
+  assert.match(copiedBuffer, /最近服务观测（插件历史）: 实例 #1 @/);
+  assert.match(copiedBuffer, /- 实例 #1 \| model=gemini-3\.8-flash-low \| mode=chat \| runtime=active/);
+  assert.match(copiedBuffer, /复用率=80\.0%/);
+  assert.match(copiedBuffer, /会话重建原因: cold_start×1, history_host_trim×1/);
+  assert.match(copiedBuffer, /code=RATE_LIMIT \| elapsed=1450ms .*fallback=禁止\(visible_prefix\)/);
+  assert.match(copiedBuffer, /实例 #1 \| status=error \| code=TIMEOUT \| mode=tools \| elapsed=30120ms .*fallback=禁止\(tool_handoff\)/);
+  assert.match(copiedBuffer, /\[额度查询诊断（已加载快照）\][\s\S]*错误码: TIMEOUT/);
+  assert.match(copiedBuffer, /\[已脱敏\]/);
+  for (const forbidden of [
+    secretToken, secretProxy, secretEmail, "secret-login-env-fingerprint", "agy_setup_ok", "backup-1",
+    "RAW_STDERR_", "abcdef0123456789abcdef0123456789", "0123456789abcdef", "fedcba9876543210", "a1b2c3d4",
+  ]) {
+    assert.equal(copiedBuffer.includes(forbidden), false, `Diagnostic report leaked ${forbidden}`);
+  }
+
+  // 复制失败时自动展开只读降级文本框并选中，且不发起任何请求
+  ui.doc.execCommand = () => false;
+  await ui.get("copy-diagnostics").onclick();
+  assert.equal(ui.requests.length, reqBefore);
+  assert.equal(ui.getRequests.length, getBefore);
+  assert.equal(ui.get("diag-report-fallback").hidden, false);
+  assert.equal(ui.get("diag-report-fallback").selected, true);
+  assert.match(ui.get("diag-report-fallback").value, /Antigravity ACP 脱敏诊断报告/);
+  assert.match(ui.get("copy-status").textContent, /Ctrl\+C/);
+
+  // 退出页面时清空并隐藏降级文本框
+  ui.handlers.pagehide();
+  assert.equal(ui.get("diag-report-fallback").hidden, true);
+  assert.equal(ui.get("diag-report-fallback").value, "");
+
+  // 环境受阻且监控尚未加载时按钮仍可用，未知项如实标记「未知」
+  const blockedData = {
+    ...base(),
+    environment: {plugin_version: "0.9.4", host_version: null, system: "Windows", python: "3.11.9", container: false},
+    report: {status: "blocked", stage: "discovery", error_code: "NOT_INSTALLED"},
+    quota_diagnostic: null,
+  };
+  const blockedUi = await boot(blockedData, {
+    apiGet: async (ep) => {
+      if (ep === "setup/status") return blockedData;
+      throw new Error("unavailable");
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(blockedUi.get("copy-diagnostics").disabled, false);
+  const blockedReport = blockedUi.api.buildDiagnosticReport();
+  assert.match(blockedReport, /AstrBot 版本: 未知/);
+  assert.match(blockedReport, /AGY CLI 版本（自检）: 未知/);
+  assert.match(blockedReport, /自检状态: 未通过 · 阶段: discovery \(查找 CLI\)/);
+  assert.match(blockedReport, /错误码: NOT_INSTALLED/);
+  assert.match(blockedReport, /运行监控快照: 未知（尚未加载）/);
+  assert.match(blockedReport, /额度诊断: 未知/);
+});
+
+test("diagnostic export accepts only known fields and keeps unknown evidence distinct from false or zero", async () => {
+  const [ip, ip6, port, qq, group, windows, linux, customId, fakeCode] = [
+    "192.0.2.172", "2001:db8::42", "45872", "928374615", "847362519", "D:/private/sign-in",
+    "/unlisted-volume/team/auth", "custom-private-provider", "UNRECOGNIZED_PRIVATE_CODE",
+  ];
+  const setup = {
+    ...base(),
+    environment: {plugin_version: ip, host_version: qq, python: ip6, system: windows},
+    report: {
+      status: "pending", stage: linux, cli_version: port, proxy_mode: ip6, error_message: group,
+      advertised_capabilities: {mcpCapabilities: {http: false, sse: "true"}, promptCapabilities: {image: true}},
+    },
+    global_effort: "constructor", action_error: fakeCode,
+    providers: [
+      {id: customId, model: `gemini-4-pro-${port}`, config_errors: [fakeCode]},
+      {id: qq, model: ip}, {id: group, model: windows}, {id: linux, model: ip6},
+    ],
+    routing: {configured_primary_id: customId, resolved_primary_id: customId, resolution_reason: "constructor",
+      primary_exists: true, explicit_fallback_ids: [group, qq]},
+    tool_policy: {tools: [
+      {id: group, source: "builtin", choices: ["deny", "allow"], policy: "allow"},
+      {id: "read_file", source: "builtin", capability: linux, policy: ip},
+    ]},
+    quota_diagnostic: {fetched_at: null, capability: "unknown", stale: false, groups_count: 0, error_code: null},
+  };
+  const ui = await boot(setup);
+  ui.api.renderMonitor({schema_version: 2, sampled_at: "2026-02-30T14:00:00Z",
+    failure_retention: {storage_state: "unavailable"},
+    instances: [{provider_id: customId, model: `${linux}/gemini-4-pro`, runtime_state: ip,
+      summary: {total_turns: -1, reuse_rate: 2, rebuild_reasons: [[group, -1]]},
+      recent_turns: [{status: "error", error_code: fakeCode, stop_reason: port, fallback_reason: windows,
+        elapsed_ms: 0, tool_handed_off: false, historical: "false"}]}],
+  });
+  const report = ui.api.buildDiagnosticReport();
+  for (const value of [ip, ip6, port, qq, group, windows, linux, customId, fakeCode, "constructor", "2026-02-30"]) {
+    assert.ok(!report.includes(value), `unvalidated value in diagnostic export: ${value}`);
+  }
+  assert.match(report, /错误码: 未执行 · 退出码=未知 · 最近操作错误=未知/);
+  assert.match(report, /MCP\(http=false, sse=未知\) · 模态\(img=true, audio=未知\)/);
+  assert.match(ui.get("env-diag-list").children.at(-1).children[1].textContent, /sse=未知.*audio=未知/);
+  assert.match(report, /显式备用模型: 实例 #3, 实例 #2/);
+  assert.match(report, /总轮次=未知.*复用率=未知/);
+  assert.match(report, /status=error \| code=未知 \| elapsed=0ms \| stop=未知 \| fallback=未知 \| tool_handoff=否/);
+  assert.doesNotMatch(report, /historical/);
+  assert.match(report, /存储状态: unavailable\n- 未知/);
+  assert.match(report, /额度获取时间: 无成功查询记录 · 快照标记过期=未知 · 额度组数=未知\n错误码: 未知/);
+  for (const [status, error] of [["checking", "检测中"], ["blocked", "未知"], ["passed", "无"], [undefined, "未知"]]) {
+    ui.api.render({...setup, providers: undefined, report: {status, exit_code: 0}, quota_diagnostic: null});
+    const updated = ui.api.buildDiagnosticReport();
+    assert.ok(updated.includes(`错误码: ${error} · 退出码=0`));
+    assert.ok(updated.includes("已配置实例: 未知"));
+  }
+});
+
+test("diagnostic routing keeps current config while using the newest historical service observation", async () => {
+  const old = "old-provider";
+  const current = "新".repeat(257);
+  const currentShort = "新".repeat(256);
+  const at = "2026-12-01T10:02:00";
+  const route = (id, observed, last_observed_at) => ({configured_primary_id: id, resolved_primary_id: id,
+    resolution_reason: "configured_primary", explicit_fallback_ids: [], last_observed_provider_id: observed, last_observed_at});
+  const setup = {...base(), providers: [{id: current, model: "models/gemini-2.5-pro"}], routing: route(current, currentShort, `${at}.123456+00:00`)};
+  const ui = await boot(setup);
+  const snapshot = {schema_version: 2, sampled_at: `${at}Z`, instances: [{provider_id: currentShort, model: "models/gemini-2.5-pro"}]};
+  ui.api.renderMonitor({...snapshot, routing: route(old, old, `${at}.123455Z`)});
+  const summary = () => ui.get("routing-summary").children.map(row => row.children[1].textContent);
+  assert.equal(summary()[0], current);
+  assert.equal(summary()[2], currentShort);
+  let report = ui.api.buildDiagnosticReport();
+  assert.match(report, /配置主模型: 实例 #1\n实际解析主模型: 实例 #1/);
+  assert.match(report, /最近服务观测（插件历史）: 实例 #1 @ 2026-12-01T10:02:00\.123456Z/);
+  assert.match(report, /\[运行监控（近 24 小时）\][\s\S]*- 实例 #1 \| model=models\/gemini-2\.5-pro/);
+
+  ui.api.renderMonitor({...snapshot, routing: route(old, old, `${at}.123457Z`)});
+  ui.api.render(setup);
+  assert.equal(summary()[0], current);
+  assert.equal(summary()[2], old);
+  report = ui.api.buildDiagnosticReport();
+  assert.match(report, /配置主模型: 实例 #1\n实际解析主模型: 实例 #1/);
+  assert.match(report, /最近服务观测（插件历史）: 实例 #2 @ 2026-12-01T10:02:00\.123457Z/);
+  assert.ok(!report.includes(old));
+  assert.ok(!report.includes(currentShort));
+
+  await ui.api.refreshMonitor(); // boot 的默认响应没有监控 schema。
+  ui.api.render(setup);
+  assert.match(ui.api.buildDiagnosticReport(), /快照时间: 2026-12-01T10:02:00Z（最近一次读取失败）/);
+
+  ui.api.render({...setup, routing: undefined});
+  report = ui.api.buildDiagnosticReport();
+  assert.match(report, /配置主模型: 未知\n实际解析主模型: 未知/);
+  assert.match(report, /最近服务观测（插件历史）: 实例 #2/);
+});
+
+test("diagnostic clipboard writes once per concurrent click, reselects failures, and clears on pagehide", async () => {
+  let failWrite, succeedWrite, writes = 0;
+  const timers = new Map();
+  let timerId = 0;
+  const ui = await boot(base(), {
+    clipboard: {writeText: () => {
+      writes++;
+      return new Promise((resolve, reject) => { succeedWrite = resolve; failWrite = reject; });
+    }},
+    setTimeout: (callback, delay) => { timers.set(++timerId, {callback, delay}); return timerId; },
+    clearTimeout: id => timers.delete(id),
+  });
+  const button = ui.get("copy-diagnostics");
+  const fallback = ui.get("diag-report-fallback");
+  const toast = ui.get("copy-status");
+  button.textContent = "复制脱敏诊断报告";
+  const first = button.onclick(), duplicate = button.onclick();
+  assert.equal(writes, 1);
+  assert.equal(ui.doc.body.children.length, 0);
+  failWrite(new Error("clipboard denied"));
+  assert.deepEqual(await Promise.all([first, duplicate]), [false, false]);
+  assert.equal(fallback.hidden, false);
+  assert.equal(fallback.focused, true);
+  assert.equal(fallback.selected, true);
+  assert.match(toast.textContent, /已选中/);
+  const firstToast = toast.textContent;
+
+  fallback.selected = false;
+  const retry = button.onclick();
+  failWrite(new Error("clipboard still denied"));
+  assert.equal(await retry, false);
+  assert.equal(fallback.selected, true);
+  assert.notEqual(toast.textContent, firstToast);
+  const success = button.onclick();
+  succeedWrite();
+  assert.equal(await success, true);
+  assert.equal(button.textContent, "已复制 ✓");
+  assert.equal(fallback.value, "");
+  assert.equal(fallback.hidden, true);
+
+  const failed = button.onclick();
+  failWrite(new Error("denied"));
+  await failed;
+  const late = button.onclick();
+  ui.handlers.pagehide({persisted: true});
+  assert.equal(fallback.hidden, true);
+  assert.equal(fallback.value, "");
+  assert.equal(toast.textContent, "");
+  assert.equal(button.textContent, "复制脱敏诊断报告");
+  assert.ok(![...timers.values()].some(t => [2000, 3000].includes(t.delay)));
+  const calls = writes;
+  assert.equal(await button.onclick(), false);
+  assert.equal(writes, calls);
+  ui.handlers.pageshow({persisted: true});
+  failWrite(new Error("late result"));
+  assert.equal(await late, false);
+  assert.equal(fallback.hidden, true);
+  assert.equal(toast.textContent, "");
+
+  ui.doc.execCommand = () => true;
+  assert.equal(await button.onclick(), true);
+  assert.equal(writes, calls);
+  ui.handlers.pagehide();
+  assert.equal(await button.onclick(), false);
+  assert.equal(toast.textContent, "");
+});
+
+test("diagnostic quota ignores an older setup reply and clears an unavailable snapshot", async () => {
+  const old = {capability: "supported", cli_version: "1.5.18", fetched_at: "2026-12-01T10:05:00Z",
+    stale: false, groups_count: 0, error_code: null};
+  const current = {capability: "unsupported", cli_version: "1.5.12", fetched_at: null,
+    stale: true, groups_count: null, error_code: "UNSUPPORTED"};
+  let status = {...base(), quota_diagnostic: old};
+  let read, allowStatus;
+  const ui = await boot(status, {apiGet: async endpoint => {
+    if (endpoint === "monitor/quota") return new Promise(resolve => { read = resolve; });
+    if (endpoint === "setup/status") return allowStatus ? allowStatus : status;
+    throw new Error("unavailable");
+  }});
+  assert.match(ui.api.buildDiagnosticReport(), /额度组数=0\n错误码: 无/);
+  let returnStatus;
+  allowStatus = new Promise(resolve => { returnStatus = resolve; });
+  const polling = ui.api.poll();
+  ui.api.renderQuota({schema_version: 1, groups: [], ...current, error: {code: "UNSUPPORTED"}});
+  returnStatus(status);
+  await polling;
+  assert.match(ui.api.buildDiagnosticReport(), /额度获取时间: 无成功查询记录 · 快照标记过期=是 · 额度组数=未知\n错误码: UNSUPPORTED/);
+
+  allowStatus = null;
+  status = {...status, quota_diagnostic: null};
+  await ui.api.poll();
+  read({schema_version: 1, groups: [], ...old});
+  await flushRequests();
+  assert.match(ui.api.buildDiagnosticReport(), /额度诊断: 未知/);
 });

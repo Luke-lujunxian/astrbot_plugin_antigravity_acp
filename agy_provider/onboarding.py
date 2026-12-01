@@ -2,8 +2,11 @@
 
 import asyncio
 import hashlib
+import importlib
+from importlib import metadata as importlib_metadata
 import os
 import platform
+import re
 import secrets
 from collections import Counter
 from copy import deepcopy
@@ -11,6 +14,7 @@ from pathlib import Path
 
 from astrbot.api import logger
 
+from ._version import PLUGIN_VERSION
 from .builtin_tools import supports_read, tool_policy
 from .quota import QuotaService
 from .turn_history import HISTORY_ID, valid_history_id
@@ -77,9 +81,39 @@ def next_step(report):
     return HINTS.get(report.get("error_code"), "请重新检测；仍失败时用 /agy doctor 获取脱敏诊断。")
 
 
+def _host_version():
+    """只读读取当前 AstrBot 宿主版本；无法确认时返回 None。"""
+    candidates = []
+    for mod_name, attr in (
+        ("astrbot.core.config.default", "VERSION"),
+        ("astrbot", "__version__"),
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+            candidates.append(getattr(mod, attr, None))
+        except Exception:
+            pass
+    try:
+        candidates.append(importlib_metadata.version("astrbot"))
+    except Exception:
+        pass
+    for raw in candidates:
+        if isinstance(raw, str):
+            match = re.fullmatch(
+                r"[vV]?([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}"
+                r"(?:(?:a|b|rc|[-.]?(?:alpha|beta|dev|post|rc))\.?[0-9]{1,4})?)",
+                raw.strip(),
+            )
+            if match:
+                return match[1]
+    return None
+
+
 def environment(settings=None):
     container = Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
     return {
+        "plugin_version": PLUGIN_VERSION,
+        "host_version": _host_version(),
         "system": platform.system(), "python": platform.python_version(),
         "container": container, "proxy_mode_note": "登录与对话共用插件代理设置",
         "discovery_hint": (
@@ -320,6 +354,29 @@ class Onboarding:
             raise
         return self.policy()
 
+    def _quota_diagnostic(self):
+        """投影现有额度缓存；snapshot 会检查本地登录环境及令牌文件元数据。
+
+        环境变化时旧缓存会失效；这里不读取令牌内容、不启动 CLI 或刷新额度。
+        """
+        if self.quota is None or self.quota.closed:
+            return None
+        try:
+            snap = self.quota.snapshot()
+        except Exception:
+            return None
+        error = snap.get("error")
+        fetched_at = snap.get("fetched_at")
+        groups = snap.get("groups")
+        return {
+            "capability": snap.get("capability"),
+            "cli_version": snap.get("cli_version"),
+            "fetched_at": fetched_at,
+            "stale": snap.get("stale"),
+            "groups_count": len(groups) if fetched_at and isinstance(groups, list) else None,
+            "error_code": error.get("code") if isinstance(error, dict) else None,
+        }
+
     def snapshot(self, owner=""):
         return {
             "tool_policy": self.policy(),
@@ -331,6 +388,7 @@ class Onboarding:
             "environment": environment(self.settings), "login": self.login.snapshot(owner),
             "providers": self.providers(), "result": self.result,
             "routing": routing_snapshot(self.context.provider_manager),
+            "quota_diagnostic": self._quota_diagnostic(),
             "action_error": self.action_error,
             "action_hint": HINTS.get(self.action_error, "操作未完成，请重新检测或查看模型配置。") if self.action_error else "",
             "global_effort": self.settings.thought_level,

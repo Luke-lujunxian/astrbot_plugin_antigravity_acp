@@ -247,6 +247,10 @@
             <details id="env-diagnostics" class="drawer">
               <summary>高级诊断</summary>
               <div class="drawer-body">
+                <div class="diag-actions">
+                  <button id="copy-diagnostics" class="btn btn-sm" type="button" disabled>复制脱敏诊断报告</button>
+                </div>
+                <textarea id="diag-report-fallback" class="diag-fallback" rows="8" readonly hidden aria-label="脱敏诊断报告"></textarea>
                 <p id="discovery-hint" class="small"></p>
                 <dl id="env-diag-list" class="kv-list"></dl>
               </div>

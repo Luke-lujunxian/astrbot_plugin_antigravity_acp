@@ -11,11 +11,19 @@ from tests import astrbot_stub  # noqa: F401 -- install the offline host logger
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError, remote_error
 from agy_provider.onboarding import environment, next_step
+from agy_provider.probe import capability_summary
 from agy_provider.process import capture, spawn
 from agy_provider.transport import AcpClient
 
 
 class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    def test_capability_projection_preserves_explicit_false_and_missing_fields(self):
+        self.assertEqual(capability_summary({
+            "mcpCapabilities": {"http": False, "sse": "false", "extra": True},
+            "promptCapabilities": {"image": True, "audio": None},
+        }), {"mcpCapabilities": {"http": False}, "promptCapabilities": {"image": True}})
+        self.assertEqual(capability_summary(None), {"mcpCapabilities": {}, "promptCapabilities": {}})
+
     def test_wrapper_messages_are_allowlisted_and_redacted(self):
         for text in (
             "Refusing auth bridge outside AGY plugin session directory",
