@@ -1,6 +1,6 @@
 # Agent 工作入口
 
-官方 `agy acp` 通过 stdio 接入 AstrBot `agy_acp` Provider。插件版本与宿主范围见 [metadata.yaml](metadata.yaml)，Python 3.11+。4.30 仅作为已知宿主提示文案样本，不代表兼容 4.30 的 runner/API。以任务基线的实际源码确定契约，测试用于核对，历史 Issue、PR 和交接报告用于追溯。
+官方 `agy acp` 通过 stdio 接入 AstrBot `agy_acp` Provider。插件版本与宿主范围见 [metadata.yaml](metadata.yaml)，Python 3.11+。4.30 已有部分 runner/manager 源码契约证据，完整宿主尚未验收，见[兼容登记](docs/compatibility.md)。以任务基线的实际源码确定契约，测试用于核对，历史 Issue、PR 和交接报告用于追溯。
 
 ## 必须保持的边界
 

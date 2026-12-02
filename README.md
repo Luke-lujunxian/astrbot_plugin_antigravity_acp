@@ -40,7 +40,7 @@
 - **免 API Key，零中转**：本地客户端自带鉴权，不需要搭建任何第三方 HTTP 反代服务，登录即用。
 - **权限安全默认熔断**：`agy` 原生拥有本地文件与命令执行能力；为防止提示词注入越权破坏系统，插件默认拒绝所有内置工具，仅在开启工具总闸后支持于 Linux CLI `1.5.17` / `1.5.18` 按需单次授权读取隔离会话工作区顶层 `.txt`（或独立开启实验性 `search_web`），文件编辑/写入、终端与浏览器保持锁定拒绝，其余外部工具调用交由 AstrBot 自身权限体系托管。
 
-近期社区也有 ACP 客户端用户反馈账号受限，具体原因尚不明确。官方协议不代表所有接入场景都获得了授权，使用前建议了解 [服务条款](https://antigravity.google/terms) 和 [官方 FAQ](https://antigravity.google/docs/faq)。
+[Google 附加服务条款](https://antigravity.google/terms)和[官方 FAQ](https://antigravity.google/docs/faq/)允许通过受支持的接口（包括第三方 ACP 界面和 headless）运行未修改的官方 Antigravity。凭据须留在官方运行时内；条款禁止绕过限制、把官方客户端改作外部推理代理，以及共享、池化或转售个人权益。ACP 接入不等于群聊中转、共享账号或任何第三方 Provider 场景均获许可。
 
 ### 📌 功能边界一览
 
@@ -70,7 +70,7 @@
 agy --version
 agy acp --help
 ```
-> 注：插件不会自动下载二进制文件。Windows 用户请确保使用的是原生 `agy.exe`，不支持 `.cmd` 或 `.bat` 包装脚本。
+> 注：插件不会自动下载或更新 CLI。更新后可用「重新检测」或 `/agy doctor` 无生成复检。CLI 帮助与 ACP 声明不等于图片、MCP、内置工具或组件精简已实测。Windows 请使用原生 `agy.exe`；`.cmd` 或 `.bat` 包装脚本不受支持。
 
 ### 第二步：安装本插件
 在 AstrBot WebUI 插件管理页上传 [最新 Release 纯净包](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/latest) 或 [主分支 ZIP 包](https://github.com/sl251/astrbot_plugin_antigravity_acp/archive/refs/heads/main.zip)（已自动剔除测试与开发文件），也可以直接在 AstrBot 根目录下克隆：

@@ -19,7 +19,9 @@
 
 GET `setup/status` 返回 `cached_models`、`efforts_by_model`、`providers`、`routing`、`busy`、`operation`、`report`、`result` 和 `action_error` 等。切换下拉模型使用缓存，显式刷新目录走 `setup/check`，暂态失败保留已发现的目录。后台操作先返回快照，轮询至 `busy=false` 并检查结果。新建若保存成功但切默认失败，`result.provider_id` 仍保留，`default_selected=false` 和 `action_error` 表示部分成功。
 
-`quota_diagnostic` 是现有额度缓存的摘要。服务端采样会核对本地登录环境和令牌文件元数据，登录环境变化时使旧缓存失效；不读取令牌内容、不启动 CLI、不刷新额度。面板复制报告只使用已收到的快照，不发起请求。
+检测和缓存随 CLI 路径及文件元数据变化失效。顶层 `cli_revision` 是本次插件加载期间供面板判断目录和档位是否失效的计数。`report.cli_flags` 来自 CLI 帮助，`advertised_capabilities` 来自 ACP 握手，`verified_checks` 仅记录已通过的 `initialize`、`session_new` 及明确确认模型时的 `model_selection`。缺项为未知或未验证；`verified_read` 表示命中已有验证门槛，检测自身不调用工具、不发送模型 prompt。`minimal` 能完成握手和会话创建也不证明工具已实际精简。检测期间替换 CLI 时可返回 `CLI_CHANGED`，不保留旧版证据。
+
+`quota_diagnostic` 是现有额度缓存的摘要。服务端核对登录环境和 CLI 文件元数据；不读取令牌内容、不启动 CLI、不刷新额度。面板复制报告只使用已收到的快照，不发起请求。
 
 | POST（均带 `csrf`） | 参数与行为 |
 | --- | --- |
@@ -56,7 +58,7 @@ POST `setup/quota-refresh` 仅接受 `csrf` 与可选严格布尔值 `force`，�
 
 快照为 schema v1，`source="official_cli"`。`fetched_at` 是实际 UTC 采样时间，初始为 `null`，`groups=[]`、`error=null`。`groups[]` 含 `name`、`models_shared` 和 `buckets`，每个 bucket 有 `id`、`name`、`window`、`remaining_fraction`（0–1）、`reset_time`（UTC 或 `null`）。同组共享额度，不推算绝对额度。`capability` 为 `unknown/supported/unsupported`，`cli_version` 可为 `null`。
 
-查询失败通过 HTTP 200 快照内的脱敏 `error.code/message` 表达，代码见 [quota.py](../agy_provider/quota.py)。同环境的 `TLS`、`NETWORK` 等暂态失败可保留上次成功值并标 `stale=true`。登录流程、环境变更及额度查询返回 `AUTH` 时废弃旧值，`login_env` 为服务内匿名标记。不可观察的原生认证环境只返回当次查询结果，后续不复用快照和冷却。插件停用取消查询并清空缓存。
+查询失败通过 HTTP 200 快照内的脱敏 `error.code/message` 表达，代码见 [quota.py](../agy_provider/quota.py)。同环境的 `TLS`、`NETWORK` 等暂态失败可保留上次成功值并标 `stale=true`。登录流程、环境变更及额度查询返回 `AUTH` 时废弃旧值，`login_env` 为服务内匿名标记。CLI 文件变化同时废弃额度和冷却；额度自己的 `cli_revision` 随文件变化递增，旧实例的在途查询结果以 `CLI_CHANGED` 丢弃。不可观察的原生认证环境只返回当次查询结果，后续不复用快照和冷却。插件停用取消查询并清空缓存。
 
 ## 近 24 小时运行统计
 
