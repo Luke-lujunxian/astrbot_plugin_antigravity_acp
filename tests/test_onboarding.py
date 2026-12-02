@@ -920,6 +920,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             snap["quota_diagnostic"],
             {
+                "cli_revision": self.service.quota.cli_revision,
                 "capability": "supported",
                 "cli_version": "1.5.18",
                 "fetched_at": "2026-12-01T10:00:00+00:00",
@@ -943,6 +944,58 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
 
         await self.service.quota.close()
         self.assertIsNone(self.service.snapshot("admin")["quota_diagnostic"])
+
+    async def test_new_cli_discovery_replaces_cached_catalog_efforts_and_read_evidence(self):
+        service = self.service
+        service.report_identity = ("old",)
+        service.cached_models = service.report["models"]
+        service.efforts_by_model["gemini-test"] = ["high"]
+        service.report.update(cli_version="1.5.18", verified_read=True)
+
+        async def detect(settings, **kwargs):
+            current.return_value = ("new",)
+            kwargs["on_discovery"](current.return_value)
+            return {"status": "passed", "models": [{"id": "new", "name": "New"}]}
+
+        with (
+            patch("agy_provider.onboarding.configured_binary_identity", return_value=("old",)) as current,
+            patch("agy_provider.onboarding.supports_read", return_value=True),
+            patch("agy_provider.onboarding.probe", side_effect=detect),
+        ):
+            self.assertTrue(service._read_supported())
+            report = await Onboarding._check(service)
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(service._known_models(), [{"id": "new", "name": "New"}])
+            self.assertEqual(service.efforts_by_model, {})
+            current.return_value = None
+            self.assertFalse(service._read_supported())
+            self.assertEqual(service.snapshot()["report"]["error_code"], "CLI_CHANGED")
+            self.assertEqual(service._known_models(), [])
+
+    async def test_provider_update_rejects_evidence_replaced_while_preparing_save(self):
+        await self.apply(effort="low")
+        provider_id = self.service.result["provider_id"]
+        self.service.report_identity = ("old",)
+        self.service.efforts_by_model["gemini-test"] = ["high"]
+
+        async def prepare_source(manager):
+            await ensure_provider_source(manager)
+            identities.return_value = ("new",)
+
+        with (
+            patch("agy_provider.onboarding.configured_binary_identity", return_value=("old",)) as identities,
+            patch("agy_provider.routing.configured_binary_identity", side_effect=identities),
+            patch("agy_provider.onboarding.ensure_provider_source", side_effect=prepare_source),
+        ):
+            response = await self.call("provider-update", {
+                "csrf": self.service.csrf, "provider_id": provider_id,
+                "model": "gemini-test", "effort": "high", "tools_mode": "chat",
+            })
+            self.assertEqual(response["status_code"], 200)
+            await self.service.job
+            self.assertEqual(self.service.action_error, "CLI_CHANGED")
+            self.assertEqual(self.service.snapshot()["efforts_by_model"], {})
+        self.assertEqual(self.manager.persisted[0]["custom_extra_body"]["agy_thought_level"], "low")
 
     async def test_quota_diagnostic_checks_login_metadata_and_invalidates_without_querying(self):
         from agy_provider import quota as quota_module

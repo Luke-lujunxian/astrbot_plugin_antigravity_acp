@@ -288,6 +288,37 @@ test("model save sends selected tools_mode with chat default and create_only fla
   assert.equal(ui.requests[1].body.create_only, true);
 });
 
+test("a replaced CLI discards old catalog and effort options even with an open dialog", async () => {
+  const old = {...base(), cli_revision: 1, efforts_by_model: {"gemini-test": ["high"]}};
+  old.report.efforts = ["high"];
+  const ui = await boot(old);
+  ui.get("open-add-model").onclick();
+  ui.get("effort").value = "high";
+  ui.api.render({...old, cli_revision: 2, cached_models: [], efforts_by_model: {},
+    report: {status: "blocked", error_code: "CLI_CHANGED"}});
+  assert.equal(ui.get("modal-form").hidden, true);
+  assert.equal(ui.get("model").value, "");
+  assert.equal(ui.get("effort").value, "default");
+  assert.equal(ui.get("apply").disabled, true);
+
+  const fresh = {...base(), cli_revision: 3, efforts_by_model: {"gemini-test": ["low"]}};
+  fresh.report.efforts = ["low"];
+  ui.api.render(fresh);
+  assert.deepEqual(ui.get("effort").children.map(option => option.value), ["default", "low"]);
+});
+
+test("a replaced CLI drops the displayed quota and an older quota response", async () => {
+  const initial = {...base(), quota_diagnostic: {cli_revision: 1}};
+  const ui = await boot(initial);
+  const old = {schema_version: 1, cli_revision: 1, cli_version: "1.5.18", fetched_at: "2026-12-02T12:00:00Z", groups: []};
+  ui.api.renderQuota(old);
+  assert.equal(ui.get("quota-badge").textContent, "已更新");
+  ui.api.render({...initial, quota_diagnostic: {cli_revision: 2, capability: "unknown", fetched_at: null, error_code: null}}, 1);
+  ui.api.renderQuota(old);
+  assert.equal(ui.get("quota-badge").textContent, "未查询");
+  assert.match(ui.api.buildDiagnosticReport(), /额度获取时间: 无成功查询记录/);
+});
+
 function collectNodes(root) {
   const nodes = [root];
   for (const child of root.children || []) nodes.push(...collectNodes(child));

@@ -23,6 +23,7 @@ from .web_errors import WEB_HEADERS, web_error
 from .login import LoginFlow
 from .paths import plugin_data_root
 from .probe import probe
+from .process import cli_changed, configured_binary_identity
 from .routing import (
     OverrideObservations,
     compute_acp_modalities,
@@ -45,6 +46,7 @@ HINTS = {
     "STARTUP_EXIT": "CLI 已启动，但在完成 ACP 握手前退出。请检查原生可执行文件、脚本依赖和运行用户；旧包装脚本可能不接受升级后的隔离目录。不要仅凭此错误重新安装或登录。",
     "CLI_WRAPPER": "启动脚本拒绝了当前隔离目录或认证链接。请把 command 改为官方原生可执行文件，或更新旧脚本的目录限制；插件升级后数据目录可能已变化。保存并重载后重新检测。",
     "TRANSPORT": "CLI 的 ACP 输出管道已关闭。请检查进程状态、启动脚本与 ACP 兼容性；仅此错误不能确定是网络或认证问题。",
+    "CLI_CHANGED": "CLI 文件已变更，旧的能力检测已失效。请等待更新完成后重新检测。",
     "AUTH": AUTH_HINT,
     "AUTH_BRIDGE": "检查官方认证文件及父目录权限。Windows 文件桥需要符号链接权限；若使用系统钥匙串，可在插件配置关闭 auth_bridge 后重载并检测。",
     "CONFIG": "检查插件配置中的 CLI 路径、代理模式和代理地址；保存后重载插件。",
@@ -258,6 +260,8 @@ class Onboarding:
         self.job = None
         self.operation = ""
         self.report = {"status": "pending", "stage": "discovery"}
+        self.report_identity = None
+        self.cli_revision = 0
         self.result = None
         self.action_error = ""
         self.login = LoginFlow(settings, self.root, self._check)
@@ -324,7 +328,21 @@ class Onboarding:
         return None
 
     def _read_supported(self):
+        self._invalidate_changed_cli()
         return self.report.get("verified_read") is True and supports_read(self.report.get("cli_version"))
+
+    def _invalidate_changed_cli(self):
+        if self.report_identity is None or self.report_identity == configured_binary_identity(self.settings):
+            return
+        self._clear_cli_report()
+
+    def _clear_cli_report(self):
+        if self.report_identity is not None:
+            self.cli_revision += 1
+        self.report_identity = None
+        self.cached_models = []
+        self.efforts_by_model.clear()
+        self.report = {"status": "blocked", "stage": "discovery", "error_code": "CLI_CHANGED"}
 
     def policy(self):
         config = self.config or {}
@@ -358,7 +376,7 @@ class Onboarding:
         return self.policy()
 
     def _quota_diagnostic(self):
-        """投影现有额度缓存；snapshot 会检查本地登录环境及令牌文件元数据。
+        """投影现有额度缓存；snapshot 会检查登录环境和 CLI 文件元数据。
 
         环境变化时旧缓存会失效；这里不读取令牌内容、不启动 CLI 或刷新额度。
         """
@@ -372,6 +390,7 @@ class Onboarding:
         fetched_at = snap.get("fetched_at")
         groups = snap.get("groups")
         return {
+            "cli_revision": snap.get("cli_revision"),
             "capability": snap.get("capability"),
             "cli_version": snap.get("cli_version"),
             "fetched_at": fetched_at,
@@ -381,8 +400,10 @@ class Onboarding:
         }
 
     def snapshot(self, owner=""):
+        self._invalidate_changed_cli()
         return {
             "tool_policy": self.policy(),
+            "cli_revision": self.cli_revision,
             "command_scope_warning": self.command_scope_warning(),
             "csrf": self.csrf, "busy": self.busy, "operation": self.operation,
             "report": deepcopy(self.report), "hint": next_step(self.report),
@@ -400,13 +421,31 @@ class Onboarding:
         }
 
     async def _check(self, model="", effort="default"):
+        self._invalidate_changed_cli()
         self.report = {"status": "checking", "stage": "discovery"}
 
+        def discovered(identity):
+            if self.report_identity != identity:
+                self.cli_revision += 1
+                self.cached_models = []
+                self.efforts_by_model.clear()
+            self.report_identity = identity
+            self.report = {"status": "checking", "stage": "discovery"}
+
         def progress(report):
+            self._invalidate_changed_cli()
+            if self.report.get("error_code") == "CLI_CHANGED":
+                return
             report["status"] = "checking"
             self.report = report
 
-        self.report = await probe(self.settings, details=True, model=model, effort=effort, progress=progress)
+        report = await probe(self.settings, details=True, model=model, effort=effort,
+                             progress=progress, on_discovery=discovered)
+        if report.get("error_code") == "CLI_CHANGED":
+            self._clear_cli_report()
+            return self.report
+        self.report = report
+        self._invalidate_changed_cli()
         models = self.report.get("models")
         if isinstance(models, list) and models:
             self.cached_models = deepcopy(models)
@@ -438,6 +477,7 @@ class Onboarding:
 
     def start_apply(self, model, effort, use_default, tools_mode=None, create_only=False):
         self._available()
+        self._invalidate_changed_cli()
         if (
             not isinstance(effort, str)
             or effort not in {"default", "low", "medium", "high"}
@@ -478,17 +518,21 @@ class Onboarding:
         if report.get("status") != "passed":
             raise AgyError(report.get("error_code", "LOCAL"), "配置前检查未通过。")
         await self._run_shielded(
-            self._save_provider(model, effort, use_default, tools_mode, create_only=create_only),
+            self._save_provider(model, effort, use_default, tools_mode,
+                                create_only=create_only, cli_identity=self.report_identity),
             "agy:save-provider",
         )
 
-    async def _save_provider(self, model, effort, use_default, tools_mode=None, create_only=False):
+    async def _save_provider(self, model, effort, use_default, tools_mode=None,
+                             create_only=False, *, cli_identity=None):
         DEFAULT_CONFIG, PROVIDER_TYPE = _provider_defaults()
 
         target_mode = "chat" if tools_mode is None else tools_mode
         match_any_mode = tools_mode is None
         manager = self.context.provider_manager
         source_id = await ensure_provider_source(manager)
+        if cli_identity is not None and configured_binary_identity(self.settings) != cli_identity:
+            raise cli_changed()
         existing = None
         existing_mode = "inherit"
         for candidate in list(manager.providers_config):
@@ -556,6 +600,7 @@ class Onboarding:
             self.result["default_selected"] = True
 
     async def _update_provider(self, provider_id, model, effort, tools_mode):
+        self._invalidate_changed_cli()
         manager = self.context.provider_manager
         current = next((row for row in self.providers() if row["id"] == provider_id), None)
         if current is None:
@@ -577,6 +622,7 @@ class Onboarding:
             report = await self._check(model, actual_effort)
             if report.get("status") != "passed":
                 raise AgyError(report.get("error_code", "LOCAL"), "配置前检查未通过。")
+        cli_identity = self.report_identity if model_changed or effort_changed else None
         source_id = await ensure_provider_source(manager)
         changed_model = await self._run_shielded(
             update_acp_provider(
@@ -587,6 +633,7 @@ class Onboarding:
                 tools_mode=tools_mode,
                 settings=self.settings,
                 source_id=source_id,
+                cli_identity=cli_identity,
             ),
             "agy:update-provider",
         )

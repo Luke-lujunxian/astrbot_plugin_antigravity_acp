@@ -184,6 +184,32 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(second.supports_login)
         self.assertTrue(second.disable_telemetry)
 
+    async def test_model_catalog_follows_new_cli_without_retiring_running_sessions(self):
+        runtime = Runtime(Settings(auth_bridge=False, max_sessions=2), self.root)
+        self.addAsyncCleanup(runtime.close)
+        old, new = ("old",), ("new",)
+        running = SimpleNamespace(alive=True, close=AsyncMock())
+
+        async def open_catalog(session, system):
+            session.cli_identity = current.return_value
+            version = session.cli_identity[0]
+            return {"models": {"availableModels": [{"modelId": f"gemini-{version}"}]}}
+
+        with (
+            patch("agy_provider.sessions.configured_binary_identity", return_value=old) as current,
+            patch.object(runtime, "open", side_effect=open_catalog) as opened,
+        ):
+            async with runtime.lease("active", temporary=False) as active:
+                active.client = running
+                active.cli_identity = old
+                self.assertEqual(await runtime.get_models(), ["gemini-old"])
+                self.assertEqual(await runtime.get_models(), ["gemini-old"])
+                current.return_value = new
+                self.assertEqual(await runtime.get_models(), ["gemini-new"])
+                self.assertEqual(opened.await_count, 2)
+                self.assertIs(active.client, running)
+                running.close.assert_not_awaited()
+
     async def test_eviction_keeps_slot_without_blocking_an_unrelated_lease(self):
         runtime = Runtime(Settings(max_sessions=2, max_concurrent=2), self.root)
         started, finish = asyncio.Event(), asyncio.Event()

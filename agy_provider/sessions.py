@@ -26,7 +26,10 @@ from .messages import (
 )
 from .models import catalog, select
 from .paths import remove_tree_robust, windows_long_path
-from .process import LaunchInfo, allocate_home, discover, launch_args, populate_home
+from .process import (
+    LaunchInfo, allocate_home, cli_changed, configured_binary_identity,
+    discover, launch_args, populate_home,
+)
 from .telemetry import TelemetryTracker, TurnMeter
 from .tools import ToolBroker, ToolSnapshot
 from .transport import AcpClient, Event
@@ -264,6 +267,7 @@ class Session:
     lifecycle: asyncio.Lock = field(default_factory=asyncio.Lock)
     finalization_signal: asyncio.Event | None = None
     timed_out_tool: TimedOutTool | None = None
+    cli_identity: tuple | None = None
 
     @property
     def expected(self) -> list[str]:
@@ -317,6 +321,7 @@ class Session:
             self.tool_hash = ""
             self.finalization_signal = None
             self.timed_out_tool = None
+            self.cli_identity = None
 
 
 class Runtime:
@@ -337,6 +342,7 @@ class Runtime:
         self.models_lock = asyncio.Lock()
         self.model_cache: list[str] = []
         self.model_cache_time = 0.0
+        self.model_cache_identity = None
         self.sweeper: asyncio.Task | None = None
         self.turns = {}
         self.entry_locks = {}
@@ -545,6 +551,8 @@ class Runtime:
             await _join_owned(asyncio.create_task(asyncio.to_thread(create_home)))
             if self.stopped:
                 raise AgyError("CLOSED", "插件已停用。")
+            if info.identity is not None and configured_binary_identity(self.settings) != info.identity:
+                raise cli_changed()
             session.client = AcpClient(self.settings)
             await session.client.start(
                 launch_args(
@@ -554,6 +562,8 @@ class Runtime:
                 ),
                 session.home / "workspace",
             )
+            if info.identity is not None and configured_binary_identity(self.settings) != info.identity:
+                raise cli_changed()
             servers = []
             if tools_mode:
                 session.broker = ToolBroker(snapshot or ToolSnapshot(None), self.settings)
@@ -566,6 +576,9 @@ class Runtime:
             result = await session.client.new_session(
                 session.home / "workspace", servers
             )
+            if info.identity is not None and configured_binary_identity(self.settings) != info.identity:
+                raise cli_changed()
+            session.cli_identity = info.identity
             if session.broker:
                 session.broker.session_id = session.client.session_id
             session.tool_hash = snapshot.fingerprint if has_mcp else ""
@@ -581,13 +594,23 @@ class Runtime:
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用。")
         async with self.models_lock:
-            if self.model_cache and time.monotonic() - self.model_cache_time < 300:
+            identity = configured_binary_identity(self.settings)
+            if (identity is not None and identity == self.model_cache_identity
+                    and self.model_cache and time.monotonic() - self.model_cache_time < 300):
                 return list(self.model_cache)
+            self.model_cache = []
+            self.model_cache_identity = None
             async with self.lease(uuid.uuid4().hex, temporary=True) as session:
                 result = await self.open(session, "")
-                self.model_cache = catalog(result)
+                models = catalog(result)
+                identity = session.cli_identity
+            if identity is not None and identity != configured_binary_identity(self.settings):
+                raise cli_changed()
+            if identity is not None:
+                self.model_cache = models
+                self.model_cache_identity = identity
                 self.model_cache_time = time.monotonic()
-                return list(self.model_cache)
+            return list(models)
 
     async def stream(
         self,

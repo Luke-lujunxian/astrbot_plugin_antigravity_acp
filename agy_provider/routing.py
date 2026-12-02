@@ -7,6 +7,7 @@ import secrets
 from collections import OrderedDict
 
 from .errors import AgyError
+from .process import cli_changed, configured_binary_identity
 
 VALID_THOUGHT_LEVELS = ("default", "low", "medium", "high")
 VALID_TOOLS_MODES = ("inherit", "chat", "tools")
@@ -623,6 +624,7 @@ async def update_acp_provider(
     tools_mode: str,
     settings,
     source_id: str | None = None,
+    cli_identity: tuple | None = None,
 ) -> bool:
     """就地编辑 ACP 实例：严格保留原 provider_id，并重算 modalities 后热重载。"""
     if not isinstance(model, str) or not model.strip() or len(model) > 1024:
@@ -633,6 +635,8 @@ async def update_acp_provider(
         raise AgyError("CONFIG", "工具模式应为 inherit/chat/tools。")
     try:
         async with manager.resource_lock:
+            if cli_identity is not None and configured_binary_identity(settings) != cli_identity:
+                raise cli_changed()
             config = manager.acm.default_conf
             row = _acp_row(manager, provider_id)
             old = deepcopy(row)

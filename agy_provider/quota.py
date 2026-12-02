@@ -15,7 +15,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .errors import AUTH_HINT, AgyError, classified_error, remote_error
-from .process import build_child_env, capture, cli_version, resolve_binary, spawn, stop_process
+from .process import (
+    build_child_env, capture, cli_changed, cli_version, configured_binary_identity,
+    resolve_binary, spawn, stop_process,
+)
 
 CACHE_TTL_SECONDS = 60
 RETRY_COOLDOWN_SECONDS = 60
@@ -33,6 +36,7 @@ MESSAGES = {
     "QUOTA_FORMAT": "CLI 返回的额度格式无法识别。",
     "QUOTA_FAILED": "官方 CLI 未能完成额度查询。",
     "ENV_CHANGED": "登录环境已变化，请重新查询。",
+    "CLI_CHANGED": "CLI 文件已变化，请重新查询。",
 }
 
 
@@ -162,6 +166,8 @@ class QuotaService:
         self.settings = settings
         self.logger = logger if logger is not None else logging.getLogger(__name__)
         self.version_cache = None
+        self.cli_identity = None
+        self.cli_revision = 0
         self.secret = secrets.token_bytes(32)
         self.key = None
         self.task = None
@@ -178,8 +184,12 @@ class QuotaService:
 
     def _sync(self):
         key, observable = _environment()
-        if self.key != key:
-            self.key = key
+        identity = configured_binary_identity(self.settings)
+        if self.key != key or self.cli_identity != identity:
+            if self.cli_identity != identity:
+                self.version_cache = None
+                self.cli_revision += 1
+            self.key, self.cli_identity = key, identity
             self.invalidate()
         return observable
 
@@ -187,6 +197,7 @@ class QuotaService:
         self._sync()
         env_id = hmac.new(self.secret, repr(self.key).encode(), hashlib.sha256).hexdigest()[:16]
         return {"schema_version": 1, "source": "official_cli", "login_env": env_id,
+                "cli_revision": self.cli_revision,
                 "cli_version": None, "capability": "unknown", "groups": [], "fetched_at": None,
                 **self.data, "stale": bool(self.error or (
                     self.updated is not None and time.monotonic() - self.updated >= CACHE_TTL_SECONDS)),
@@ -197,12 +208,13 @@ class QuotaService:
             raise AgyError("CLOSED", "插件已停用。")
         data = self.snapshot()
         generation = self.generation
+        identity = self.cli_identity
         if self.task is None or self.task.done():
             if not force and ((data["fetched_at"] and not data["stale"])
                               or time.monotonic() < self.retry_after):
                 return data
             self.task_generation = generation
-            self.task = asyncio.create_task(self._refresh(generation))
+            self.task = asyncio.create_task(self._refresh(generation, identity))
             self.task.add_done_callback(self._finished)
         same_environment = generation == self.task_generation
         try:
@@ -216,33 +228,32 @@ class QuotaService:
         if not same_environment:
             return await self.refresh(force=force)
         self._sync()
+        if identity != self.cli_identity:
+            return self._changed("CLI_CHANGED")
         if result_generation != self.generation:
-            return self._environment_changed()
+            return self._changed("ENV_CHANGED")
         return result
 
     def _finished(self, task):
         if self.task is task:
             self.task = None
 
-    def _environment_changed(self):
+    def _changed(self, code):
         return {**self.snapshot(), "stale": True, "groups": [], "fetched_at": None,
-                "error": {"code": "ENV_CHANGED", "message": MESSAGES["ENV_CHANGED"]}}
+                "error": {"code": code, "message": MESSAGES[code]}}
 
-    async def _cli_version(self, binary, env):
-        try:
-            info = Path(binary).stat()
-            key = (binary, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
-        except OSError:
-            key = None
+    async def _cli_version(self, binary, env, key):
         if self.version_cache is not None and self.version_cache[0] == key:
             return self.version_cache[1]
         self.version_cache = None
         version = cli_version(await capture([binary, "--version"], 30, env=env))
+        if configured_binary_identity(self.settings) != key:
+            raise cli_changed()
         if key is not None and version is not None:
             self.version_cache = (key, version)
         return version
 
-    async def _refresh(self, generation):
+    async def _refresh(self, generation, identity):
         version = code = None
         started = time.monotonic()
         version_ms = usage_ms = None
@@ -250,11 +261,15 @@ class QuotaService:
         try:
             async with asyncio.timeout(30):
                 binary = resolve_binary(self.settings)
+                if identity is None:
+                    raise AgyError("UNSUPPORTED", MESSAGES["UNSUPPORTED"])
+                if binary != identity[0] or configured_binary_identity(self.settings) != identity:
+                    raise cli_changed()
                 env = build_child_env(self.settings)
                 stage = "version"
                 probe_start = time.monotonic()
                 try:
-                    version = await self._cli_version(binary, env)
+                    version = await self._cli_version(binary, env, identity)
                 finally:
                     version_ms = round((time.monotonic() - probe_start) * 1000)
                 # Older clients may treat an unknown slash command as a prompt.
@@ -265,6 +280,8 @@ class QuotaService:
                 stage = "usage"
                 usage_start = time.monotonic()
                 try:
+                    if configured_binary_identity(self.settings) != identity:
+                        raise cli_changed()
                     groups = await _usage(binary, env, Path(directory.name))
                 finally:
                     usage_ms = round((time.monotonic() - usage_start) * 1000)
@@ -293,7 +310,8 @@ class QuotaService:
             )
         observable = self._sync()
         if generation != self.generation:
-            return self._environment_changed(), self.generation
+            code = "CLI_CHANGED" if identity != self.cli_identity else "ENV_CHANGED"
+            return self._changed(code), self.generation
         if code == "AUTH":
             self.invalidate()
         self.data["cli_version"] = version

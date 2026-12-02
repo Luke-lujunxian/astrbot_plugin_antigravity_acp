@@ -14,7 +14,7 @@ let monitorTimer, monitorPending = false, monitorReady = false, monitorSnapshot;
 
 // 进入监控页时读额度缓存，按需查询。
 let quotaSnapshot = null, quotaDiagSnapshot = null, quotaLoading = false, quotaRequestError = "", quotaCountdownTimer;
-let quotaDiagRequest = 0, quotaDiagAccepted = 0;
+let quotaDiagRequest = 0, quotaDiagAccepted = 0, quotaCliRevision;
 let quotaRead, quotaPost, quotaVisitPending = true;
 let lastToastMessage = "";
 let diagnosticCopy;
@@ -96,7 +96,7 @@ const faultLabels = {
   TIMEOUT: "请求超时", NETWORK: "网络异常", PROXY: "代理异常", PROXY_AUTH: "代理认证失败",
   TLS: "证书/TLS 异常", TRANSPORT: "传输中断", BACKPRESSURE: "并发过载", BUSY: "实例忙碌",
   CANCELLED: "已取消", EMPTY: "空响应", UPSTREAM: "上游异常", PROTOCOL: "协议异常",
-  TOOL_PERMISSION: "工具权限受限",
+  TOOL_PERMISSION: "工具权限受限", CLI_CHANGED: "CLI 已变更，待重新检测",
 };
 const permissionDetails = {
   path_access_denied: "无法访问 CLI 路径",
@@ -119,6 +119,7 @@ const quotaErrorMessages = {
   QUOTA_FORMAT: "未能解析官方 CLI 返回的额度信息，请稍后重试或检查 CLI 版本。",
   QUOTA_FAILED: "官方 CLI 额度查询失败，请稍后重试。",
   ENV_CHANGED: "检测到登录环境已变更，旧缓存已清空，请点击「刷新额度」重新获取。",
+  CLI_CHANGED: "CLI 文件已变更，请点击「刷新额度」重新获取。",
 };
 
 const quotaWindowLabels = {
@@ -343,7 +344,7 @@ const diagErrorCodes = new Set(`
   TOOL_CONCURRENCY TOOL_CONTEXT TOOL_DUPLICATE TOOL_HISTORY TOOL_ID TOOL_PERMISSION
   TOOL_PROTOCOL TOOL_RESULT TOOL_RESULT_LIMIT TOOL_SCHEMA TOOL_SESSION TOOL_STALE
   TOOL_TERMINATED TOOL_TIMEOUT TOOL_UNKNOWN TRANSPORT UNSUPPORTED UPSTREAM
-  CLI_WRAPPER COMMAND_NOT_FOUND PROXY_AUTH PROXY NETWORK TLS IMAGE IMAGE_BYTES IMAGE_COUNT
+  CLI_CHANGED CLI_WRAPPER COMMAND_NOT_FOUND PROXY_AUTH PROXY NETWORK TLS IMAGE IMAGE_BYTES IMAGE_COUNT
   IMAGE_DOWNLOAD IMAGE_EOI IMAGE_FORMAT IMAGE_MIME IMAGE_PATH IMAGE_PIXELS IMAGE_SSRF
   IMAGE_TIMEOUT IMAGE_URL IMAGES_DISABLED HOST ROUTE_MISMATCH REFERENCE_BLOCKED
   LOCAL UNKNOWN ENV_CHANGED QUOTA_FORMAT QUOTA_FAILED
@@ -410,8 +411,16 @@ function extractQuotaDiag(raw) {
 }
 
 function acceptQuotaDiagnostic(raw, request) {
-  if (request <= quotaDiagAccepted) return;
-  quotaDiagAccepted = request;
+  const cliRevision = raw?.cli_revision;
+  if (cliRevision < quotaCliRevision) return;
+  const cliChanged = Number.isInteger(cliRevision) && cliRevision !== quotaCliRevision;
+  if (request <= quotaDiagAccepted && !cliChanged) return;
+  if (cliChanged) {
+    quotaCliRevision = cliRevision;
+    quotaSnapshot = null;
+    quotaRequestError = "";
+  }
+  quotaDiagAccepted = Math.max(request, quotaDiagAccepted);
   quotaDiagSnapshot = extractQuotaDiag(raw);
 }
 
@@ -429,6 +438,11 @@ function formatDiagCapabilities(caps) {
   const format = value => formatDiagBool(value, "true", "false");
   const mcp = caps?.mcpCapabilities, prompt = caps?.promptCapabilities;
   return `MCP(http=${format(mcp?.http)}, sse=${format(mcp?.sse)}) · 模态(img=${format(prompt?.image)}, audio=${format(prompt?.audio)})`;
+}
+
+function formatVerifiedChecks(checks) {
+  return [["initialize", "握手"], ["session_new", "新建会话"], ["model_selection", "选模"]]
+    .map(([key, label]) => `${label}=${checks?.[key] === true ? "通过" : diagUnknown}`).join(" · ");
 }
 
 function buildDiagnosticReport() {
@@ -497,7 +511,8 @@ function buildDiagnosticReport() {
     `代理模式: ${diagChoice(report.proxy_mode, ["inherit", "custom", "direct"])} · 认证桥接: ${formatDiagBool(report.auth_bridge, "开启", "关闭")}`,
     `组件模式: ${diagChoice(report.customizations_mode, ["inherit", "minimal"])} · 精简状态: ${diagKey(report.minimal_tools_status, minimalToolsLabels)}`,
     `工具桥: ${diagKey(report.tool_bridge_transport, transportLabels)} · 进程托管: ${diagKey(report.process_supervision, supervisionLabels)}`,
-    `ACP 能力声明: ${formatDiagCapabilities(report.advertised_capabilities)} · 内置读文件验证=${formatDiagBool(report.verified_read)}`,
+    `ACP 能力声明: ${formatDiagCapabilities(report.advertised_capabilities)} · 内置读文件版本门槛=${formatDiagBool(report.verified_read, "已验证版本", "未验证")}`,
+    `无生成实测: ${formatVerifiedChecks(report.verified_checks)}`,
     `插件范围告警: ${data.command_scope_warning === null || data.command_scope_warning === "" ? "无" : typeof data.command_scope_warning === "string" ? "存在" : diagUnknown}`,
   );
 
@@ -1877,9 +1892,11 @@ function renderQuota(nextData, diagRequest) {
     if (!nextData || nextData.schema_version !== 1 || !Array.isArray(nextData.groups)) {
       throw new Error("quota schema");
     }
-    quotaSnapshot = nextData;
-    acceptQuotaDiagnostic(nextData, diagRequest ?? ++quotaDiagRequest);
-    quotaRequestError = "";
+    if (!(nextData.cli_revision < quotaCliRevision)) {
+      acceptQuotaDiagnostic(nextData, diagRequest ?? ++quotaDiagRequest);
+      quotaSnapshot = nextData;
+      quotaRequestError = "";
+    }
   }
 
   const card = $("quota-card");
@@ -3103,7 +3120,7 @@ async function refreshMonitor() {
 }
 
 function syncEffortOptions(selectedModel, preferredValue) {
-  const efforts = cachedEffortsByModel[selectedModel] || state?.report?.efforts || ["low", "medium", "high"];
+  const efforts = cachedEffortsByModel[selectedModel] || ["low", "medium", "high"];
   const validEfforts = efforts.filter(e => ["low", "medium", "high"].includes(e));
   const effortKey = JSON.stringify([selectedModel, validEfforts, state?.global_effort]);
   const allowed = ["default", ...validEfforts];
@@ -3239,10 +3256,13 @@ function render(data, diagRequest = ++quotaDiagRequest) {
   const prevBusy = Boolean(state?.busy);
   const prevLoginBusy = activeLogin(state?.login);
   const prevCsrf = state?.csrf;
+  const previousCliRevision = state?.cli_revision;
   state = {...data, report: data.report || {}, login: data.login || {}, environment: data.environment || {},
     providers: Array.isArray(data.providers) ? data.providers : null};
   data = {...state, providers: state.providers ?? []};
   const r = data.report, login = data.login;
+  const cliChanged = previousCliRevision !== undefined && previousCliRevision !== data.cli_revision;
+  if (cliChanged && formModalOpen) closeFormModal();
   renderRouting(panelRouting());
   renderAlerts(data);
   syncToolPolicyFromServer(data.tool_policy);
@@ -3251,6 +3271,7 @@ function render(data, diagRequest = ++quotaDiagRequest) {
     if (quotaPost) quotaPost.cancelled = true;
     quotaLoading = false;
     quotaSnapshot = null;
+    if (prevCsrf !== state.csrf) quotaCliRevision = undefined;
     quotaDiagSnapshot = extractQuotaDiag(data.quota_diagnostic);
     quotaDiagAccepted = quotaDiagRequest;
     quotaRequestError = "";
@@ -3260,16 +3281,21 @@ function render(data, diagRequest = ++quotaDiagRequest) {
   const busy = pending || data.busy || activeLogin(login);
   const passed = r.status === "passed";
 
-  if (Array.isArray(r.models) && r.models.length) cachedModels = r.models;
-  else if (Array.isArray(data.cached_models) && data.cached_models.length) cachedModels = data.cached_models;
-  else if (!busy && r.status === "blocked" && ["NOT_INSTALLED", "COMMAND_NOT_FOUND", "AUTH", "NO_MODELS"].includes(r.error_code)) {
+  if (r.error_code === "CLI_CHANGED") {
     cachedModels = [];
-  }
-  if (data.efforts_by_model && typeof data.efforts_by_model === "object") {
-    cachedEffortsByModel = {...cachedEffortsByModel, ...data.efforts_by_model};
-  }
-  if (r.selected_model && Array.isArray(r.efforts)) {
-    cachedEffortsByModel[r.selected_model] = r.efforts;
+    cachedEffortsByModel = {};
+  } else {
+    if (Array.isArray(r.models) && r.models.length) cachedModels = r.models;
+    else if (Array.isArray(data.cached_models)) cachedModels = data.cached_models;
+    else if (!busy && r.status === "blocked" && ["NOT_INSTALLED", "COMMAND_NOT_FOUND", "AUTH", "NO_MODELS"].includes(r.error_code)) {
+      cachedModels = [];
+    }
+    if (data.efforts_by_model && typeof data.efforts_by_model === "object") {
+      cachedEffortsByModel = {...data.efforts_by_model};
+    }
+    if (r.selected_model && Array.isArray(r.efforts)) {
+      cachedEffortsByModel[r.selected_model] = r.efforts;
+    }
   }
   const models = cachedModels;
 
@@ -3293,16 +3319,17 @@ function render(data, diagRequest = ++quotaDiagRequest) {
   const caps = r.advertised_capabilities;
   $("env-diag-list").replaceChildren(...[
     r.customizations_mode ? kvItem("组件模式", r.customizations_mode) : null,
-    r.cli_flags ? kvItem("精简参数", `${formatDiagBool(r.cli_flags.include_default_customizations, "支持", "未探测到")} · 禁用遥测=${formatDiagBool(r.cli_flags.disable_telemetry, "支持", "不支持")}`) : null,
+    r.cli_flags ? kvItem("CLI 帮助声明", `精简=${formatDiagBool(r.cli_flags.include_default_customizations, "列出", "未列出")} · 禁用遥测=${formatDiagBool(r.cli_flags.disable_telemetry, "列出", "未列出")}`) : null,
     r.minimal_tools_status ? kvItem("精简状态", minimalToolsLabels[r.minimal_tools_status] || r.minimal_tools_status) : null,
     r.tool_bridge_transport ? kvItem("工具桥 / Socket", transportLabels[r.tool_bridge_transport] || "未知") : null,
     r.process_supervision ? kvItem("进程托管", supervisionLabels[r.process_supervision] || "未知") : null,
     r.proxy_mode ? kvItem("代理配置", `${r.proxy_mode}${data.environment.proxy_mode_note ? `（${data.environment.proxy_mode_note}）` : ""}`) : null,
     r.auth_bridge !== undefined ? kvItem("认证桥接", formatDiagBool(r.auth_bridge, "开启", "关闭")) : null,
     caps ? kvItem("ACP 能力声明", formatDiagCapabilities(caps)) : null,
+    r.verified_checks ? kvItem("无生成实测", formatVerifiedChecks(r.verified_checks)) : null,
   ].filter(Boolean));
 
-  const errorLabels = {NOT_INSTALLED: "未找到 CLI", COMMAND_NOT_FOUND: "配置路径无效", STARTUP_EXIT: "握手前退出", CLI_WRAPPER: "启动脚本不兼容", PERMISSION: "CLI 权限异常", AUTH: "认证检查未通过"};
+  const errorLabels = {NOT_INSTALLED: "未找到 CLI", COMMAND_NOT_FOUND: "配置路径无效", STARTUP_EXIT: "握手前退出", CLI_WRAPPER: "启动脚本不兼容", CLI_CHANGED: "CLI 已变更", PERMISSION: "CLI 权限异常", AUTH: "认证检查未通过"};
   badge("check-badge", data.busy ? stages[r.stage] || "正在检测" : passed ? "环境就绪" : errorLabels[r.error_code] || faultLabels[r.error_code] || r.error_code || "等待检测", passed ? "ready" : r.error_code ? "error" : "");
   $("check-hint").textContent = data.busy
     ? `正在${stages[r.stage] || "检查环境"}…`
@@ -3346,7 +3373,7 @@ function render(data, diagRequest = ++quotaDiagRequest) {
   }
   const selected = $("model").value;
   if (!modalOpen) {
-    syncEffortOptions(selected);
+    syncEffortOptions(selected, cliChanged ? "default" : undefined);
   }
   $("model").disabled = busy || !models.length;
   $("effort").disabled = busy || !selected;

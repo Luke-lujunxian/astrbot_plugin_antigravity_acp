@@ -230,6 +230,7 @@ class LaunchInfo:
     disable_telemetry: bool
     include_default_customizations: bool = False
     supports_login: bool | None = None
+    identity: tuple | None = None
 
 
 _DISCOVER_CACHE: OrderedDict[tuple, LaunchInfo] = OrderedDict()
@@ -334,32 +335,64 @@ def resolve_binary(settings: Settings) -> str:
     return binary
 
 
-async def discover(settings: Settings) -> LaunchInfo:
-    binary = resolve_binary(settings)
-    cache_key = None
+def binary_identity(binary: str) -> tuple | None:
+    """Metadata only; never read or fingerprint the executable contents."""
     try:
         st = Path(binary).stat()
-        cache_key = (
-            binary,
-            st.st_dev,
-            st.st_ino,
-            st.st_mtime_ns,
-            st.st_size,
-            settings.agy_customizations_mode,
-            settings.proxy_mode,
-            settings.proxy_url,
-            capture,
-        )
     except OSError:
-        cache_key = None
-    if cache_key is not None and cache_key in _DISCOVER_CACHE:
-        _DISCOVER_CACHE.move_to_end(cache_key)
-        return _DISCOVER_CACHE[cache_key]
+        return None
+    return (binary, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def configured_binary_identity(settings: Settings) -> tuple | None:
+    try:
+        return binary_identity(resolve_binary(settings))
+    except (AgyError, OSError):
+        return None
+
+
+def cli_changed() -> AgyError:
+    return AgyError("CLI_CHANGED", "检测期间 AGY CLI 文件已变化，请重新检测。")
+
+
+async def discover(settings: Settings, *, refresh: bool = False) -> LaunchInfo:
+    for _ in range(2):
+        binary = resolve_binary(settings)
+        identity = binary_identity(binary)
+        if identity is None:
+            continue
+        key = (identity, settings.agy_customizations_mode, settings.proxy_mode, settings.proxy_url, capture)
+        if not refresh and key in _DISCOVER_CACHE:
+            _DISCOVER_CACHE.move_to_end(key)
+            return _DISCOVER_CACHE[key]
+        _DISCOVER_CACHE.pop(key, None)
+        try:
+            info = await _discover_flags(settings, binary, identity)
+        except AgyError:
+            if configured_binary_identity(settings) == identity:
+                raise
+            continue
+        if configured_binary_identity(settings) != identity:
+            continue
+        _DISCOVER_CACHE[key] = info
+        _DISCOVER_CACHE.move_to_end(key)
+        while len(_DISCOVER_CACHE) > 32:
+            _DISCOVER_CACHE.popitem(last=False)
+        return info
+    raise cli_changed()
+
+
+async def _discover_flags(settings: Settings, binary: str, identity: tuple) -> LaunchInfo:
     env = build_child_env(settings)
-    version, acp_help = await asyncio.gather(
+    outputs = await asyncio.gather(
         capture([binary, "--version"], settings.startup_timeout, env=env),
         capture([binary, "acp", "--help"], settings.startup_timeout, env=env),
+        return_exceptions=True,
     )
+    for output in outputs:
+        if isinstance(output, BaseException):
+            raise output
+    version, acp_help = outputs
     help_text = acp_help
     required = ("--gemini-dir", "--app-data-dir")
     if any(flag not in help_text for flag in required) or (
@@ -373,19 +406,14 @@ async def discover(settings: Settings) -> LaunchInfo:
     missing = [flag for flag in required if flag not in help_text]
     if missing:
         raise AgyError("UNSUPPORTED", "AGY 缺少隔离启动参数：" + ", ".join(missing))
-    info = LaunchInfo(
+    return LaunchInfo(
         binary,
         version.strip().splitlines()[0][:120] if version.strip() else "unknown",
         "--disable-telemetry" in help_text,
         "--include-default-customizations" in help_text,
         "--login" in acp_help,
+        identity,
     )
-    if cache_key is not None:
-        _DISCOVER_CACHE[cache_key] = info
-        _DISCOVER_CACHE.move_to_end(cache_key)
-        while len(_DISCOVER_CACHE) > 32:
-            _DISCOVER_CACHE.popitem(last=False)
-    return info
 
 
 def _guardrails(

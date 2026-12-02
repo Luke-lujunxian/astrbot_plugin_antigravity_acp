@@ -11,7 +11,14 @@ from .config import Settings
 from .errors import AgyError, PERMISSION_HINTS
 from .models import catalog_names, choices, find_option, options, select
 from .paths import plugin_data_root, windows_long_path
-from .process import cli_version, discover, launch_args, make_home
+from .process import (
+    cli_changed,
+    cli_version,
+    configured_binary_identity,
+    discover,
+    launch_args,
+    make_home,
+)
 from .transport import AcpClient
 
 
@@ -37,6 +44,7 @@ async def probe(
     model: str = "",
     effort: str = "default",
     progress=None,
+    on_discovery=None,
 ) -> dict:
     report = {
         "report_version": 1,
@@ -52,10 +60,19 @@ async def probe(
         "cli_update_policy": "manual_external",
         "tool_bridge_transport": "loopback_hmac" if os.name == "nt" else "unix_socket" if os.name == "posix" else "unsupported",
         "customizations_mode": settings.agy_customizations_mode,
+        "verified_checks": {},
     }
+    identity = None
+
+    def discovered(info):
+        nonlocal identity
+        identity = info.identity
+        if on_discovery:
+            on_discovery(identity)
+
     try:
         async with asyncio.timeout(settings.startup_timeout):
-            await _run_probe(settings, root, report, details, model, effort, progress)
+            await _run_probe(settings, root, report, details, model, effort, progress, discovered)
     except TimeoutError:
         report.setdefault("error_code", "TIMEOUT")
     except AgyError as exc:
@@ -68,19 +85,35 @@ async def probe(
     except Exception:
         # Even local exceptions may contain paths or an upstream payload.
         report["error_code"] = "LOCAL"
+    if report.get("error_code") == "CLI_CHANGED" or (
+        identity is not None and configured_binary_identity(settings) != identity
+    ):
+        for key in (
+            "cli_version", "cli_flags", "minimal_tools_status", "process_supervision",
+            "protocol_version", "verified_read", "advertised_capabilities", "models",
+            "model_count", "selected_model", "efforts", "exit_code", "permission_detail",
+        ):
+            report.pop(key, None)
+        report.update(status="blocked", stage="discovery", error_code="CLI_CHANGED",
+                      verified_checks={}, model_catalog="not_checked")
     return report
 
 
 async def _run_probe(
-    settings, root, report, details=False, model="", effort="default", progress=None
+    settings, root, report, details, model, effort, progress, discovered
 ):
+    info = None
+
     def stage(value):
+        if info and info.identity is not None and configured_binary_identity(settings) != info.identity:
+            raise cli_changed()
         report["stage"] = value
         if progress:
-            progress(dict(report))
+            progress({**report, "verified_checks": dict(report["verified_checks"])})
 
     stage("discovery")
-    info = await discover(settings)
+    info = await discover(settings, refresh=True)
+    discovered(info)
     # Do not publish the raw version banner; wrappers may print private data.
     report["cli_version"] = cli_version(info.version) or "unrecognized"
     report["cli_flags"] = {
@@ -117,9 +150,11 @@ async def _run_probe(
             )
             report["verified_read"] = client.verified_read
             report["protocol_version"] = 1
+            report["verified_checks"]["initialize"] = True
             report["advertised_capabilities"] = capability_summary(client.capabilities)
             stage("session/new")
             result = await client.new_session(home / "workspace")
+            report["verified_checks"]["session_new"] = True
             stage("model_catalog")
             names = catalog_names(result)
             report["model_count"] = len(names)
@@ -135,6 +170,8 @@ async def _run_probe(
                 if model:
                     stage("model_selection")
                     config = await select(client, result, model, effort)
+                    if client.confirmed_model == model:
+                        report["verified_checks"]["model_selection"] = True
                     current = model
                 report["selected_model"] = current if current in names else ""
                 report["efforts"] = [

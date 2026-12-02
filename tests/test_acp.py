@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sys
 import tempfile
@@ -46,6 +47,7 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["model_prompt_sent"])
         self.assertEqual(result["model_count"], 2)
         self.assertEqual(result["efforts"], ["low", "high"])
+        self.assertEqual(result["verified_checks"], {"initialize": True, "session_new": True})
         self.assertNotIn("must-not-publish", str(result))
 
     async def test_model_switch_uses_new_efforts(self):
@@ -53,6 +55,7 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "passed")
         self.assertEqual(result["efforts"], ["medium"])
         self.assertEqual(result["selected_model"], "opaque-id")
+        self.assertTrue(result["verified_checks"]["model_selection"])
 
     async def test_unsupported_effort_never_passes(self):
         result = await self.run_probe(model="opaque-id", effort="high")
@@ -326,6 +329,73 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(info.disable_telemetry)
         self.assertTrue(info.supports_login)
         self.assertEqual(mock_capture.await_count, 2)
+
+    async def test_discover_rejects_mixed_metadata_if_binary_changes_during_detection(self):
+        binary = self.root / ("agy.exe" if os.name == "nt" else "agy")
+        binary.write_bytes(b"old")
+        if os.name == "posix":
+            binary.chmod(0o755)
+        version_read = asyncio.Event()
+
+        async def capture_version_and_help(args, *_, **kwargs):
+            if args[1:] == ["--version"]:
+                version = "1.5.18" if binary.read_bytes() == b"old" else "1.5.21"
+                version_read.set()
+                return version
+            await version_read.wait()
+            if binary.read_bytes() == b"old":
+                binary.write_bytes(b"new binary")
+            return "--gemini-dir --app-data-dir --login"
+
+        with patch("agy_provider.process.capture", side_effect=capture_version_and_help) as capture:
+            result = await discover(Settings(command=str(binary)))
+            self.assertEqual(result.version, "1.5.21")
+            self.assertTrue(result.supports_login)
+            self.assertEqual(capture.await_count, 4)
+            self.assertIs(await discover(Settings(command=str(binary))), result)
+            self.assertEqual(capture.await_count, 4)
+
+    async def test_probe_discards_replaced_cli_evidence_but_propagates_cancellation(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                identity = ("original",)
+                entered = asyncio.Event()
+                resume = asyncio.Event()
+
+                async def session_new(*args):
+                    entered.set()
+                    await resume.wait()
+                    return {}
+
+                client = SimpleNamespace(
+                    start=AsyncMock(), close=AsyncMock(), new_session=session_new,
+                    proc=None, capabilities={}, verified_read=True,
+                    _diagnose=lambda error: error,
+                )
+                progress = []
+                with (
+                    patch("agy_provider.probe.configured_binary_identity", return_value=identity) as current,
+                    patch("agy_provider.probe.discover", AsyncMock(return_value=LaunchInfo("fake", "1.5.18", False, identity=identity))),
+                    patch("agy_provider.probe.AcpClient", return_value=client),
+                ):
+                    task = asyncio.create_task(probe(Settings(auth_bridge=False), root=self.root, progress=progress.append))
+                    await asyncio.wait_for(entered.wait(), 5)
+                    current.return_value = ("replacement",)
+                    if cancel:
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        resume.set()
+                        report = await task
+                        self.assertEqual(report["error_code"], "CLI_CHANGED")
+                        self.assertEqual(report["verified_checks"], {})
+                        self.assertNotIn("verified_read", report)
+                        self.assertNotIn("cli_version", report)
+                        handshake = next(row for row in progress if row["stage"] == "session/new")
+                        self.assertEqual(handshake["verified_checks"], {"initialize": True})
+                client.close.assert_awaited_once()
+                self.assertEqual(list(self.root.iterdir()), [])
 
     async def test_probe_minimal_passes_flag_and_blocks_unsupported_cli(self):
         from agy_provider.process import launch_args as real_launch_args

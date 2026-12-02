@@ -255,11 +255,23 @@ def doctor_text(report, hint):
         if mcp_unknown:
             mcp_list.append(f"{'/'.join(mcp_unknown)} 未知")
         mcp_text = "/".join(mcp_list) if mcp_list else "无"
-        lines.append(f"能力支持：识图{image_label} · MCP({mcp_text})")
+        lines.append(f"ACP 能力声明：识图{image_label} · MCP({mcp_text})")
 
-    read_text = "支持" if report.get("verified_read") else "未验证"
-    custom_text = "精简" if report.get("customizations_mode") == "minimal" else "标准"
-    lines.append(f"安全与组件：内置读文件{read_text} · 默认组件{custom_text}")
+    checks = report.get("verified_checks") or {}
+    if checks:
+        labels = (("initialize", "握手"), ("session_new", "新建会话"), ("model_selection", "选模"))
+        verified = [label for key, label in labels if checks.get(key) is True]
+        if verified:
+            lines.append(f"无生成实测：{'、'.join(verified)}")
+
+    read_text = "命中已验证版本门槛" if report.get("verified_read") else "未验证"
+    custom_text = {"minimal": "精简", "inherit": "继承"}.get(report.get("customizations_mode"), "未知")
+    lines.append(f"安全与组件：内置读文件{read_text} · 组件配置{custom_text}")
+    flags = report.get("cli_flags")
+    if flags is not None:
+        minimal = flags.get("include_default_customizations")
+        flag_text = "列出" if minimal is True else "未列出" if minimal is False else "未知"
+        lines.append(f"CLI 帮助：组件精简参数{flag_text}")
 
     routing = report.get("routing") or {}
     if isinstance(routing, dict) and routing:
