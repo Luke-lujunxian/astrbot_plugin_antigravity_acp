@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
-from agy_provider.tools import ToolBroker, ToolSnapshot
+from agy_provider.tools import FRAME_LIMIT, ToolBroker, ToolSnapshot
 
 
 def snapshot_for(array_schema):
@@ -195,6 +195,67 @@ class ToolSchemaTests(unittest.IsolatedAsyncioTestCase):
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    def test_tool_snapshot_count_and_size_budgets_and_sanitized_errors(self):
+        # 256 个工具应在预算内通过；非活跃工具不计入预算
+        def make_tool(idx, desc="short"):
+            return SimpleNamespace(
+                name=f"secret_tool_{idx}",
+                active=True,
+                description=desc,
+                parameters={
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}},
+                    "additionalProperties": False,
+                },
+            )
+
+        inactive = SimpleNamespace(
+            name="inactive_extra", active=False, description="unused", parameters=None,
+        )
+        ok_256 = ToolSnapshot(SimpleNamespace(tools=[*(make_tool(i) for i in range(256)), inactive]))
+        self.assertEqual(len(ok_256.tools), 256)
+        self.assertGreater(ok_256.schema_bytes, 0)
+
+        # 超过 256 个工具应报明确数量超限且不泄露工具名或描述
+        with self.assertRaises(AgyError) as over_count:
+            ToolSnapshot(SimpleNamespace(tools=[make_tool(i, f"SECRET_DESC_{i}") for i in range(257)]))
+        self.assertEqual(over_count.exception.code, "TOOL_SCHEMA")
+        msg = str(over_count.exception)
+        self.assertIn("257", msg)
+        self.assertIn("256", msg)
+        self.assertNotIn("secret_tool_", msg)
+        self.assertNotIn("SECRET_DESC_", msg)
+
+        # 超过旧 512 KiB 但在新 2 MiB 体积预算内应通过（例如 100 个工具总计 ~800 KiB）
+        medium_desc = "D" * 8000
+        ok_medium_bytes = ToolSnapshot(
+            SimpleNamespace(tools=[make_tool(i, medium_desc) for i in range(100)])
+        )
+        self.assertEqual(len(ok_medium_bytes.tools), 100)
+        self.assertGreater(ok_medium_bytes.schema_bytes, FRAME_LIMIT // 2)
+        self.assertLessEqual(ok_medium_bytes.schema_bytes, 2 * FRAME_LIMIT)
+
+        # 仅体积超过 2 MiB 时应报明确体积超限且不泄露工具名或描述
+        big_desc = "SECRET_PAYLOAD_" + ("X" * 30000)
+        with self.assertRaises(AgyError) as over_bytes:
+            ToolSnapshot(SimpleNamespace(tools=[make_tool(i, big_desc) for i in range(80)]))
+        self.assertEqual(over_bytes.exception.code, "TOOL_SCHEMA")
+        bmsg = str(over_bytes.exception)
+        self.assertIn("工具声明体积", bmsg)
+        self.assertIn("2048 KiB", bmsg)
+        self.assertNotIn("工具数量", bmsg)
+        self.assertNotIn("secret_tool_", bmsg)
+        self.assertNotIn("SECRET_PAYLOAD_", bmsg)
+
+        # 数量与体积同时超限时，两项原因均应明确报告
+        both_desc = "Y" * 10000
+        with self.assertRaises(AgyError) as over_both:
+            ToolSnapshot(SimpleNamespace(tools=[make_tool(i, both_desc) for i in range(257)]))
+        self.assertEqual(over_both.exception.code, "TOOL_SCHEMA")
+        both_msg = str(over_both.exception)
+        self.assertIn("工具数量 257", both_msg)
+        self.assertIn("工具声明体积", both_msg)
 
 
 if __name__ == "__main__":

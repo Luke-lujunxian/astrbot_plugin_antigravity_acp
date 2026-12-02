@@ -515,6 +515,9 @@ class AgyProvider(Provider):
         is_existing_turn = owns_existing_turn
         claimed_half_open: ProbeLease | None = None
         snapshot = ToolSnapshot(None)
+        snapshot_ready = False
+        tools_for_prompt = False
+        allow_builtins = False
         request = None
         continuation = bool(tool_calls_result)
         final_notice = max_steps_notice(self, signal) if func_tool is None else None
@@ -579,8 +582,9 @@ class AgyProvider(Provider):
             if func_tool and not self.settings.enable_tools and not self.warned_tools:
                 logger.warning("AGY enable_tools=false，未向 CLI 提供宿主工具。")
                 self.warned_tools = True
-            snapshot = ToolSnapshot(func_tool if tools_for_prompt else None)
             allow_builtins = bool(tools_for_prompt and builtin_tools_configured(self.settings))
+            snapshot = ToolSnapshot(func_tool if tools_for_prompt else None)
+            snapshot_ready = True
             if snapshot.skipped:
                 logger.warning(
                     f"AGY 工具桥跳过 {len(snapshot.skipped)} 个不兼容工具 schema："
@@ -753,10 +757,24 @@ class AgyProvider(Provider):
             cancelled = isinstance(exc, asyncio.CancelledError)
             code = exc.code if isinstance(exc, AgyError) else ("CANCELLED" if cancelled else "CONFIG")
             if meter is None:
+                raw_tools = getattr(func_tool, "tools", None)
+                requested_tools_mode = bool(
+                    snapshot.tools
+                    or allow_builtins
+                    or (
+                        not snapshot_ready
+                        and tools_for_prompt
+                        and func_tool is not None
+                        and (
+                            not isinstance(raw_tools, list)
+                            or any(getattr(tool, "active", True) for tool in raw_tools)
+                        )
+                    )
+                )
                 meter = self.runtime.telemetry.start_turn(
                     provider=self.provider_id,
                     session_key_raw=key,
-                    mode="tools" if snapshot.tools else "chat",
+                    mode="tools" if requested_tools_mode else "chat",
                     model=diagnostic_model,
                     effort=effort if isinstance(effort, str) and effort in {"low", "medium", "high", "default"} else "",
                 )

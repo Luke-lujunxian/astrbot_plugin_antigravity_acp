@@ -417,6 +417,56 @@ class ToolsModeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("--agent", init_event["argv"])
         self.assertIn("--include-default-customizations=false", inits[-1]["argv"])
 
+    async def test_tool_schema_budget_failure_records_tools_mode_and_allows_fallback(self):
+        # 回归 #74：工具模式在 ToolSnapshot 阶段超预算失败时，遥测与持久失败记录应记为 tools 而非 chat
+        from agy_provider.telemetry import failure_snapshot, start_diagnostics, stop_diagnostics
+
+        stubs = _load_provider_module(self.root)
+        oversized_tools = SimpleNamespace(tools=[_tool(f"t_{i}") for i in range(257)])
+        signal = asyncio.Event()
+        start_diagnostics(self.root / "diag_74")
+        self.addCleanup(stop_diagnostics)
+
+        with patch.dict(sys.modules, stubs):
+            sys.modules.pop("agy_provider.provider", None)
+            mod = importlib.import_module("agy_provider.provider")
+            mod.configure(Settings(enable_tools=True, auth_bridge=False))
+            self.addCleanup(mod.configure, Settings())
+
+            provider = mod.AgyProvider(
+                {
+                    "id": "agy_tools_over_budget",
+                    "model": "gemini-test",
+                    "custom_extra_body": {"agy_tools_mode": "tools"},
+                },
+                {},
+            )
+            self.addAsyncCleanup(provider.terminate)
+
+            with self.assertRaises(AgyError) as caught:
+                await provider.text_chat(
+                    prompt="调用工具",
+                    session_id="over-budget-s1",
+                    func_tool=oversized_tools,
+                    abort_signal=signal,
+                )
+            self.assertEqual(caught.exception.code, "TOOL_SCHEMA")
+            self.assertFalse(caught.exception.no_fallback)
+            self.assertIn("257", str(caught.exception))
+            self.assertIn("256", str(caught.exception))
+
+            last = provider.runtime.telemetry.history[-1]
+            self.assertEqual(last["status"], "error")
+            self.assertEqual(last["error_code"], "TOOL_SCHEMA")
+            self.assertEqual(last["mode"], "tools")
+
+            failures = failure_snapshot().get("failure_events", [])
+            self.assertTrue(failures)
+            self.assertEqual(failures[0]["error_code"], "TOOL_SCHEMA")
+            self.assertEqual(failures[0]["mode"], "tools")
+
+        sys.modules.pop("agy_provider.provider", None)
+
 
 if __name__ == "__main__":
     unittest.main()

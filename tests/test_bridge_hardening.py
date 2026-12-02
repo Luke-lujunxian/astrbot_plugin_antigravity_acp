@@ -205,3 +205,44 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         path = broker.path
         await broker.close()
         self.assertFalse(path.exists())
+
+    async def test_stdio_relay_lists_large_256_tool_catalog_over_half_frame_limit(self):
+        # 回归 #74：256 个工具且 tools/list 体积超过旧 512 KiB 限制时，经真实 stdio relay 完整返回不截断
+        desc = "说明" * 1200  # 单条约 2.4 KiB UTF-8，256 条 > 640 KiB
+        tools = [
+            SimpleNamespace(
+                name=f"tool_{i:03d}",
+                active=True,
+                description=desc,
+                parameters={
+                    "type": "object",
+                    "properties": {"arg": {"type": "string"}},
+                    "additionalProperties": False,
+                },
+            )
+            for i in range(256)
+        ]
+        snapshot = ToolSnapshot(SimpleNamespace(tools=tools))
+        self.assertGreater(snapshot.schema_bytes, FRAME_LIMIT // 2)
+        broker = ToolBroker(snapshot, Settings(tool_approval_timeout=2, tool_execution_timeout=2))
+        self.addAsyncCleanup(broker.close)
+        broker.transport = BridgeTransport(tcp=True)
+        config = await broker.start()
+        proc = await asyncio.create_subprocess_exec(
+            config["command"], *config["args"],
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=16 * FRAME_LIMIT,
+            env={**os.environ, **config["env"]},
+        )
+        self.addAsyncCleanup(stop_process, proc)
+        proc.stdin.write(encode({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + b"\n")
+        await proc.stdin.drain()
+        reply = await asyncio.wait_for(read_frame(proc.stdout, 16 * FRAME_LIMIT), 5)
+        self.assertEqual(len(reply["result"]["tools"]), 256)
+        self.assertEqual(reply["result"]["tools"][0]["name"], "tool_000")
+        self.assertEqual(reply["result"]["tools"][-1]["name"], "tool_255")
+        proc.stdin.close()
+        await asyncio.wait_for(proc.wait(), 3)
+        self.assertEqual(proc.returncode, 0)
