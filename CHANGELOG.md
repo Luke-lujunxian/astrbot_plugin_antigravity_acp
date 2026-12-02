@@ -1,5 +1,21 @@
 # 变更记录
 
+## 0.10.2（2026-12-02）
+
+### 修复与改进
+
+- **扩展标准 JSON Schema 关键字兼容性与 ReDoS 防护（#77）**：
+  - 保留宿主原始 schema（`to_host_schema`）与发送给模型的 Gemini `wire_schema` 严格分离架构，不放宽宿主端入参校验，也不取消关键字白名单或继续支持高危图/未计算属性关键字（`$ref`、`$defs`、`unevaluatedProperties` 等）。
+  - 新增纯标准库 ECMA-262 ReDoS 免疫正则编译器 `agy_provider/schema_regex.py`（基于 Thompson NFA 与等价类 Lazy DFA，受最大模式长度 1024、AST 深度 32、量词上界 1024、NFA 状态 1024、DFA 状态 512 及全局 500,000 步工作预算约束），并在 `ToolBroker.dispatch()` 大入参场景下通过 `asyncio.to_thread()` 卸载避免阻塞事件循环。
+  - 新增方言感知标准格式校验器 `agy_provider/schema_formats.py`，支持 JSON Schema Draft-04/06/07 与显式启用 `format-assertion` 词汇表的 `format` 线性时间校验，以及 Draft 2019-09 / 2020-12 默认 `format-annotation` 语义。
+  - 新增支持 `pattern`、`format`、`multipleOf`、`not`、`if`/`then`/`else`、`propertyNames`、`patternProperties`、`dependentRequired`/`dependentSchemas`/`dependencies`、`prefixItems`/`additionalItems`/`contains`/`minContains`/`maxContains`、嵌套布尔子 schema 及常用元数据注解；`wire_schema` 对所有复合/数组/属性子 schema 递归清洗。
+  - 在 `ToolSnapshot.skipped_details` / `skip_summary()` 与 `AgyProvider` 本地警告日志中补充安全工具跳过诊断（脱敏定位工具名、原因码与受限路径，不回显默认值、枚举、描述或正则文本），同时保持 `ToolSnapshot.skipped` 仅保留脱敏原因码以维持对外隐私边界。
+
+### 验证范围
+
+- **离线与本地桥接测试**：Windows 与 Linux（Python 3.12 / AstrBot v4.30.0 容器）均完成全量 529 项单元测试、Node 安装界面 85 项测试、敏感信息扫描、编译检查、`host_runner_contract` 契约及 `12306-mcp`（v0.3.10）全 8 个工具注册/参数拦截/会话指纹与复用回归测试。
+- **真实官方 AGY CLI 验收**：在测试容器中使用官方 AGY CLI `1.5.22`（模型 `gemini-4-hydrogen`、`low` 档位）与真实 AstrBot 4.30.0 `ToolSet`，完成 `12306-mcp` 8 工具与 `format` 探针全量注册、`get-tickets` 参数调用校验、合成结果回填及二轮会话复用验证；未直接触发外部 12306 在线接口请求。
+
 ## 0.10.1（2026-12-02）
 
 - 修复工具模式下大型工具集在生成前被拒绝的问题。可注册工具集的上限提高到 256 个、UTF-8 序列化声明 2 MiB。超预算时明确报告超限维度和实际数值，监控与持久失败记录归为 `tools`。尚无正文或工具交接的预检失败保留 fallback 资格。[Issue #74](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/74) · [PR #76](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/76)
