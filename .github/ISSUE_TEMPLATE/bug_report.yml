@@ -1,0 +1,50 @@
+name: 问题反馈（Bug Report）
+description: 反馈 Antigravity ACP 插件异常、兼容性或面板问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先阅读并核对隐私边界：**请勿粘贴** OAuth 令牌、授权链接或授权码、Google 账号/邮箱、代理地址或账密、聊天原文、群号、完整调试日志或含个人用户名的本地绝对路径。
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 简述触发场景（纯聊天 / 工具调用 / 识图 / 面板配置 / 额度与统计等）及最小复现步骤。
+      placeholder: |
+        1. 配置或操作：
+        2. 触发条件：
+        3. 出现异常的环节：
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 期望行为与实际行为
+      description: 说明预期结果、实际表现及看到的错误码或界面提示。
+      placeholder: |
+        - 期望行为：
+        - 实际行为：
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏诊断报告
+      description: 推荐在 AstrBot WebUI 中打开「Antigravity ACP → 环境与认证 → 高级诊断」，点击「复制脱敏诊断报告」并粘贴到此处。若面板无法打开，可补充插件版本、AstrBot 版本、AGY CLI 版本、操作系统及脱敏后的 /agy doctor 输出。
+      placeholder: 在此粘贴脱敏诊断报告…
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已确认上述内容不包含凭据、账号标识、代理地址/账密、聊天原文、群号或完整敏感日志
+          required: true

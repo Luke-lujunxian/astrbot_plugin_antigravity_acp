@@ -83,11 +83,13 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_authorization_code_validation(self):
         await self.waiting()
-        for code in (None, "", "  ", "a\nb", "a\rb", "a\x00b", "a\x7fb", "a" * 4097):
+        for code in (None, "", "  ", "a\nb", "a\rb", "a\x00b", "a\x7fb", "\ud800", "a\u2028b", "a" * 4097):
             with self.assertRaises(AgyError) as caught:
                 await self.flow.submit("admin", "ticket", code)
             self.assertEqual(caught.exception.code, "CONFIG")
         self.flow.proc.stdin.write.assert_not_called()
+        self.assertEqual(self.flow.state, "waiting")
+        self.assertFalse(self.flow.submitted)
 
     async def test_submit_once_and_clear_url(self):
         await self.waiting()
@@ -151,7 +153,16 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
     async def test_zero_exit_requires_acp_verification(self):
         await self.run_cli(report={"status": "blocked", "error_code": "AUTH"})
         self.assertEqual((self.flow.state, self.flow.error), ("failed", "AUTH"))
+        self.assertTrue(self.flow.snapshot("admin")["cli_login_completed"])
         self.verify.assert_awaited_once()
+
+    async def test_network_failure_after_cli_login_is_a_verification_failure(self):
+        await self.run_cli(report={"status": "blocked", "error_code": "TLS"})
+        status = self.flow.snapshot("admin")
+        self.assertEqual((status["state"], status["error_code"]), ("failed", "TLS"))
+        self.assertTrue(status["cli_login_completed"])
+        self.assertFalse(status["busy"])
+        self.assertEqual((status["ticket"], status["url"]), ("", ""))
 
     async def test_success(self):
         await self.run_cli()
@@ -160,6 +171,7 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
     async def test_nonzero_exit(self):
         await self.run_cli(exit_code=1)
         self.assertEqual((self.flow.state, self.flow.error), ("failed", "AUTH"))
+        self.assertFalse(self.flow.snapshot("admin")["cli_login_completed"])
         self.verify.assert_not_awaited()
 
     async def test_unsupported_login(self):

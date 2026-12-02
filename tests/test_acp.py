@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sys
 import tempfile
@@ -46,6 +47,7 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["model_prompt_sent"])
         self.assertEqual(result["model_count"], 2)
         self.assertEqual(result["efforts"], ["low", "high"])
+        self.assertEqual(result["verified_checks"], {"initialize": True, "session_new": True})
         self.assertNotIn("must-not-publish", str(result))
 
     async def test_model_switch_uses_new_efforts(self):
@@ -53,6 +55,7 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "passed")
         self.assertEqual(result["efforts"], ["medium"])
         self.assertEqual(result["selected_model"], "opaque-id")
+        self.assertTrue(result["verified_checks"]["model_selection"])
 
     async def test_unsupported_effort_never_passes(self):
         result = await self.run_probe(model="opaque-id", effort="high")
@@ -68,6 +71,18 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         result = await self.run_probe("auth")
         self.assertEqual(result["error_code"], "AUTH")
         self.assertNotIn("FAKE-PRIVATE", str(result))
+
+    async def test_refresh_tls_failure_and_oauth_rejection_are_distinct(self):
+        for scenario, expected in (("refresh-tls", "TLS"), ("refresh-denied", "AUTH")):
+            with self.subTest(scenario=scenario):
+                result = await self.run_probe(scenario)
+                self.assertEqual(
+                    (result["status"], result["stage"], result["error_code"]),
+                    ("blocked", "session/new", expected),
+                )
+                self.assertFalse(result["model_prompt_sent"])
+                self.assertNotIn("FAKE-PRIVATE", str(result))
+                self.assertNotIn("/private/test", str(result))
 
     async def test_startup_exit_reports_phase_and_exit_code_without_raw_output(self):
         result = await self.run_probe("startup-exit")
@@ -142,6 +157,51 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         await client.close()
         self.assertIsNotNone(proc.returncode)
 
+    async def test_available_commands_before_session_reply_and_idle_refresh(self):
+        client = AcpClient(Settings(auth_bridge=False, startup_timeout=5))
+        self.addAsyncCleanup(client.close)
+        await client.start([sys.executable, str(FIXTURE), "slash-commands"], self.root)
+        await client.new_session(self.root)
+
+        self.assertFalse(client.active)
+        self.assertEqual(client.available_commands, frozenset({"review.topic"}))
+        self.assertEqual(client._pending_commands, {})
+
+        await client.set_option("thought_level", "high")
+        self.assertFalse(client.active)
+        self.assertEqual(client.available_commands, frozenset({"custom:refresh"}))
+        self.assertEqual(client._pending_commands, {})
+        self.assertTrue(client.events.empty())
+
+    async def test_available_commands_validate_and_cap_entries_and_pending_sessions(self):
+        client = AcpClient(Settings())
+
+        def advertise(sid, entries):
+            client._on_update({"sessionId": sid, "update": {
+                "sessionUpdate": "available_commands_update", "availableCommands": entries,
+            }})
+
+        for i in range(5):
+            advertise(f"session-{i}", [{"name": f"command-{i}"}])
+        self.assertEqual(set(client._pending_commands), {f"session-{i}" for i in range(1, 5)})
+        self.assertEqual(client.available_commands, frozenset())
+
+        client.session_id = "current"
+        valid = [" /Review.Topic ", "//TEAM:PLAN", "review.topic", "x" * 64]
+        invalid = ["", "/", ".plan", "a/b", "x" * 65, "中", "do stuff", "x\nplan", None, 1]
+        entries = [{"name": name} for name in valid + invalid] + ["broken", {}]
+        entries += [{"name": "filler"}] * (256 - len(entries))
+        advertise("current", [*entries, {"name": "over-limit"}])
+        expected = frozenset({"review.topic", "team:plan", "x" * 64, "filler"})
+        self.assertEqual(client.available_commands, expected)
+        advertise("current", {"name": "not-a-list"})
+        self.assertEqual(client.available_commands, expected)
+        client.active = True
+        advertise("other", [{"name": "other-command"}])
+        self.assertEqual(client.available_commands, expected)
+        advertise("current", [])
+        self.assertEqual(client.available_commands, frozenset())
+
     async def test_missing_cli(self):
         with (
             patch("agy_provider.process.shutil.which", return_value=None),
@@ -165,7 +225,7 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         binary.parent.mkdir(parents=True)
         binary.touch()
         capture = AsyncMock(
-            side_effect=["agy 1.5.2", "--gemini-dir --app-data-dir --agent"]
+            side_effect=["agy 1.5.19", "--gemini-dir --app-data-dir"]
         )
         with (
             patch.dict(os.environ, {"LOCALAPPDATA": str(self.root)}),
@@ -250,3 +310,127 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(third.version, "agy 1.6.0")
             self.assertFalse(third.supports_login)
             self.assertEqual(mock_capture.await_count, 4)
+
+    async def test_discover_accepts_help_without_agent_flag(self):
+        binary = self.root / ("agy.exe" if os.name == "nt" else "agy")
+        binary.write_bytes(b"binary-no-agent")
+        if os.name == "posix":
+            binary.chmod(0o755)
+        mock_capture = AsyncMock(
+            side_effect=[
+                "agy 1.5.19",
+                "--gemini-dir --app-data-dir --include-default-customizations --disable-telemetry --login",
+            ]
+        )
+        with patch("agy_provider.process.capture", mock_capture):
+            info = await discover(Settings(command=str(binary)))
+        self.assertEqual(info.version, "agy 1.5.19")
+        self.assertTrue(info.include_default_customizations)
+        self.assertTrue(info.disable_telemetry)
+        self.assertTrue(info.supports_login)
+        self.assertEqual(mock_capture.await_count, 2)
+
+    async def test_discover_rejects_mixed_metadata_if_binary_changes_during_detection(self):
+        binary = self.root / ("agy.exe" if os.name == "nt" else "agy")
+        binary.write_bytes(b"old")
+        if os.name == "posix":
+            binary.chmod(0o755)
+        version_read = asyncio.Event()
+
+        async def capture_version_and_help(args, *_, **kwargs):
+            if args[1:] == ["--version"]:
+                version = "1.5.18" if binary.read_bytes() == b"old" else "1.5.21"
+                version_read.set()
+                return version
+            await version_read.wait()
+            if binary.read_bytes() == b"old":
+                binary.write_bytes(b"new binary")
+            return "--gemini-dir --app-data-dir --login"
+
+        with patch("agy_provider.process.capture", side_effect=capture_version_and_help) as capture:
+            result = await discover(Settings(command=str(binary)))
+            self.assertEqual(result.version, "1.5.21")
+            self.assertTrue(result.supports_login)
+            self.assertEqual(capture.await_count, 4)
+            self.assertIs(await discover(Settings(command=str(binary))), result)
+            self.assertEqual(capture.await_count, 4)
+
+    async def test_probe_discards_replaced_cli_evidence_but_propagates_cancellation(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                identity = ("original",)
+                entered = asyncio.Event()
+                resume = asyncio.Event()
+
+                async def session_new(*args):
+                    entered.set()
+                    await resume.wait()
+                    return {}
+
+                client = SimpleNamespace(
+                    start=AsyncMock(), close=AsyncMock(), new_session=session_new,
+                    proc=None, capabilities={}, verified_read=True,
+                    _diagnose=lambda error: error,
+                )
+                progress = []
+                with (
+                    patch("agy_provider.probe.configured_binary_identity", return_value=identity) as current,
+                    patch("agy_provider.probe.discover", AsyncMock(return_value=LaunchInfo("fake", "1.5.18", False, identity=identity))),
+                    patch("agy_provider.probe.AcpClient", return_value=client),
+                ):
+                    task = asyncio.create_task(probe(Settings(auth_bridge=False), root=self.root, progress=progress.append))
+                    await asyncio.wait_for(entered.wait(), 5)
+                    current.return_value = ("replacement",)
+                    if cancel:
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        resume.set()
+                        report = await task
+                        self.assertEqual(report["error_code"], "CLI_CHANGED")
+                        self.assertEqual(report["verified_checks"], {})
+                        self.assertNotIn("verified_read", report)
+                        self.assertNotIn("cli_version", report)
+                        handshake = next(row for row in progress if row["stage"] == "session/new")
+                        self.assertEqual(handshake["verified_checks"], {"initialize": True})
+                client.close.assert_awaited_once()
+                self.assertEqual(list(self.root.iterdir()), [])
+
+    async def test_probe_minimal_passes_flag_and_blocks_unsupported_cli(self):
+        from agy_provider.process import launch_args as real_launch_args
+
+        seen_args = []
+
+        def fake_launch(info, home, *, customizations_mode="inherit"):
+            args = real_launch_args(info, home, customizations_mode=customizations_mode)
+            seen_args.append(args)
+            return [sys.executable, str(FIXTURE), "probe", *args[1:]]
+
+        minimal_settings = Settings(
+            auth_bridge=False, startup_timeout=5, agy_customizations_mode="minimal"
+        )
+        with (
+            patch(
+                "agy_provider.probe.discover",
+                AsyncMock(return_value=LaunchInfo("fake", "agy 1.5.19", False, True)),
+            ),
+            patch("agy_provider.probe.launch_args", side_effect=fake_launch),
+        ):
+            supported = await probe(minimal_settings, root=self.root, details=True)
+        self.assertEqual(supported["status"], "passed")
+        self.assertEqual(supported["minimal_tools_status"], "flag_available_unverified")
+        self.assertEqual(len(seen_args), 1)
+        self.assertIn("--include-default-customizations=false", seen_args[0])
+        self.assertNotIn("--agent", seen_args[0])
+
+        with patch(
+            "agy_provider.probe.discover",
+            AsyncMock(return_value=LaunchInfo("fake", "agy 1.5.2", False, False)),
+        ):
+            unsupported = await probe(minimal_settings, root=self.root, details=True)
+        self.assertEqual(unsupported["status"], "blocked")
+        self.assertEqual(unsupported["stage"], "initialize")
+        self.assertEqual(unsupported["error_code"], "UNSUPPORTED")
+        self.assertEqual(unsupported["minimal_tools_status"], "unsupported")
+        self.assertEqual(list(self.root.iterdir()), [])

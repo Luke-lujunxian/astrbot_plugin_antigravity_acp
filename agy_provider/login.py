@@ -13,10 +13,11 @@ from .process import build_child_env, capture, discover, spawn, stop_process
 
 
 class LoginFlow:
-    def __init__(self, settings, root: Path, verify):
+    def __init__(self, settings, root: Path, verify, auth_changed=None):
         self.settings = settings
         self.root = windows_long_path(root)
         self.verify = verify
+        self.auth_changed = auth_changed
         self.task = None
         self.proc = None
         self.owner = ""
@@ -24,6 +25,7 @@ class LoginFlow:
         self.url = ""
         self.state = "idle"
         self.error = ""
+        self.cli_login_completed = False
         self.expires_at = 0.0
         self.submitted = False
 
@@ -35,6 +37,7 @@ class LoginFlow:
         own = owner == self.owner
         return {
             "state": self.state, "busy": self.busy, "error_code": self.error,
+            "cli_login_completed": self.cli_login_completed,
             "owned": own, "ticket": self.ticket if own and self.busy else "",
             "url": self.url if own and self.state == "waiting" else "",
             "expires_in": max(0, int(self.expires_at - asyncio.get_running_loop().time())) if self.busy else 0,
@@ -45,9 +48,19 @@ class LoginFlow:
             raise AgyError("BUSY", "登录正在进行，请完成或取消当前登录。")
         self.owner, self.ticket = owner, secrets.token_urlsafe(24)
         self.state, self.error, self.url = "starting", "", ""
+        self.cli_login_completed = False
         self.submitted = False
         self.expires_at = asyncio.get_running_loop().time() + 300
+        if self.auth_changed:
+            self.auth_changed()
         self.task = asyncio.create_task(self._run(), name="agy:login")
+        if self.auth_changed:
+            # 包括任务首次执行前即被取消的情形。
+            self.task.add_done_callback(self._login_finished)
+
+    def _login_finished(self, task):
+        if self.task is task and not self.cli_login_completed:
+            self.auth_changed()
 
     def _assert_owner(self, owner, ticket):
         if (
@@ -65,15 +78,19 @@ class LoginFlow:
             raise AgyError("BUSY", "当前登录暂不接受授权码。")
         if (
             not isinstance(code, str)
-            or not 1 <= len(code.strip()) <= 4096
-            or any(ord(c) < 32 or ord(c) == 127 for c in code)
+            or not 1 <= len(code) <= 4096 or not code.strip()
+            or not code.isprintable()
         ):
             raise AgyError("CONFIG", "请输入浏览器显示的单行授权码（最多 4096 字符）。")
+        try:
+            encoded = (code.strip() + "\n").encode("utf-8")
+        except UnicodeEncodeError:
+            raise AgyError("CONFIG", "授权码字符无效。") from None
         self.submitted = True
         self.state = "verifying"
         self.url = ""
         try:
-            self.proc.stdin.write((code.strip() + "\n").encode())
+            self.proc.stdin.write(encoded)
             await asyncio.wait_for(self.proc.stdin.drain(), 5)
         except (OSError, TimeoutError):
             await self.cancel(owner, ticket)
@@ -145,9 +162,12 @@ class LoginFlow:
                         self.state, self.url = "verifying", ""
                         if code != 0:
                             raise AgyError("AUTH", "官方登录未成功，请重新登录或使用终端完成。")
+                        self.cli_login_completed = True
+                        if self.auth_changed:
+                            self.auth_changed()
                         report = await self.verify()
                         if report.get("status") != "passed":
-                            raise AgyError(report.get("error_code", "AUTH"), "登录后 ACP 检查未通过。")
+                            raise AgyError(report.get("error_code") or "UPSTREAM", "登录后 ACP 检查未通过。")
                         self.state = "complete"
                     finally:
                         if self.proc:

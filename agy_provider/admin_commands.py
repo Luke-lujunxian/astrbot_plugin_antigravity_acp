@@ -5,7 +5,7 @@ from functools import wraps
 
 HELP = """AGY 管理员指令
 /agy status - 运行状态
-/agy quota - 账号额度
+/agy quota [refresh] - 查看账号额度，加 refresh 立即刷新
 /agy usage [30|90|365] - 每日用量
 /agy cost - 成本与复用
 /agy models - 已配置模型
@@ -160,7 +160,11 @@ def quota_text(data, *, now=None):
 def usage_text(data):
     """将本地每日用量快照格式化为精简可读的统计与 28 天热力图。"""
     days = data["days"]
+    partial = bool(data.get("partial_data"))
+    partial_days = data.get("partial_days") or []
     if not days:
+        if partial:
+            return "所选区间存在本地统计写入失败，暂无完整用量记录。"
         return "所选区间没有本地用量记录。"
 
     def known(key):
@@ -179,6 +183,11 @@ def usage_text(data):
         f"输出 {_format_count(known('output_tokens'))} · "
         f"合计 {_format_count(known('total_tokens'))}",
     ]
+    if partial:
+        if partial_days:
+            lines.append(f"注意：所选区间有 {len(partial_days)} 天存在写入失败，以下统计可能不完整。")
+        else:
+            lines.append("注意：所选区间存在写入失败记录，以下统计可能不完整。")
     if isinstance(unknown_turns, int) and unknown_turns > 0:
         lines.append(f"另有 {unknown_turns} 轮用量未知")
 
@@ -247,15 +256,31 @@ def doctor_text(report, hint):
 
     caps = report.get("advertised_capabilities") or {}
     if isinstance(caps, dict) and caps:
-        img_ok = bool((caps.get("promptCapabilities") or {}).get("image"))
+        image = (caps.get("promptCapabilities") or {}).get("image")
+        image_label = "支持" if image is True else "不支持" if image is False else "未知"
         mcp_caps = caps.get("mcpCapabilities") or {}
-        mcp_list = [name for name in ("http", "sse") if mcp_caps.get(name)]
+        mcp_list = [name for name in ("http", "sse") if mcp_caps.get(name) is True]
+        mcp_unknown = [name for name in ("http", "sse") if not isinstance(mcp_caps.get(name), bool)]
+        if mcp_unknown:
+            mcp_list.append(f"{'/'.join(mcp_unknown)} 未知")
         mcp_text = "/".join(mcp_list) if mcp_list else "无"
-        lines.append(f"能力支持：识图{'支持' if img_ok else '不支持'} · MCP({mcp_text})")
+        lines.append(f"ACP 能力声明：识图{image_label} · MCP({mcp_text})")
 
-    read_text = "支持" if report.get("verified_read") else "未验证"
-    custom_text = "精简" if report.get("customizations_mode") == "minimal" else "标准"
-    lines.append(f"工具边界：内置读文件{read_text} · 组件{custom_text}")
+    checks = report.get("verified_checks") or {}
+    if checks:
+        labels = (("initialize", "握手"), ("session_new", "新建会话"), ("model_selection", "选模"))
+        verified = [label for key, label in labels if checks.get(key) is True]
+        if verified:
+            lines.append(f"无生成实测：{'、'.join(verified)}")
+
+    read_text = "命中已验证版本门槛" if report.get("verified_read") else "未验证"
+    custom_text = {"minimal": "精简", "inherit": "继承"}.get(report.get("customizations_mode"), "未知")
+    lines.append(f"安全与组件：内置读文件{read_text} · 组件配置{custom_text}")
+    flags = report.get("cli_flags")
+    if flags is not None:
+        minimal = flags.get("include_default_customizations")
+        flag_text = "列出" if minimal is True else "未列出" if minimal is False else "未知"
+        lines.append(f"CLI 帮助：组件精简参数{flag_text}")
 
     routing = report.get("routing") or {}
     if isinstance(routing, dict) and routing:

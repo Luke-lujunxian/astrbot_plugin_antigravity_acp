@@ -106,7 +106,7 @@ class FakeManager:
         merged = self.get_merged_provider_config(config)
         if not merged.get("enable"):
             return
-        inst = types.SimpleNamespace(provider_config=deepcopy(merged))
+        inst = types.SimpleNamespace(provider_config=deepcopy(merged), get_model=lambda: merged.get("model", ""))
         self.inst_map[config["id"]] = inst
         self.provider_insts.append(inst)
         if not self.curr_provider_inst:
@@ -334,11 +334,11 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         own = list(self.context.registered_web_apis)
         other = (own[0][0], AsyncMock(), ["GET"], "another instance")
         self.context.registered_web_apis.append(other)
-        self.assertEqual(len(own), 14)
+        self.assertEqual(len(own), 15)
         self.assertEqual({row[0].rsplit("/", 1)[-1] for row in own}, {
             "status", "check", "login", "login-cancel", "login-code", "apply", "provider-impact",
             "provider-default", "provider-delete", "provider-toggle", "provider-update",
-            "provider-repair", "quota-refresh", "tool-policy"})
+            "provider-repair", "quota-refresh", "tool-policy", "session-rebuild"})
         await self.service.close()
         self.assertEqual(self.context.registered_web_apis, [other])
         self.assertEqual((await self.call("status"))["status_code"], 400)
@@ -436,11 +436,17 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.request.json = AsyncMock()
         csrf = self.service.csrf
         for force in (None, 0, 1, "false", [], {}):
-            self.request.json.return_value = {"csrf": csrf, "force": force}
+            payload = {"csrf": csrf, "force": force}
+            self.request.body.return_value = json.dumps(payload).encode()
+            self.request.json.return_value = payload
             self.assert_web_error(await handler(), 400, "CONFIG")
-        self.request.json.return_value = {"csrf": "expired", "force": False}
+        bad_csrf = {"csrf": "expired", "force": False}
+        self.request.body.return_value = json.dumps(bad_csrf).encode()
+        self.request.json.return_value = bad_csrf
         self.assert_web_error(await handler(), 403, "CSRF_EXPIRED")
-        self.request.json.return_value = {"csrf": csrf, "force": False}
+        good = {"csrf": csrf, "force": False}
+        self.request.body.return_value = json.dumps(good).encode()
+        self.request.json.return_value = good
         with patch.object(type(self.service.login), "busy", True):
             self.assert_web_error(await handler(), 409, "LOGIN_BUSY")
         self.service.quota.refresh.assert_not_awaited()
@@ -810,6 +816,47 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(bad["status_code"], 400)
 
+    async def test_auth_epoch_discards_catalog_and_unchanged_edit_probes(self):
+        await self.apply()
+        pid = self.service.result["provider_id"]
+        self.service.efforts_by_model["gemini-test"] = ["low"]
+        self.service._auth_changed()
+        self.assertEqual(self.service.auth_epoch, 1)
+        self.assertEqual(self.service._known_models(), [])
+        self.assertEqual(self.service.efforts_by_model, {})
+        self.service._check.reset_mock()
+        self.service._check.return_value = {"status": "failed", "error_code": "MODEL"}
+        with self.assertRaises(AgyError):
+            await self.service._update_provider(pid, "gemini-test", "default", "tools")
+        self.service._check.assert_awaited_once()
+
+    async def test_session_bound_code_cancel_and_invalid_update_types(self):
+        req = self.request
+        req.session_id = "first-session"
+        with patch.object(self.service.login, "_run", side_effect=lambda: None) as run:
+            # 保持任务活跃，验证另一个同名管理员会话无法获得 ticket。
+            import asyncio
+            async def wait():
+                await asyncio.Event().wait()
+            run.side_effect = wait
+            await self.call("login")
+            ticket = self.service.login.ticket
+            self.assertTrue(ticket)
+            self.assertEqual(self.service.auth_epoch, 1)
+            req.session_id = "second-session"
+            self.assertEqual((await self.call("status"))["data"]["login"]["ticket"], "")
+            for action in ("login-code", "login-cancel"):
+                response = await self.call(action, {"csrf": self.service.csrf, "ticket": ticket, "code": "sample"})
+                self.assertEqual(response["status_code"], 400)
+                self.assertTrue(self.service.login.busy)
+            req.session_id = "first-session"
+            self.assertEqual((await self.call("login-cancel", {"csrf": self.service.csrf, "ticket": ticket}))["status_code"], 200)
+            self.assertEqual(self.service.auth_epoch, 2)
+        for field in ("model", "tools_mode", "effort"):
+            data = dict(csrf=self.service.csrf, provider_id="p", model="m", effort="low", tools_mode="chat")
+            data[field] = []
+            self.assertEqual((await self.call("provider-update", data))["status_code"], 400)
+
     async def test_provider_update_preserves_id_recomputes_modalities_and_repair_fixes_drift(self):
         self.service.settings = Settings(enable_tools=True, enable_images=True, thought_level="medium")
         self.service.efforts_by_model["gemini-test"] = ["low", "medium", "high"]
@@ -898,6 +945,255 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         snap = self.service.snapshot("admin")
         self.assertEqual(snap["cached_models"], [{"id": "gemini-test", "name": "Gemini Test"}])
         self.assertTrue(snap["providers"][0]["enabled"])
+
+    async def test_environment_and_snapshot_include_sanitized_versions_and_read_only_quota_diagnostic(self):
+        from agy_provider._version import PLUGIN_VERSION
+
+        self.service.quota.refresh = AsyncMock(side_effect=AssertionError("snapshot must not refresh quota"))
+        self.service.quota._sync()
+        self.service.quota.data = {
+            "cli_version": "1.5.18",
+            "capability": "supported",
+            "groups": [{"name": "Gemini", "models_shared": [], "buckets": []}],
+            "fetched_at": "2026-12-01T10:00:00+00:00",
+        }
+        self.service.quota.error = {"code": "TIMEOUT", "message": "raw private detail"}
+        fake_default = types.SimpleNamespace(VERSION="v4.29.4")
+        with patch.dict(sys.modules, {"astrbot.core.config.default": fake_default}):
+            snap = self.service.snapshot("admin")
+
+        self.assertEqual(snap["environment"]["plugin_version"], PLUGIN_VERSION)
+        self.assertEqual(snap["environment"]["host_version"], "4.29.4")
+        self.assertEqual(
+            snap["quota_diagnostic"],
+            {
+                "cli_revision": self.service.quota.cli_revision,
+                "capability": "supported",
+                "cli_version": "1.5.18",
+                "fetched_at": "2026-12-01T10:00:00+00:00",
+                "stale": True,
+                "groups_count": 1,
+                "error_code": "TIMEOUT",
+            },
+        )
+        self.assertNotIn("login_env", snap["quota_diagnostic"])
+        self.assertNotIn("raw private detail", json.dumps(snap, ensure_ascii=False))
+        self.service.quota.refresh.assert_not_awaited()
+
+        # 非法或含路径的宿主版本值不得透出，统一回退 None；停用后额度诊断返回 None
+        for version in ("/private/path 4.29.4", "D:/private/4.29.4", "192.0.2.172", "123456789", "4.29.4+private"):
+            with (
+                self.subTest(version=version),
+                patch.dict(sys.modules, {"astrbot.core.config.default": types.SimpleNamespace(VERSION=version)}),
+                patch.object(onboarding_module.importlib_metadata, "version", side_effect=Exception("missing")),
+            ):
+                self.assertIsNone(onboarding_module._host_version())
+
+        await self.service.quota.close()
+        self.assertIsNone(self.service.snapshot("admin")["quota_diagnostic"])
+
+    async def test_new_cli_discovery_replaces_cached_catalog_efforts_and_read_evidence(self):
+        service = self.service
+        service.report_identity = ("old",)
+        service.cached_models = service.report["models"]
+        service.efforts_by_model["gemini-test"] = ["high"]
+        service.report.update(cli_version="1.5.18", verified_read=True)
+
+        async def detect(settings, **kwargs):
+            current.return_value = ("new",)
+            kwargs["on_discovery"](current.return_value)
+            return {"status": "passed", "models": [{"id": "new", "name": "New"}]}
+
+        with (
+            patch("agy_provider.onboarding.configured_binary_identity", return_value=("old",)) as current,
+            patch("agy_provider.onboarding.supports_read", return_value=True),
+            patch("agy_provider.onboarding.probe", side_effect=detect),
+        ):
+            self.assertTrue(service._read_supported())
+            report = await Onboarding._check(service)
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(service._known_models(), [{"id": "new", "name": "New"}])
+            self.assertEqual(service.efforts_by_model, {})
+            current.return_value = None
+            self.assertFalse(service._read_supported())
+            self.assertEqual(service.snapshot()["report"]["error_code"], "CLI_CHANGED")
+            self.assertEqual(service._known_models(), [])
+
+    async def test_provider_update_rejects_evidence_replaced_while_preparing_save(self):
+        await self.apply(effort="low")
+        provider_id = self.service.result["provider_id"]
+        self.service.report_identity = ("old",)
+        self.service.efforts_by_model["gemini-test"] = ["high"]
+
+        async def prepare_source(manager, **kwargs):
+            await ensure_provider_source(manager, **kwargs)
+            identities.return_value = ("new",)
+
+        with (
+            patch("agy_provider.onboarding.configured_binary_identity", return_value=("old",)) as identities,
+            patch("agy_provider.routing.configured_binary_identity", side_effect=identities),
+            patch("agy_provider.onboarding.ensure_provider_source", side_effect=prepare_source),
+        ):
+            response = await self.call("provider-update", {
+                "csrf": self.service.csrf, "provider_id": provider_id,
+                "model": "gemini-test", "effort": "high", "tools_mode": "chat",
+            })
+            self.assertEqual(response["status_code"], 200)
+            await self.service.job
+            self.assertEqual(self.service.action_error, "CLI_CHANGED")
+            self.assertEqual(self.service.snapshot()["efforts_by_model"], {})
+        self.assertEqual(self.manager.persisted[0]["custom_extra_body"]["agy_thought_level"], "low")
+
+    async def test_quota_diagnostic_checks_login_metadata_and_invalidates_without_querying(self):
+        from agy_provider import quota as quota_module
+
+        keyring = ("example", None, None, None, (1, 2, 3, 4, 5))
+        quota = self.service.quota
+        quota.key = keyring
+        quota.data = {"capability": "supported", "fetched_at": "2026-12-01T10:00:00Z", "groups": []}
+        changed = (*keyring[:-1], (1, 8, 3, 4, 5))
+        with (
+            patch.object(quota_module, "_environment", return_value=(changed, True)) as metadata,
+            patch.object(quota, "refresh", new_callable=AsyncMock) as refresh,
+            patch.object(quota_module, "capture", new_callable=AsyncMock) as capture,
+            patch.object(quota_module, "spawn", new_callable=AsyncMock) as spawn,
+        ):
+            diagnostic = self.service.snapshot("admin")["quota_diagnostic"]
+        metadata.assert_called_once_with()
+        refresh.assert_not_called()
+        capture.assert_not_called()
+        spawn.assert_not_called()
+        self.assertEqual(quota.key, changed)
+        self.assertEqual(diagnostic["capability"], "unknown")
+        self.assertIsNone(diagnostic["fetched_at"])
+        self.assertIsNone(diagnostic["groups_count"])
+        self.assertIsNone(diagnostic["error_code"])
+
+    async def test_check_aba_replacement_never_publishes_stale_passed_report(self):
+        service = self.service
+        service.report_identity = None
+        service.cached_models = []
+        service.efforts_by_model.clear()
+        current_identity = ("cli-a",)
+
+        async def detect(settings, **kwargs):
+            nonlocal current_identity
+            kwargs["on_discovery"](("cli-a",))
+            # 探测期间外部观测到切换为 B，随后又切回 A（A→B→A）
+            current_identity = ("cli-b",)
+            snap = service.snapshot("admin")
+            self.assertEqual(snap["report"]["error_code"], "CLI_CHANGED")
+            current_identity = ("cli-a",)
+            kwargs["progress"]({"stage": "models", "models": [{"id": "stale-a", "name": "Stale A"}]})
+            self.assertEqual(service.report["error_code"], "CLI_CHANGED")
+            return {
+                "status": "passed",
+                "stage": "done",
+                "models": [{"id": "stale-a", "name": "Stale A"}],
+                "selected_model": "stale-a",
+                "efforts": ["high"],
+            }
+
+        with (
+            patch(
+                "agy_provider.onboarding.configured_binary_identity",
+                side_effect=lambda _settings: current_identity,
+            ),
+            patch("agy_provider.onboarding.probe", side_effect=detect),
+        ):
+            report = await Onboarding._check(service)
+
+        self.assertEqual(report["status"], "blocked")
+        self.assertEqual(report["error_code"], "CLI_CHANGED")
+        self.assertIsNone(service.report_identity)
+        self.assertEqual(service._known_models(), [])
+        self.assertEqual(service.efforts_by_model, {})
+
+    async def test_save_provider_checks_cli_inside_source_and_enable_locks(self):
+        # 场景 1：等待 ensure_provider_source 锁期间 CLI 变化，不得落盘 provider_sources
+        self.manager.acm.default_conf["provider_sources"] = []
+        self.manager.provider_sources_config = []
+        self.manager.providers_config = []
+        self.manager.acm.default_conf["provider"] = []
+        self.manager.persisted = []
+        current_identity = ("cli-a",)
+        self.service.report_identity = current_identity
+
+        save_calls = 0
+        original_save = self.manager.acm.default_conf.save_config
+
+        def counted_save():
+            nonlocal save_calls
+            save_calls += 1
+            return original_save()
+
+        self.manager.acm.default_conf.save_config = counted_save
+
+        with patch(
+            "agy_provider.onboarding.configured_binary_identity",
+            side_effect=lambda _settings: current_identity,
+        ):
+            async with self.manager.resource_lock:
+                task = asyncio.create_task(
+                    self.service._save_provider(
+                        "gemini-test", "low", False, "chat", cli_identity=("cli-a",)
+                    )
+                )
+                await asyncio.sleep(0)
+                current_identity = ("cli-b",)
+            with self.assertRaises(AgyError) as caught:
+                await task
+            self.assertEqual(caught.exception.code, "CLI_CHANGED")
+        self.assertEqual(save_calls, 0)
+        self.assertEqual(self.manager.acm.default_conf["provider_sources"], [])
+
+        # 场景 2：等待 enable_provider 锁期间 CLI 变化，不得启用旧实例或触发 reload
+        disabled_row = {
+            "id": "agy_disabled",
+            "type": "agy_acp",
+            "provider_source_id": "agy_acp",
+            "model": "gemini-test",
+            "enable": False,
+            "custom_extra_body": {"agy_thought_level": "low", "agy_tools_mode": "chat"},
+            "modalities": ["text", "image"],
+        }
+        self.manager.acm.default_conf["provider_sources"] = [
+            {"id": "agy_acp", "type": "agy_acp", "provider_type": "chat_completion", "enable": True}
+        ]
+        self.manager.provider_sources_config = self.manager.acm.default_conf["provider_sources"]
+        self.manager.acm.default_conf["provider"] = [disabled_row]
+        self.manager.providers_config = self.manager.acm.default_conf["provider"]
+        current_identity = ("cli-a",)
+        self.service.report_identity = current_identity
+        reload_mock = AsyncMock(side_effect=self.manager.reload)
+        self.manager.reload = reload_mock
+
+        from agy_provider.routing import enable_provider as real_enable
+
+        with patch(
+            "agy_provider.onboarding.configured_binary_identity",
+            side_effect=lambda _settings: current_identity,
+        ):
+            # 确认 enable_provider 在等待 resource_lock 期间遇到 CLI 变更时，锁内首写前即拒绝落盘与 reload
+            await ensure_provider_source(self.manager)
+            save_calls_before = save_calls
+            async with self.manager.resource_lock:
+                enable_task = asyncio.create_task(
+                    real_enable(
+                        self.manager,
+                        "agy_disabled",
+                        expected=disabled_row.copy(),
+                        before_write=lambda: self.service._require_cli_identity(("cli-a",)),
+                    )
+                )
+                await asyncio.sleep(0)
+                current_identity = ("cli-b",)
+            with self.assertRaises(AgyError) as caught:
+                await enable_task
+            self.assertEqual(caught.exception.code, "CLI_CHANGED")
+        self.assertEqual(save_calls, save_calls_before)
+        self.assertFalse(disabled_row["enable"])
+        reload_mock.assert_not_awaited()
 
 
 if __name__ == "__main__":

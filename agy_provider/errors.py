@@ -16,6 +16,7 @@ class AgyError(RuntimeError):
         no_retry: bool = False,
         no_fallback: bool = False,
         stage: str = "",
+        permission_detail: str | None = None,
     ):
         self.code = code
         self.public_message = message
@@ -30,10 +31,27 @@ class AgyError(RuntimeError):
         )
         self.no_retry = bool(no_retry)
         self.no_fallback = bool(no_fallback)
+        self.permission_detail = permission_detail
         self.rpc_stage = stage if stage in {
             "initialize", "session/new", "session/set_config_option", "session/prompt", "rpc"
         } else "idle"
         super().__init__(f"AGY [{code}] {message}")
+
+
+PERMISSION_HINTS = {
+    "path_access_denied": "无法访问 CLI 路径，请用 AstrBot 的服务用户检查文件和父目录权限。",
+    "missing_execute_bits": "CLI 文件缺少执行权限位。确认文件为官方 CLI 后，按安装方式恢复所需执行权限。",
+    "missing_execute_bits_with_backup": (
+        "CLI 文件缺少执行权限位。同目录发现可执行的旧版备份，CLI 可能在自更新后丢失权限。"
+        "确认文件为官方 CLI 后，按安装方式恢复所需执行权限。"
+    ),
+    "execute_denied": "CLI 已有执行权限位，请用 AstrBot 的服务用户检查文件归属、目录权限、ACL 和挂载点是否为 noexec。",
+}
+
+AUTH_HINT = (
+    "AGY 认证检查未通过。若此前已登录，请先检查当前网络或代理能否连接 Google 认证域名，"
+    "再重新检测。首次登录或确认授权失效时，请用运行 AstrBot 的同一系统用户完成官方登录。"
+)
 
 
 _MESSAGES = {
@@ -48,12 +66,8 @@ _MESSAGES = {
     "PROXY_AUTH": "AGY 代理认证失败，请检查代理账号或代理服务配置。",
     "PROXY": "AGY 无法通过代理连接，请检查代理协议、地址与服务状态。",
     "NETWORK": "AGY 网络连接失败，请检查当前运行环境的网络、DNS 和代理。",
-    "TLS": "AGY TLS 验证失败，请检查证书链、系统时间与代理证书设置。",
-    "AUTH": (
-        "请用运行 AstrBot 的同一系统用户执行官方 agy 登录。"
-        "若普通 CLI 已登录而隔离 session/new 仍失败，请检查认证桥与官方认证后端；"
-        "不要复制其他用户凭据或关闭配置隔离。"
-    ),
+    "TLS": "AGY TLS 连接异常，请检查代理连通性、证书链与系统时间。",
+    "AUTH": AUTH_HINT + "若普通 CLI 可用但隔离会话检查仍失败，请检查认证桥与官方认证后端，并保留配置隔离。",
     "QUOTA": "AGY 账号额度不足，请检查官方 CLI 的额度状态。",
     "RATE_LIMIT": "AGY 请求受限，请稍后再试。",
     "TIMEOUT": "AGY 上游请求超时，请检查当前网络与 CLI 状态。",
@@ -116,9 +130,13 @@ def extract_retry_after(error: object) -> int | None:
     return None
 
 
-def remote_error(error: object, *, retry_notice: bool = False) -> AgyError:
+def remote_error(
+    error: object, *, retry_notice: bool = False, strict_auth: bool = False
+) -> AgyError:
     # Inspect transiently for classification; never propagate upstream text.
     # In particular, -32000 is the generic JSON-RPC server-error range, not AUTH.
+    # Quota needs stronger auth evidence because AUTH clears its cache and
+    # stops automatic retries until an environment change or manual refresh.
     retry_after = extract_retry_after(error)
     text = str(error).lower()
     # Relax bare EOF matching only inside bounded retry-notice diagnostics (and
@@ -138,10 +156,16 @@ def remote_error(error: object, *, retry_notice: bool = False) -> AgyError:
         ),
         (
             "PROXY_AUTH",
-            r"\b407\b|\bproxy[\s:_-]+(?:requires?[\s:_-]+)?"
+            r"""(?:\bhttp(?:/\d(?:\.\d)?)?|\bstatus(?:[\s_-]*code)?["']?)"""
+            r"""[\s:'"=]+407\b|^407$|\bproxy[\s:_-]+(?:requires?[\s:_-]+)?"""
             r"(?:authentication|authorization|auth|credentials?)\b|"
             r"\b(?:authentication|authorization|auth|credentials?)[\s:_-]+"
             r"(?:for[\s:_-]+|to[\s:_-]+)proxy\b|err_proxy_auth",
+        ),
+        (
+            "AUTH",
+            r"\b(?:invalid_grant|invalid_client|invalid_token)\b|"
+            r"\bhttp(?:/\d(?:\.\d)?)?\s+401\b",
         ),
         (
             "PROXY",
@@ -157,13 +181,15 @@ def remote_error(error: object, *, retry_notice: bool = False) -> AgyError:
         (
             "TLS",
             r"\b(?:tls|ssl)[\s:_-]+(?:(?:handshake|connection|verification|verify)"
-            r"[\s:_-]+)?(?:failed|failure|error|alert)\b|"
+            r"[\s:_-]+)?(?:failed|failure|error|alert|timeout|timed out)\b|"
             r"certificate[\s:_-]+(?:(?:verify|verification|validation)[\s:_-]+)?"
             r"(?:failed|failure|error|expired|invalid|untrusted)\b|"
             r"\bcert_(?:has_expired|untrusted|authority_invalid)|"
             r"self[\s_-]signed[\s_-]cert|"
             r"unable[\s_-]to[\s_-](?:verify|get[\s_-]issuer)[\s_-]+"
-            r"(?:the[\s_-]first[\s_-])?cert|err_(?:tls|ssl)_[a-z_]+",
+            r"(?:the[\s_-]first[\s_-])?cert|err_(?:tls|ssl)_[a-z_]+|"
+            r"\bunexpected[\s_-]+eof[\s_-]+while[\s_-]+reading\b|"
+            r"\bssl\s*:\s*eof occurred in violation of protocol\b",
         ),
         (
             "NETWORK",
@@ -172,12 +198,23 @@ def remote_error(error: object, *, retry_notice: bool = False) -> AgyError:
             r"connection.(?:refused|reset)|network.(?:unreachable|error)|"
             r"getaddrinfo[\s:_-]+(?:failed|failure|error)|"
             r"name.or.service.not.known|failed.to.fetch|fetch.failed|"
+            r"\b(?:etimedout|socket hang up|i/o timeout|no such host|"
+            r"connection timed out|connection closed by (?:peer|remote host))\b|"
             r"the stream was interrupted\. please continue|"
             + eof_pattern,
         ),
         (
             "AUTH",
-            r"authentication.required|unauth|not.logged.in|sign.in|login|credential|\b401\b",
+            r"\b(?:unauthenticated|unauthorized)\b|"
+            r"\b(?:authentication[\s:_-]+required|not[\s_-]+logged[\s_-]+in|"
+            r"sign[\s_-]+in[\s_-]+to[\s_-]+continue|"
+            r"invalid[\s_-]+credentials?|token[\s_-]+(?:has[\s_-]+)?expired)\b"
+        ),
+        ("TIMEOUT", r"\b(?:request timed out|context deadline exceeded)\b"),
+        (
+            "AUTH",
+            r"\bauthentication[\s:_-]+failed\b"
+            + ("" if strict_auth else r"|unauth|sign.in|login|credential|\b401\b"),
         ),
         ("QUOTA", r"quota[\s_-]+(?:exceeded|exhausted)|insufficient.credits|"
          r"resource.{0,32}exhausted.{0,16}\(quota\)|"

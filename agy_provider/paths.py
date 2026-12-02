@@ -35,27 +35,33 @@ def plugin_data_root(base: Path | None = None) -> Path:
     return base / "astrbot_plugin_antigravity_acp"
 
 
-def remove_tree_robust(path: Path) -> None:
+def remove_tree_robust(path: Path, *, strict: bool = False) -> None:
     """在线程中删除隔离目录；在 Windows 上对短暂的子进程句柄释放延迟做有界重试。"""
     target = windows_long_path(path)
     attempts = 6 if os.name == "nt" else 1
     for idx in range(attempts):
-        if not target.exists():
-            return
-        if idx < attempts - 1:
-            try:
-                shutil.rmtree(target)
-                return
-            except OSError:
-                time.sleep(0.03 * (idx + 1))
-        else:
+        if idx == attempts - 1 and not strict:
             shutil.rmtree(target, ignore_errors=True)
+            return
+        try:
+            shutil.rmtree(target)
+            return
+        except FileNotFoundError:
+            if not target.exists():
+                return
+            if idx == attempts - 1:
+                raise
+        except OSError:
+            if idx == attempts - 1:
+                raise
+        time.sleep(0.03 * (idx + 1))
 
 
 def cleanup_stale_dirs(
     root: Path,
     *,
     active_names: set[str] | frozenset[str] = frozenset(),
+    stop=None,
     min_age_seconds: float = 3600.0,
     now: float | None = None,
 ) -> int:
@@ -70,6 +76,8 @@ def cleanup_stale_dirs(
     except OSError:
         return 0
     for entry in entries:
+        if stop is not None and stop.is_set():
+            break
         try:
             if not entry.is_dir(follow_symlinks=False):
                 continue
@@ -77,13 +85,16 @@ def cleanup_stale_dirs(
             if name.startswith(("preflight-", "login-")):
                 if name not in active_names and current - entry.stat(follow_symlinks=False).st_mtime >= min_age_seconds:
                     shutil.rmtree(entry.path, ignore_errors=True)
-                    removed += 1
+                    if not os.path.lexists(entry.path):
+                        removed += 1
             elif _NAMESPACE_RE.fullmatch(name):
                 try:
                     sub_entries = list(os.scandir(entry.path))
                 except OSError:
                     continue
                 for sub in sub_entries:
+                    if stop is not None and stop.is_set():
+                        return removed
                     try:
                         if (
                             sub.is_dir(follow_symlinks=False)
@@ -92,7 +103,8 @@ def cleanup_stale_dirs(
                             and current - sub.stat(follow_symlinks=False).st_mtime >= min_age_seconds
                         ):
                             shutil.rmtree(sub.path, ignore_errors=True)
-                            removed += 1
+                            if not os.path.lexists(sub.path):
+                                removed += 1
                     except OSError:
                         continue
                 try:

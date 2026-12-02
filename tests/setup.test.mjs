@@ -1,9 +1,12 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
-import vm from "node:vm";
+import {readFileSync, readdirSync} from "node:fs";
+import {mountSetupPage} from "../views/setup/app.js";
 
-const source = readFileSync(new URL("../views/setup/app.js", import.meta.url), "utf8");
+const setupDir = new URL("../views/setup/", import.meta.url);
+const moduleNames = readdirSync(new URL("modules/", setupDir)).filter(name => name.endsWith(".js"));
+const scriptFiles = ["app.js", ...moduleNames.map(name => "modules/" + name)];
+const source = scriptFiles.map(path => readFileSync(new URL(path, setupDir), "utf8")).join("\n");
 const html = readFileSync(new URL("../views/setup/index.html", import.meta.url), "utf8");
 const base = () => ({
   csrf: "test-nonce", busy: false, operation: "", report: {
@@ -19,6 +22,8 @@ class Element {
     this.tag = tag; this.value = ""; this.dataset = {}; this.children = [];
     this.hidden = false; this.disabled = false; this.checked = false; this.textContent = "";
     this.open = false; this.className = ""; this.attributes = {};
+    this.listeners = new Map();
+    this.tabIndex = ["button", "input", "select", "textarea"].includes(tag) ? 0 : -1;
     this._classes = new Set();
     this.classList = {
       add: (...names) => names.forEach(n => this._classes.add(n)),
@@ -32,16 +37,29 @@ class Element {
     };
   }
   replaceChildren(...children) {
-    this.children = children;
+    for (const child of this.children) {
+      child.parent = child.parentElement = null;
+    }
+    this.children = [];
+    this.append(...children);
     if (this.tag === "select") this.value = children[0]?.value || "";
   }
   append(...children) {
-    this.children.push(...children.map(c => (typeof c === "string" || typeof c === "number")
-      ? {tag: "#text", textContent: String(c), children: [], attributes: {}}
-      : c));
+    for (const child of children) {
+      this.appendChild(typeof child === "string" || typeof child === "number"
+        ? {tag: "#text", textContent: String(child), children: [], attributes: {}}
+        : child);
+    }
   }
-  appendChild(child) {child.parent = this; this.children.push(child); return child;}
-  remove() {if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this);}
+  appendChild(child) {
+    child.parent = child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }
+  remove() {
+    if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this);
+    this.parent = this.parentElement = null;
+  }
   setAttribute(name, value) {
     this.attributes[name] = String(value);
     if (name === "class") {
@@ -51,9 +69,40 @@ class Element {
   }
   getAttribute(name) {return Object.hasOwn(this.attributes, name) ? this.attributes[name] : null;}
   removeAttribute(name) {delete this.attributes[name];}
-  addEventListener(name, callback) {this[name] = callback;}
-  focus() {this.focused = true;}
+  addEventListener(name, callback) {
+    if (!this.listeners.has(name)) this.listeners.set(name, new Set());
+    this.listeners.get(name).add(callback);
+  }
+  removeEventListener(name, callback) { this.listeners.get(name)?.delete(callback); }
+  listenerCount(name) { return this.listeners.get(name)?.size || 0; }
+  dispatch(name, event = {}) {
+    event.target ??= this;
+    event.currentTarget = this;
+    event.preventDefault ??= () => { event.defaultPrevented = true; };
+    const callbacks = [...(this.listeners.get(name) || [])];
+    if (this["on" + name]) callbacks.push(this["on" + name]);
+    const results = callbacks.map(callback => callback.call(this, event));
+    return results.length > 1 ? Promise.all(results) : results[0];
+  }
+  click(event) {return this.dispatch("click", event);}
+  mouseenter(event) {return this.dispatch("mouseenter", event);}
+  get mouseleave() {
+    return this.listenerCount("mouseleave") ? event => this.dispatch("mouseleave", event) : undefined;
+  }
+  focus() {
+    this.focused = true;
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+  querySelectorAll() {
+    return collectNodes(this).slice(1).filter(node => node.tabIndex >= 0);
+  }
+  closest(selector) {
+    if (selector !== "[hidden]") throw new Error("Unsupported selector");
+    return this.hidden ? this : this.parentElement?.closest(selector) ?? null;
+  }
   select() {this.selected = true;}
+  showModal() {this.open = true;}
+  close() {this.open = false;}
 }
 
 async function boot(initial = base(), hooks = {}) {
@@ -63,14 +112,21 @@ async function boot(initial = base(), hooks = {}) {
       if (/\bhidden\b/.test(`${pre} ${post}`)) el.hidden = true;
       return [id, el];
     }));
-  const handlers = {};
+  const page = new Element();
+  const host = new Element();
+  const handlers = {
+    visibilitychange: event => page.dispatch("visibilitychange", event),
+    keydown: event => page.dispatch("keydown", event),
+    pagehide: event => host.dispatch("pagehide", event),
+    pageshow: event => host.dispatch("pageshow", event),
+  };
   const requests = [];
   const getRequests = [];
   const bridge = {
-    ready: async () => ({}),
-    apiGet: async (endpoint) => {
+    ready: hooks.ready ?? (async () => ({})),
+    apiGet: async (endpoint, params) => {
       getRequests.push(endpoint);
-      if (hooks.apiGet) return hooks.apiGet(endpoint);
+      if (hooks.apiGet) return hooks.apiGet(endpoint, params);
       return initial;
     },
     apiPost: async (endpoint, body) => {
@@ -79,21 +135,26 @@ async function boot(initial = base(), hooks = {}) {
       return initial;
     },
   };
-  const context = vm.createContext({
-    window: {AstrBotPluginView: bridge, addEventListener: (name, cb) => {handlers[name] = cb;}},
+  const env = {
+    window: {
+      AstrBotPluginView: Object.hasOwn(hooks, "bridge") ? hooks.bridge : bridge, open: hooks.open, localStorage: hooks.localStorage,
+      addEventListener: host.addEventListener.bind(host), removeEventListener: host.removeEventListener.bind(host),
+    },
     document: {body: new Element("body"), execCommand: () => false, documentElement: new Element("html"), getElementById: id => {
       assert.ok(elements.has(id), `Missing element ${id}`);
       return elements.get(id);
-    }, createElement: tag => new Element(tag), createElementNS: (_ns, tag) => new Element(tag),
+    }, createElement: tag => Object.assign(new Element(tag), {ownerDocument: env.document}),
+    createElementNS: (_ns, tag) => Object.assign(new Element(tag), {ownerDocument: env.document}),
     createTextNode: text => ({tag: "#text", textContent: String(text), children: [], attributes: {}}),
     hidden: false,
-    addEventListener: (name, cb) => {handlers[name] = cb;}},
+    addEventListener: page.addEventListener.bind(page), removeEventListener: page.removeEventListener.bind(page)},
     Option: class {constructor(name, value) {this.text = name; this.value = value;}},
-    navigator: {clipboard: {writeText: async () => {throw new Error("iframe clipboard unavailable");}}},
-    setTimeout: () => 1, clearTimeout: () => {},
-  });
-  const api = await vm.runInContext(`(async () => {${source}\n; return {render, renderMonitor, renderQuota, renderDaily, refreshMonitor, refreshQuotaCache, refreshQuotaManual, loadDailyUsage, saveToolPolicy, parseBridgeError, isAuthDeniedError, formatPanelError, action, poll};})()`, context);
-  return {api, bridge, requests, getRequests, handlers, doc: context.document, get: id => elements.get(id)};
+    navigator: {clipboard: hooks.clipboard ?? {writeText: async () => {throw new Error("iframe clipboard unavailable");}}},
+    setTimeout: hooks.setTimeout ?? (() => 1), clearTimeout: hooks.clearTimeout ?? (() => {}),
+  };
+  for (const el of elements.values()) el.ownerDocument = env.document;
+  const api = await mountSetupPage(env);
+  return {api, bridge, requests, getRequests, handlers, doc: env.document, page, host, get: id => elements.get(id)};
 }
 
 test("theme toggle switches light and dark theme on documentElement", async () => {
@@ -143,6 +204,49 @@ test("configured path and wrapper failures get distinct labels", async () => {
     const ui = await boot(data);
     assert.equal(ui.get("check-badge").textContent, label);
     assert.equal(ui.get("apply").disabled, true);
+  }
+});
+
+test("a failed authentication check keeps login status neutral and suggests network troubleshooting", async () => {
+  const data = base();
+  data.report = {status: "blocked", stage: "session/new", error_code: "AUTH", cli_version: "1.5.21"};
+  data.hint = "若此前已登录，请先检查网络或代理能否连接 Google 认证域名。";
+  const ui = await boot(data);
+  assert.equal(ui.get("check-badge").textContent, "认证检查未通过");
+  assert.match(ui.get("check-hint").textContent, /Google 认证域名/);
+  assert.equal(ui.get("login-badge").textContent, "待验证");
+  assert.equal(ui.get("login-hint").textContent, "");
+  assert.equal(ui.get("login").disabled, false);
+  data.report.error_code = "TLS";
+  data.login = {...data.login, state: "failed", cli_login_completed: true, error_code: "TLS"};
+  ui.api.render(data);
+  assert.match(ui.get("check-badge").textContent, /TLS/);
+  assert.equal(ui.get("login-badge").textContent, "登录后检查未通过");
+  assert.match(ui.get("login-hint").textContent, /官方登录命令已完成.*TLS/);
+  data.login = {...data.login, cli_login_completed: false, error_code: "AUTH"};
+  ui.api.render(data);
+  assert.equal(ui.get("login-badge").textContent, "登录操作未完成");
+});
+
+test("CLI permission hints and diagnostic export use the allowlisted detail", async () => {
+  const data = base();
+  data.report = {
+    status: "blocked", stage: "discovery", error_code: "PERMISSION",
+    permission_detail: "missing_execute_bits_with_backup",
+    raw_error: "fake-secret /private/local/agy.123.old",
+  };
+  data.hint = "CLI 文件缺少执行权限位，可能在自更新后丢失权限。";
+  const ui = await boot(data);
+  assert.equal(ui.get("check-badge").textContent, "CLI 权限异常");
+  assert.match(ui.get("check-hint").textContent, /缺少执行权限位/);
+  assert.equal(ui.get("login").disabled, true);
+  let report = ui.api.buildDiagnosticReport();
+  assert.match(report, /CLI 权限: CLI 缺少执行权限位，同目录发现可执行的旧版备份/);
+  assert.doesNotMatch(report, /fake-secret|\/private\/local/);
+  for (const detail of [data.report.raw_error, "__proto__"]) {
+    ui.api.render({...data, report: {...data.report, permission_detail: detail}});
+    report = ui.api.buildDiagnosticReport();
+    assert.doesNotMatch(report, /CLI 权限:|fake-secret|\/private\/local|__proto__/);
   }
 });
 
@@ -245,11 +349,45 @@ test("model save sends selected tools_mode with chat default and create_only fla
   assert.equal(ui.requests[1].body.create_only, true);
 });
 
+test("a replaced CLI discards old catalog and effort options even with an open dialog", async () => {
+  const old = {...base(), cli_revision: 1, efforts_by_model: {"gemini-test": ["high"]}};
+  old.report.efforts = ["high"];
+  const ui = await boot(old);
+  ui.get("open-add-model").onclick();
+  ui.get("effort").value = "high";
+  ui.api.render({...old, cli_revision: 2, cached_models: [], efforts_by_model: {},
+    report: {status: "blocked", error_code: "CLI_CHANGED"}});
+  assert.equal(ui.get("modal-form").hidden, true);
+  assert.equal(ui.get("model").value, "");
+  assert.equal(ui.get("effort").value, "default");
+  assert.equal(ui.get("apply").disabled, true);
+
+  const fresh = {...base(), cli_revision: 3, efforts_by_model: {"gemini-test": ["low"]}};
+  fresh.report.efforts = ["low"];
+  ui.api.render(fresh);
+  assert.deepEqual(ui.get("effort").children.map(option => option.value), ["default", "low"]);
+});
+
+test("a replaced CLI drops the displayed quota and an older quota response", async () => {
+  const initial = {...base(), quota_diagnostic: {cli_revision: 1}};
+  const ui = await boot(initial);
+  const old = {schema_version: 1, cli_revision: 1, cli_version: "1.5.18", fetched_at: "2026-12-02T12:00:00Z", stale: false, groups: []};
+  ui.api.renderQuota(old);
+  assert.equal(ui.get("quota-badge").textContent, "已更新");
+  ui.api.render({...initial, quota_diagnostic: {cli_revision: 2, capability: "unknown", fetched_at: null, error_code: null}}, 1);
+  ui.api.renderQuota(old);
+  assert.equal(ui.get("quota-badge").textContent, "未查询");
+  assert.match(ui.api.buildDiagnosticReport(), /额度获取时间: 无成功查询记录/);
+  ui.api.dispose();
+});
+
 function collectNodes(root) {
   const nodes = [root];
   for (const child of root.children || []) nodes.push(...collectNodes(child));
   return nodes;
 }
+
+const TEST_INSTANCE_ID = "0123456789abcdef0123456789abcdef";
 
 function monitorPayload(latestContext) {
   return {
@@ -257,6 +395,7 @@ function monitorPayload(latestContext) {
     sampled_at: "2026-11-17T00:00:00+00:00",
     instances: [{
       provider_id: "agy-main",
+      instance_id: TEST_INSTANCE_ID,
       model: "gemini-test",
       enabled: true,
       tools_mode: "chat",
@@ -777,8 +916,7 @@ test("tool policy renders dynamic backend tools, hides switches for unverified/u
       {id: "custom_future_tool", source: "builtin", purpose: "未来实验工具", risk: "high", capability: "unverified", choices: ["deny", "allow_once"], policy: "deny", effective: false},
     ],
   };
-  const data = base();
-  data.tool_policy = initialPolicy;
+  const data = {...base(), csrf: "fresh-nonce", tool_policy: initialPolicy};
   const ui = await boot(data);
 
   // 切换到工具权限页签
@@ -816,7 +954,7 @@ test("tool policy renders dynamic backend tools, hides switches for unverified/u
   assert.equal(ui.get("tool-policy-dirty-badge").hidden, false);
   assert.equal(ui.get("tool-policy-save").disabled, false);
 
-  ui.api.render({...data, csrf: "fresh-nonce", tool_policy: initialPolicy});
+  ui.api.render({...data, tool_policy: initialPolicy});
   assert.equal(ui.get("tool-policy-dirty-badge").hidden, false);
   const refreshedReadBtns = collectNodes(
     collectNodes(ui.get("tool-policy-list")).find(r => r.className === "tool-row" && collectNodes(r).some(n => n.textContent === "read_file")),
@@ -886,7 +1024,7 @@ test("tool policy page stays concise without redundant per-row descriptions or d
   }
 });
 
-test("quota panel handles unqueried, loading, populated, null reset/fraction, stale, unsupported, and all 7 sanitized error codes", async () => {
+test("quota panel handles loading, data, stale snapshots, and sanitized diagnostic codes", async () => {
   const unqueried = {
     schema_version: 1, source: "official_cli", login_env: "env-a", cli_version: "1.5.17",
     capability: "supported", fetched_at: null, stale: false, groups: [], error: null,
@@ -963,11 +1101,16 @@ test("quota panel handles unqueried, loading, populated, null reset/fraction, st
   assert.equal(ui.get("quota-alert").textContent.includes("raw stderr secret"), false);
   assert.ok(collectNodes(ui.get("quota-body")).some(n => n.textContent === "Gemini 组"));
 
-  // 所有 7 个契约 error.code 均有固定脱敏文案（不回显原始 message）
+  // 额度错误按固定错误码显示脱敏文案。
   for (const [code, expected] of [
-    ["AUTH", /尚未登录|登录态/],
+    ["AUTH", /认证检查未通过.*Google 认证域名/],
+    ["NETWORK", /网络异常/],
+    ["TLS", /TLS 连接异常/],
+    ["PROXY", /无法通过代理连接/],
+    ["PROXY_AUTH", /代理认证失败/],
     ["TIMEOUT", /超时/],
     ["NOT_INSTALLED", /未检测到官方/],
+    ["PERMISSION", /检查权限/],
     ["UNSUPPORTED", /暂不支持/],
     ["QUOTA_FORMAT", /未能解析/],
     ["QUOTA_FAILED", /查询失败/],
@@ -1632,4 +1775,1569 @@ test("tool policy folds locked unsupported builtins into drawer only when group 
   assert.equal(collectNodes(drawers[0]).find(n => n.tag === "summary").textContent, "固定拒绝的内置工具（2 项）");
   const drawerRowIds = collectNodes(drawers[0]).filter(n => n.tag === "code").map(n => n.textContent);
   assert.deepEqual(drawerRowIds, ["write_file", "run_command"]);
+});
+
+test("heatmap fixes hover scale jitter, stabilizes footer layout, avoids month label overlap, and clears hover only on grid exit", async () => {
+  const css = readFileSync(new URL("../views/setup/style.css", import.meta.url), "utf8");
+  // 热力图格子悬浮禁止使用 transform: scale(...)，页脚采用纵向固定布局防高度跳变抽动
+  const hmHoverMatch = css.match(/\.hm-cell:hover\s*\{([^}]*)\}/);
+  assert.ok(hmHoverMatch);
+  assert.doesNotMatch(hmHoverMatch[1], /transform\s*:\s*scale/);
+  assert.match(css, /\.heatmap-footer\s*\{[^}]*flex-direction:\s*column/);
+  assert.match(css, /\.heatmap-detail\s*\{[^}]*min-height:/);
+
+  // 2026-10-30（周五）至 2026-11-28：第 0 列仅含 10 月末 2 天且第 1 列即进入 11 月，不应把 10月 与 11月 叠在相邻两列
+  const ui = await boot(base(), {
+    apiGet: async (ep) => {
+      if (ep === "monitor/daily/30") {
+        return {
+          schema_version: 1,
+          timezone: "host_local",
+          range: {days: 30, start: "2026-10-30", end: "2026-11-28"},
+          models: ["gemini-4-hydrogen"],
+          days: [
+            {date: "2026-11-27", requests: 10, success: 9, failed: 1, input_tokens: 1000, cached_tokens: 400, output_tokens: 200, total_tokens: 1200, usage_unknown_turns: 0, by_model: {}},
+          ],
+        };
+      }
+      return base();
+    },
+  });
+  await ui.api.loadDailyUsage(30);
+
+  const monthLabels = collectNodes(ui.get("daily-heatmap"))
+    .filter(n => n.className === "heatmap-month-label")
+    .map(n => n.textContent)
+    .filter(Boolean);
+  assert.deepEqual(monthLabels, ["11月"]);
+
+  // 鼠标悬停到无记录日期，再到另一个日期，中间经过格子间隙时不依赖单格 mouseleave 闪烁；仅离开整个网格才恢复选中日期
+  const grid = collectNodes(ui.get("daily-heatmap")).find(n => n.className === "heatmap-grid");
+  const cells = collectNodes(grid).filter(n => n.className === "hm-cell");
+  const cellEmpty = cells.find(c => c.dataset.date === "2026-11-20");
+  assert.equal(cellEmpty.mouseleave, undefined);
+  cellEmpty.mouseenter();
+  assert.equal(ui.get("daily-detail").textContent, "2026-11-20：无记录");
+  grid.mouseleave();
+  assert.match(ui.get("daily-detail").textContent, /^2026-11-27：10 次请求/);
+});
+
+test("collapsible turn history card defaults collapsed, fetches monitor/turns on expand, filters/paginates, and exposes sanitized per-turn metrics", async () => {
+  const turns25 = Array.from({length: 25}, (_, idx) => ({
+    recorded_at: `2026-11-28T10:${String(59 - idx).padStart(2, "0")}:00+00:00`,
+    model: "gemini-4-hydrogen",
+    negotiated_model: idx === 0 ? "gemini-4-hydrogen" : null,
+    mode: "tools",
+    status: idx === 1 ? "error" : idx === 2 ? "short_circuited" : "ok",
+    error_code: idx === 1 ? "TIMEOUT" : idx === 2 ? "RATE_LIMIT" : null,
+    usage_status: idx === 1 ? "unavailable" : idx === 2 ? "not_sent" : idx === 3 ? "reported" : "reported",
+    elapsed_ms: idx === 1 ? 30500 : 1200 + idx * 100,
+    input_other: idx === 1 ? null : idx === 2 ? 0 : 1000 + idx,
+    input_cached: idx === 1 ? null : idx === 2 ? 0 : idx === 3 ? null : 4000,
+    output: idx === 1 ? null : idx === 2 ? 0 : 250 + idx,
+    cache_fields_present: {cachedReadTokens: idx !== 3 && idx !== 1, cachedWriteTokens: false},
+    reused: idx % 2 === 0,
+    rebuild_reasons: idx % 2 === 0 ? [] : ["history_host_trim"],
+    prompt_bytes: 2048,
+    replay_bytes: idx % 2 === 0 ? 0 : 1024,
+    omitted_messages: idx === 0 ? 2 : 0,
+    body_bytes: 512,
+    thought_bytes: 128,
+    context_used: 12000,
+    context_window_size: 200000,
+    historical: idx >= 20,
+    turn_id: `abcdef012345${String(idx).padStart(4, "0")}`,
+    content_429_candidate: {system_hash8: "a1b2c3d4", system_bytes: 2048, has_output: false, attempt: 1},
+  }));
+
+  const mon = monitorPayload(null);
+  mon.schema_version = 2;
+  mon.instances[0].model = "gemini-4-hydrogen";
+  mon.instances[0].summary.total_turns = 25;
+  mon.instances[0].recent_turns = turns25.slice(0, 20);
+
+  let failTurnsEndpoint = false;
+  const ui = await boot(base(), {
+    apiGet: async (ep) => {
+      if (ep === "monitor/status") return mon;
+      if (ep === "monitor/turns") {
+        if (failTurnsEndpoint) throw new Error("[AGY:INTERNAL] 暂时不可用");
+        return {
+          schema_version: 1,
+          sampled_at: "2026-11-28T11:00:00+00:00",
+          window: {hours: 24, max_turns_per_instance: 100},
+          instances: [{
+            provider_id: "agy-main",
+            model: "gemini-4-hydrogen",
+            enabled: true,
+            effective_mode: "tools",
+            runtime_state: "active",
+            history_storage: "available",
+            total_turns: 25,
+            turns: turns25,
+          }],
+        };
+      }
+      return base();
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  // 默认折叠且不主动发 monitor/turns 请求，但徽标和摘要预览直接展示
+  assert.equal(ui.get("turn-history-panel").hidden, true);
+  assert.equal(ui.get("turn-history-toggle").getAttribute("aria-expanded"), "false");
+  assert.equal(ui.getRequests.includes("monitor/turns"), false);
+  assert.equal(ui.get("turn-history-badge").textContent, "25 条");
+  assert.match(ui.get("turn-history-preview").textContent, /最新 1\.20 s · 成功 · 缓存命中 80\.0%/);
+
+  // 点击展开：拉取 monitor/turns（展示 25 条，第 1 页 20 条，支持翻页与详情展开）
+  ui.get("turn-history-toggle").onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.get("turn-history-panel").hidden, false);
+  assert.equal(ui.get("turn-history-toggle").getAttribute("aria-expanded"), "true");
+  assert.equal(ui.getRequests.filter(e => e === "monitor/turns").length, 1);
+  assert.equal(ui.get("turn-history-range-info").textContent, "第 1–20 / 25 条");
+
+  const bodyTexts = collectNodes(ui.get("turn-history-body")).map(n => n.textContent).filter(Boolean);
+  assert.ok(bodyTexts.includes("1.20 s"));
+  assert.ok(bodyTexts.includes("30.5 s"));
+  assert.ok(bodyTexts.includes("4,000"));
+  assert.ok(bodyTexts.includes("命中 80.0%"));
+  assert.ok(bodyTexts.includes("未报告")); // idx=3 缺缓存读取字段
+  assert.ok(bodyTexts.includes("未知"));   // idx=1 usage unavailable
+  assert.ok(bodyTexts.includes("失败 · 请求超时"));
+  assert.ok(bodyTexts.includes("重建 · 宿主裁剪历史"));
+  // 绝不泄露内部 hash 或原始 turn_id
+  assert.equal(bodyTexts.some(t => t.includes("a1b2c3d4") || t.includes("abcdef012345")), false);
+
+  // 展开首行详情，核验总计 Token 与发送/历史重放字节
+  const firstDetailBtn = collectNodes(ui.get("turn-history-body"))
+    .find(n => n.tag === "button" && n.classList.contains("turn-detail-btn"));
+  firstDetailBtn.click();
+  const detailTexts = collectNodes(ui.get("turn-history-body"))
+    .filter(n => n.className === "turn-detail-row")
+    .flatMap(r => collectNodes(r).map(n => n.textContent).filter(Boolean));
+  assert.ok(detailTexts.includes("5,000")); // 1000 + 4000
+  assert.ok(detailTexts.includes("5,250")); // 1000 + 4000 + 250
+  assert.ok(detailTexts.some(t => t.includes("裁剪 2 条")));
+
+  // 翻到第 2 页看到第 21-25 条（含重启前 historical 标记）
+  ui.get("turn-history-next").onclick();
+  assert.equal(ui.get("turn-history-range-info").textContent, "第 21–25 / 25 条");
+  const page2Texts = collectNodes(ui.get("turn-history-body")).map(n => n.textContent).filter(Boolean);
+  assert.ok(page2Texts.includes("重启前"));
+
+  // 状态筛选：仅看异常（idx=1 error + idx=2 short_circuited = 2 条）
+  ui.get("turn-history-status-abnormal").onclick();
+  assert.equal(ui.get("turn-history-range-info").textContent, "第 1–2 / 2 条");
+
+  // 切回全部，模拟 monitor/turns 拉取失败时保留降级提示与已有快照
+  ui.get("turn-history-status-all").onclick();
+  failTurnsEndpoint = true;
+  await ui.api.loadTurnHistory();
+  assert.equal(ui.get("turn-history-alert").hidden, false);
+  assert.match(ui.get("turn-history-alert").children[0].textContent, /回退展示/);
+
+  // 再次点击收起面板
+  ui.get("turn-history-toggle").onclick();
+  assert.equal(ui.get("turn-history-panel").hidden, true);
+  assert.equal(ui.get("turn-history-toggle").getAttribute("aria-expanded"), "false");
+});
+
+test("heatmap color scale goes from light green to dark green across light and dark themes with matching legend and accessible contrast", async () => {
+  const css = readFileSync(new URL("../views/setup/style.css", import.meta.url), "utf8");
+  const parseHex = (hex) => {
+    const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex.trim());
+    assert.ok(m, `Expected 6-digit hex color, got ${hex}`);
+    return [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)];
+  };
+  const relLum = ([r, g, b]) => {
+    const lin = c => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  };
+  const contrastRatio = (c1, c2) => {
+    const l1 = relLum(c1), l2 = relLum(c2);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  // 提取全部 5 处主题块中的 --hm-l1..--hm-l4 定义（浅色 2 处 + 深色 3 处）
+  const scales = [...css.matchAll(/--hm-l1:\s*(#[0-9a-f]{6});\s*--hm-l2:\s*(#[0-9a-f]{6});\s*--hm-l3:\s*(#[0-9a-f]{6});\s*--hm-l4:\s*(#[0-9a-f]{6});/gi)];
+  assert.equal(scales.length, 5, "Expected 2 light and 3 dark heatmap scale blocks");
+
+  const darkSurface = parseHex("#1f1f1f");
+  scales.forEach((match, idx) => {
+    const rgbList = [match[1], match[2], match[3], match[4]].map(parseHex);
+    const lums = rgbList.map(relLum);
+    // 每档均为绿色系，且少→多亮度严格递减（浅绿→深绿）
+    for (const [r, g, b] of rgbList) {
+      assert.ok(g > r && g > b, `Theme block #${idx} color must be green-dominant`);
+    }
+    assert.ok(
+      lums[0] > lums[1] && lums[1] > lums[2] && lums[2] > lums[3],
+      `Theme block #${idx} must go from light green to dark green, got ${match.slice(1).join(" -> ")}`,
+    );
+    // 深色主题块（idx 1, 2, 4）最深档在 #1f1f1f 深色卡片底上仍满足非文本 ≥ 3:1 对比度
+    if ([1, 2, 4].includes(idx)) {
+      assert.ok(
+        contrastRatio(rgbList[3], darkSurface) >= 3.0,
+        `Dark theme block #${idx} level 4 contrast too low: ${contrastRatio(rgbList[3], darkSurface).toFixed(2)}`,
+      );
+    }
+  });
+
+  // 格子与图例均映射到相同的 --hm-l1..--hm-l4 变量，且图例渲染严格按 少 -> 1..4 -> 多
+  for (const level of ["1", "2", "3", "4"]) {
+    assert.match(css, new RegExp(`\\.hm-cell\\[data-level="${level}"\\]\\s*\\{[^}]*background:\\s*var\\(--hm-l${level}\\)`));
+    assert.match(css, new RegExp(`\\.hm-swatch\\[data-level="${level}"\\]\\s*\\{[^}]*background:\\s*var\\(--hm-l${level}\\)`));
+  }
+
+  const ui = await boot(base(), {
+    apiGet: async (ep) => ep.startsWith("monitor/daily/")
+      ? {
+        schema_version: 1, timezone: "host_local",
+        range: {days: 90, start: "2026-11-23", end: "2026-11-26"},
+        models: ["gemini-test"],
+        days: [
+          {date: "2026-11-23", requests: 1, success: 1, failed: 0, input_tokens: 10, cached_tokens: 0, output_tokens: 5, total_tokens: 15, usage_unknown_turns: 0, by_model: {}},
+          {date: "2026-11-24", requests: 4, success: 4, failed: 0, input_tokens: 40, cached_tokens: 0, output_tokens: 20, total_tokens: 60, usage_unknown_turns: 0, by_model: {}},
+          {date: "2026-11-25", requests: 8, success: 8, failed: 0, input_tokens: 80, cached_tokens: 0, output_tokens: 40, total_tokens: 120, usage_unknown_turns: 0, by_model: {}},
+          {date: "2026-11-26", requests: 20, success: 20, failed: 0, input_tokens: 200, cached_tokens: 0, output_tokens: 100, total_tokens: 300, usage_unknown_turns: 0, by_model: {}},
+        ],
+      }
+      : base(),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  const legendItems = ui.get("daily-legend").children;
+  const scaleItem = legendItems[legendItems.length - 1];
+  const scaleChildren = scaleItem.children;
+  assert.equal(scaleChildren[0].textContent, "少");
+  assert.deepEqual(
+    scaleChildren.filter(n => n.className === "hm-swatch").map(n => n.dataset.level),
+    ["1", "2", "3", "4"],
+  );
+  assert.equal(scaleChildren[scaleChildren.length - 1].textContent, "多");
+
+  const cells = collectNodes(ui.get("daily-heatmap")).filter(n => n.className === "hm-cell");
+  const levels = cells.map(c => Number(c.dataset.level));
+  assert.deepEqual(levels, [1, 2, 3, 4]);
+});
+
+test("copy diagnostic report reuses sanitized state without extra requests, marks unknowns honestly, redacts sensitive tokens, and degrades cleanly when clipboard fails", async () => {
+  const secretToken = "ya29." + "SECRET_TOKEN_SAMPLE_1234567890";
+  const secretProxy = "http://ops" + ":Pass123@" + "10.0.0.9:7890";
+  const secretEmail = "private.user" + "@corp.internal";
+  const data = {
+    ...base(),
+    environment: {
+      plugin_version: "0.9.4",
+      host_version: "4.29.4",
+      system: "Linux",
+      python: "3.12.3",
+      container: true,
+      install_url: "https://example.test/install",
+    },
+    report: {
+      status: "passed",
+      stage: "complete",
+      cli_version: "1.5.18",
+      model_count: 2,
+      proxy_mode: "custom",
+      auth_bridge: true,
+      customizations_mode: "minimal",
+      minimal_tools_status: "flag_available_unverified",
+      tool_bridge_transport: "unix_socket",
+      process_supervision: "posix_process_group",
+      verified_read: true,
+      advertised_capabilities: {mcpCapabilities: {http: false, sse: true}, promptCapabilities: {image: true, audio: false}},
+      models: [{id: "gemini-test", name: "Gemini Test"}],
+      efforts: ["low", "high"],
+    },
+    global_effort: "medium",
+    global_enable_tools: true,
+    global_enable_images: true,
+    tool_policy: {
+      enable_tools: true,
+      reload_required: true,
+      tools: [
+        {id: "read_file", source: "builtin", purpose: "读文件", risk: "high", capability: "supported", choices: ["deny", "allow_once"], policy: "allow_once", effective: false, reload_required: true},
+        {id: "search_web", source: "builtin", purpose: "搜索", risk: "network", capability: "experimental", choices: ["deny", "allow"], policy: "deny", effective: false, reload_required: false},
+      ],
+    },
+    providers: [
+      {id: "agy_setup_ok", model: "gemini-3.8-flash-low", thought_level: "default", tools_mode: "chat", enabled: true, is_default: true, config_drifted: false, runtime_active: true},
+      {id: secretEmail, model: secretProxy, thought_level: "high", tools_mode: "tools", enabled: false, is_default: false, config_drifted: true, config_errors: ["INVALID_TOOLS_MODE"], runtime_active: false},
+    ],
+    routing: {
+      configured_primary_id: "agy_setup_ok",
+      resolved_primary_id: "agy_setup_ok",
+      resolution_reason: "configured_primary",
+      last_observed_provider_id: "agy_setup_ok",
+      last_observed_at: "2026-12-01T10:00:00+00:00",
+      explicit_fallback_ids: ["backup-1"],
+      invalid_fallback_ids: ["backup-1"],
+      non_default_profile_overrides: 1,
+    },
+    quota_diagnostic: {
+      capability: "supported",
+      cli_version: "1.5.18",
+      fetched_at: "2026-12-01T10:05:00+00:00",
+      stale: false,
+      groups_count: 2,
+      error_code: null,
+    },
+  };
+  const mon = {
+    schema_version: 2,
+    sampled_at: "2026-12-01T10:06:00+00:00",
+    routing: data.routing,
+    failure_retention: {storage_state: "available"},
+    failure_events: [
+      {
+        recorded_at: "2026-12-01T09:50:00+00:00",
+        provider_tag: "abcdef0123456789abcdef0123456789",
+        turn_id: "0123456789abcdef",
+        status: "error",
+        error_code: "TIMEOUT",
+        mode: "tools",
+        elapsed_ms: 30120,
+        attempt: 1,
+        stop_reason: "error",
+        fallback_allowed: false,
+        fallback_reason: "tool_handoff",
+        tool_handed_off: true,
+        permission_denial_count: 2,
+      },
+    ],
+    instances: [
+      {
+        provider_id: "agy_setup_ok",
+        provider_tag: "abcdef0123456789abcdef0123456789",
+        model: "gemini-3.8-flash-low",
+        enabled: true,
+        tools_mode: "chat",
+        effective_mode: "chat",
+        tools_enabled: false,
+        runtime_state: "active",
+        history_storage: "available",
+        pool: {active_sessions: 1, max_sessions: 8, live_processes: 1, active_tool_turns: 0},
+        summary: {
+          total_turns: 6, request_sent_turns: 5, success_turns: 4, failed_turns: 2,
+          reuse_rate: 0.8, cache_token_ratio: 0.5, unavailable_usage_turns: 1,
+          reported_usage_turns: 4, missing_cache_field_turns: 0,
+          total_input_other: 1000, total_input_cached: 1000, total_output: 500,
+          rebuild_reasons: [["cold_start", 1], ["history_host_trim", 1]],
+        },
+        recent_turns: [
+          {
+            recorded_at: "2026-12-01T10:04:00+00:00",
+            turn_id: "fedcba9876543210",
+            model: "gemini-test",
+            mode: "chat",
+            status: "error",
+            error_code: "RATE_LIMIT",
+            elapsed_ms: 1450,
+            stop_reason: "error",
+            fallback_allowed: false,
+            fallback_reason: "visible_prefix",
+            tool_handed_off: false,
+            rebuild_reasons: ["cold_start"],
+            content_429_candidate: {system_hash8: "a1b2c3d4"},
+          },
+        ],
+      },
+    ],
+  };
+  const quotaPayload = {
+    schema_version: 1,
+    source: "official_cli",
+    login_env: "secret-login-env-fingerprint",
+    cli_version: "1.5.18",
+    capability: "supported",
+    fetched_at: "2026-12-01T10:05:00+00:00",
+    stale: true,
+    groups: [{name: "Gemini", buckets: []}],
+    error: {code: "TIMEOUT", message: `RAW_STDERR_${secretToken}`},
+  };
+
+  const ui = await boot(data, {
+    apiGet: async (ep) => {
+      if (ep === "monitor/status") return mon;
+      if (ep === "monitor/quota") return quotaPayload;
+      if (ep.startsWith("monitor/daily/")) return {schema_version: 1, range: {days: 90, start: "2026-11-26", end: "2026-11-26"}, models: [], days: []};
+      return data;
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  // 切到环境与认证页后，仍保留只读额度诊断摘要；且点击复制不发任何新请求
+  ui.get("tab-btn-setup").onclick();
+  assert.equal(ui.get("copy-diagnostics").disabled, false);
+  const reqBefore = ui.requests.length;
+  const getBefore = ui.getRequests.length;
+
+  let copiedBuffer = "";
+  const origAppend = ui.doc.body.appendChild.bind(ui.doc.body);
+  ui.doc.body.appendChild = (node) => {
+    if (node.tag === "textarea") copiedBuffer = node.value;
+    return origAppend(node);
+  };
+  ui.doc.execCommand = (name) => name === "copy";
+
+  await ui.get("copy-diagnostics").onclick();
+  assert.equal(ui.requests.length, reqBefore);
+  assert.equal(ui.getRequests.length, getBefore);
+  assert.equal(ui.get("copy-status").textContent, "已复制");
+  assert.equal(ui.get("diag-report-fallback").hidden, true);
+  assert.equal(ui.get("diag-report-fallback").value, "");
+
+  // 核对报告包含关键诊断信息且严格脱敏
+  assert.match(copiedBuffer, /插件版本: 0\.9\.4/);
+  assert.match(copiedBuffer, /AstrBot 版本: 4\.29\.4/);
+  assert.match(copiedBuffer, /AGY CLI 版本（自检）: 1\.5\.18/);
+  assert.match(copiedBuffer, /运行平台: Linux · Python 3\.12\.3 · 容器=是/);
+  assert.match(copiedBuffer, /代理模式: custom · 认证桥接: 开启/);
+  assert.match(copiedBuffer, /read_file=allow_once/);
+  assert.match(copiedBuffer, /配置主模型: 实例 #1\n实际解析主模型: 实例 #1 \(reason=configured_primary\)/);
+  assert.match(copiedBuffer, /显式备用模型: 实例 #3/);
+  assert.match(copiedBuffer, /无效备用模型: 实例 #3/);
+  assert.match(copiedBuffer, /最近服务观测（插件历史）: 实例 #1 @/);
+  assert.match(copiedBuffer, /- 实例 #1 \| model=gemini-3\.8-flash-low \| mode=chat \| runtime=active/);
+  assert.match(copiedBuffer, /复用率=80\.0%/);
+  assert.match(copiedBuffer, /会话重建原因: cold_start×1, history_host_trim×1/);
+  assert.match(copiedBuffer, /code=RATE_LIMIT \| elapsed=1450ms .*fallback=禁止\(visible_prefix\)/);
+  assert.match(copiedBuffer, /实例 #1 \| status=error \| code=TIMEOUT \| mode=tools \| elapsed=30120ms .*fallback=禁止\(tool_handoff\)/);
+  assert.match(copiedBuffer, /\[额度查询诊断（已加载快照）\][\s\S]*错误码: TIMEOUT/);
+  assert.match(copiedBuffer, /\[已脱敏\]/);
+  for (const forbidden of [
+    secretToken, secretProxy, secretEmail, "secret-login-env-fingerprint", "agy_setup_ok", "backup-1",
+    "RAW_STDERR_", "abcdef0123456789abcdef0123456789", "0123456789abcdef", "fedcba9876543210", "a1b2c3d4",
+  ]) {
+    assert.equal(copiedBuffer.includes(forbidden), false, `Diagnostic report leaked ${forbidden}`);
+  }
+
+  // 复制失败时自动展开只读降级文本框并选中，且不发起任何请求
+  ui.doc.execCommand = () => false;
+  await ui.get("copy-diagnostics").onclick();
+  assert.equal(ui.requests.length, reqBefore);
+  assert.equal(ui.getRequests.length, getBefore);
+  assert.equal(ui.get("diag-report-fallback").hidden, false);
+  assert.equal(ui.get("diag-report-fallback").selected, true);
+  assert.match(ui.get("diag-report-fallback").value, /Antigravity ACP 脱敏诊断报告/);
+  assert.match(ui.get("copy-status").textContent, /Ctrl\+C/);
+
+  // 退出页面时清空并隐藏降级文本框
+  ui.handlers.pagehide();
+  assert.equal(ui.get("diag-report-fallback").hidden, true);
+  assert.equal(ui.get("diag-report-fallback").value, "");
+
+  // 环境受阻且监控尚未加载时按钮仍可用，未知项如实标记「未知」
+  const blockedData = {
+    ...base(),
+    environment: {plugin_version: "0.9.4", host_version: null, system: "Windows", python: "3.11.9", container: false},
+    report: {status: "blocked", stage: "discovery", error_code: "NOT_INSTALLED"},
+    quota_diagnostic: null,
+  };
+  const blockedUi = await boot(blockedData, {
+    apiGet: async (ep) => {
+      if (ep === "setup/status") return blockedData;
+      throw new Error("unavailable");
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(blockedUi.get("copy-diagnostics").disabled, false);
+  const blockedReport = blockedUi.api.buildDiagnosticReport();
+  assert.match(blockedReport, /AstrBot 版本: 未知/);
+  assert.match(blockedReport, /AGY CLI 版本（自检）: 未知/);
+  assert.match(blockedReport, /自检状态: 未通过 · 阶段: discovery \(查找 CLI\)/);
+  assert.match(blockedReport, /错误码: NOT_INSTALLED/);
+  assert.match(blockedReport, /运行监控快照: 未知（尚未加载）/);
+  assert.match(blockedReport, /额度诊断: 未知/);
+});
+
+test("diagnostic export accepts only known fields and keeps unknown evidence distinct from false or zero", async () => {
+  const [ip, ip6, port, qq, group, windows, linux, customId, fakeCode] = [
+    "192.0.2.172", "2001:db8::42", "45872", "928374615", "847362519", "D:/private/sign-in",
+    "/unlisted-volume/team/auth", "custom-private-provider", "UNRECOGNIZED_PRIVATE_CODE",
+  ];
+  const setup = {
+    ...base(),
+    environment: {plugin_version: ip, host_version: qq, python: ip6, system: windows},
+    report: {
+      status: "pending", stage: linux, cli_version: port, proxy_mode: ip6, error_message: group,
+      advertised_capabilities: {mcpCapabilities: {http: false, sse: "true"}, promptCapabilities: {image: true}},
+    },
+    global_effort: "constructor", action_error: fakeCode,
+    providers: [
+      {id: customId, model: `gemini-4-pro-${port}`, config_errors: [fakeCode]},
+      {id: qq, model: ip}, {id: group, model: windows}, {id: linux, model: ip6},
+    ],
+    routing: {configured_primary_id: customId, resolved_primary_id: customId, resolution_reason: "constructor",
+      primary_exists: true, explicit_fallback_ids: [group, qq]},
+    tool_policy: {tools: [
+      {id: group, source: "builtin", choices: ["deny", "allow"], policy: "allow"},
+      {id: "read_file", source: "builtin", capability: linux, policy: ip},
+    ]},
+    quota_diagnostic: {fetched_at: null, capability: "unknown", stale: false, groups_count: 0, error_code: null},
+  };
+  const ui = await boot(setup);
+  ui.api.renderMonitor({schema_version: 2, sampled_at: "2026-02-30T14:00:00Z",
+    failure_retention: {storage_state: "unavailable"},
+    instances: [{provider_id: customId, model: `${linux}/gemini-4-pro`, runtime_state: ip,
+      summary: {total_turns: -1, reuse_rate: 2, rebuild_reasons: [[group, -1]]},
+      recent_turns: [{status: "error", error_code: fakeCode, stop_reason: port, fallback_reason: windows,
+        elapsed_ms: 0, tool_handed_off: false, historical: "false"}]}],
+  });
+  const report = ui.api.buildDiagnosticReport();
+  for (const value of [ip, ip6, port, qq, group, windows, linux, customId, fakeCode, "constructor", "2026-02-30"]) {
+    assert.ok(!report.includes(value), `unvalidated value in diagnostic export: ${value}`);
+  }
+  assert.match(report, /错误码: 未执行 · 退出码=未知 · 最近操作错误=未知/);
+  assert.match(report, /MCP\(http=false, sse=未知\) · 模态\(img=true, audio=未知\)/);
+  assert.match(ui.get("env-diag-list").children.at(-1).children[1].textContent, /sse=未知.*audio=未知/);
+  assert.match(report, /显式备用模型: 实例 #3, 实例 #2/);
+  assert.match(report, /总轮次=未知.*复用率=未知/);
+  assert.match(report, /status=error \| code=未知 \| elapsed=0ms \| stop=未知 \| fallback=未知 \| tool_handoff=否/);
+  assert.doesNotMatch(report, /historical/);
+  assert.match(report, /存储状态: unavailable\n- 未知/);
+  assert.match(report, /额度获取时间: 无成功查询记录 · 快照标记过期=未知 · 额度组数=未知\n错误码: 未知/);
+  for (const [status, error] of [["checking", "检测中"], ["blocked", "未知"], ["passed", "无"], [undefined, "未知"]]) {
+    ui.api.render({...setup, providers: undefined, report: {status, exit_code: 0}, quota_diagnostic: null});
+    const updated = ui.api.buildDiagnosticReport();
+    assert.ok(updated.includes(`错误码: ${error} · 退出码=0`));
+    assert.ok(updated.includes("已配置实例: 未知"));
+  }
+});
+
+test("diagnostic routing keeps current config while using the newest historical service observation", async () => {
+  const old = "old-provider";
+  const current = "新".repeat(257);
+  const currentShort = "新".repeat(256);
+  const at = "2026-12-01T10:02:00";
+  const route = (id, observed, last_observed_at) => ({configured_primary_id: id, resolved_primary_id: id,
+    resolution_reason: "configured_primary", explicit_fallback_ids: [], last_observed_provider_id: observed, last_observed_at});
+  const setup = {...base(), providers: [{id: current, model: "models/gemini-2.5-pro"}], routing: route(current, currentShort, `${at}.123456+00:00`)};
+  const ui = await boot(setup);
+  const snapshot = {schema_version: 2, sampled_at: `${at}Z`, instances: [{provider_id: currentShort, model: "models/gemini-2.5-pro"}]};
+  ui.api.renderMonitor({...snapshot, routing: route(old, old, `${at}.123455Z`)});
+  const summary = () => ui.get("routing-summary").children.map(row => row.children[1].textContent);
+  assert.equal(summary()[0], current);
+  assert.equal(summary()[2], currentShort);
+  let report = ui.api.buildDiagnosticReport();
+  assert.match(report, /配置主模型: 实例 #1\n实际解析主模型: 实例 #1/);
+  assert.match(report, /最近服务观测（插件历史）: 实例 #1 @ 2026-12-01T10:02:00\.123456Z/);
+  assert.match(report, /\[运行监控（近 24 小时）\][\s\S]*- 实例 #1 \| model=models\/gemini-2\.5-pro/);
+
+  ui.api.renderMonitor({...snapshot, routing: route(old, old, `${at}.123457Z`)});
+  ui.api.render(setup);
+  assert.equal(summary()[0], current);
+  assert.equal(summary()[2], old);
+  report = ui.api.buildDiagnosticReport();
+  assert.match(report, /配置主模型: 实例 #1\n实际解析主模型: 实例 #1/);
+  assert.match(report, /最近服务观测（插件历史）: 实例 #2 @ 2026-12-01T10:02:00\.123457Z/);
+  assert.ok(!report.includes(old));
+  assert.ok(!report.includes(currentShort));
+
+  await ui.api.refreshMonitor(); // boot 的默认响应没有监控 schema。
+  ui.api.render(setup);
+  assert.match(ui.api.buildDiagnosticReport(), /快照时间: 2026-12-01T10:02:00Z（最近一次读取失败）/);
+
+  ui.api.render({...setup, routing: undefined});
+  report = ui.api.buildDiagnosticReport();
+  assert.match(report, /配置主模型: 未知\n实际解析主模型: 未知/);
+  assert.match(report, /最近服务观测（插件历史）: 实例 #2/);
+});
+
+test("diagnostic clipboard writes once per concurrent click, reselects failures, and clears on pagehide", async () => {
+  let failWrite, succeedWrite, writes = 0;
+  const timers = new Map();
+  let timerId = 0;
+  const ui = await boot(base(), {
+    clipboard: {writeText: () => {
+      writes++;
+      return new Promise((resolve, reject) => { succeedWrite = resolve; failWrite = reject; });
+    }},
+    setTimeout: (callback, delay) => { timers.set(++timerId, {callback, delay}); return timerId; },
+    clearTimeout: id => timers.delete(id),
+  });
+  const button = ui.get("copy-diagnostics");
+  const fallback = ui.get("diag-report-fallback");
+  const toast = ui.get("copy-status");
+  button.textContent = "复制脱敏诊断报告";
+  const first = button.onclick(), duplicate = button.onclick();
+  assert.equal(writes, 1);
+  assert.equal(ui.doc.body.children.length, 0);
+  failWrite(new Error("clipboard denied"));
+  assert.deepEqual(await Promise.all([first, duplicate]), [false, false]);
+  assert.equal(fallback.hidden, false);
+  assert.equal(fallback.focused, true);
+  assert.equal(fallback.selected, true);
+  assert.match(toast.textContent, /已选中/);
+  const firstToast = toast.textContent;
+
+  fallback.selected = false;
+  const retry = button.onclick();
+  failWrite(new Error("clipboard still denied"));
+  assert.equal(await retry, false);
+  assert.equal(fallback.selected, true);
+  assert.notEqual(toast.textContent, firstToast);
+  const success = button.onclick();
+  succeedWrite();
+  assert.equal(await success, true);
+  assert.equal(button.textContent, "已复制 ✓");
+  assert.equal(fallback.value, "");
+  assert.equal(fallback.hidden, true);
+
+  const failed = button.onclick();
+  failWrite(new Error("denied"));
+  await failed;
+  const late = button.onclick();
+  ui.handlers.pagehide({persisted: true});
+  assert.equal(fallback.hidden, true);
+  assert.equal(fallback.value, "");
+  assert.equal(toast.textContent, "");
+  assert.equal(button.textContent, "复制脱敏诊断报告");
+  assert.ok(![...timers.values()].some(t => [2000, 3000].includes(t.delay)));
+  const calls = writes;
+  assert.equal(await button.onclick(), false);
+  assert.equal(writes, calls);
+  ui.handlers.pageshow({persisted: true});
+  failWrite(new Error("late result"));
+  assert.equal(await late, false);
+  assert.equal(fallback.hidden, true);
+  assert.equal(toast.textContent, "");
+
+  ui.doc.execCommand = () => true;
+  assert.equal(await button.onclick(), true);
+  assert.equal(writes, calls);
+  ui.handlers.pagehide();
+  assert.equal(await button.onclick(), false);
+  assert.equal(toast.textContent, "");
+});
+
+test("diagnostic quota ignores an older setup reply and clears an unavailable snapshot", async () => {
+  const old = {capability: "supported", cli_version: "1.5.18", fetched_at: "2026-12-01T10:05:00Z",
+    stale: false, groups_count: 0, error_code: null};
+  const current = {capability: "unsupported", cli_version: "1.5.12", fetched_at: null,
+    stale: true, groups_count: null, error_code: "UNSUPPORTED"};
+  let status = {...base(), quota_diagnostic: old};
+  let read, allowStatus;
+  const ui = await boot(status, {apiGet: async endpoint => {
+    if (endpoint === "monitor/quota") return new Promise(resolve => { read = resolve; });
+    if (endpoint === "setup/status") return allowStatus ? allowStatus : status;
+    throw new Error("unavailable");
+  }});
+  assert.match(ui.api.buildDiagnosticReport(), /额度组数=0\n错误码: 无/);
+  let returnStatus;
+  allowStatus = new Promise(resolve => { returnStatus = resolve; });
+  const polling = ui.api.poll();
+  ui.api.renderQuota({schema_version: 1, groups: [], ...current, error: {code: "UNSUPPORTED"}});
+  returnStatus(status);
+  await polling;
+  assert.match(ui.api.buildDiagnosticReport(), /额度获取时间: 无成功查询记录 · 快照标记过期=是 · 额度组数=未知\n错误码: UNSUPPORTED/);
+
+  allowStatus = null;
+  status = {...status, quota_diagnostic: null};
+  await ui.api.poll();
+  read({schema_version: 1, groups: [], ...old});
+  await flushRequests();
+  assert.match(ui.api.buildDiagnosticReport(), /额度诊断: 未知/);
+  assert.equal(ui.get("quota-badge").textContent, "未查询");
+  assert.equal(ui.requests.length, 0);
+});
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return {promise, resolve, reject};
+}
+
+function timersFixture() {
+  const timers = new Map();
+  let id = 0;
+  return {
+    timers,
+    setTimeout(callback, delay) { timers.set(++id, {callback, delay}); return id; },
+    clearTimeout(timer) { timers.delete(timer); },
+    fire(delay) {
+      const entry = [...timers].find(([, timer]) => timer.delay === delay);
+      assert.ok(entry, "缺少定时器 " + delay);
+      timers.delete(entry[0]);
+      entry[1].callback();
+    },
+  };
+}
+
+const provider = (id, model = "gemini-test") => ({
+  id, model, enabled: true, thought_level: "high", tools_mode: "chat",
+});
+const impact = {impact: {requires_migration: false, references: {}}};
+const dailySample = (days, model) => ({
+  schema_version: 1, range: {days, start: "2026-12-01", end: "2026-12-01"},
+  models: [model], days: [{date: "2026-12-01", requests: 1, success: 1, failed: 0}],
+});
+const emptyMonitor = {schema_version: 2, instances: []};
+const waitingLogin = (ticket, extra = {}) => ({
+  state: "waiting", busy: true, owned: true, ticket,
+  url: "https://accounts.google.com/example", expires_in: 50, ...extra,
+});
+const policyWith = value => ({
+  enable_tools: true, reload_required: value === "allow_once",
+  tools: [{id: "read_file", source: "builtin", risk: "high", capability: "supported",
+    choices: ["deny", "allow_once"], policy: value, effective: false, reload_required: value === "allow_once"}],
+});
+const texts = node => collectNodes(node).map(n => n.textContent).filter(Boolean);
+const policyButtons = ui => collectNodes(ui.get("tool-policy-list")).filter(n => n.tag === "button");
+const countGets = (ui, endpoint) => ui.getRequests.filter(path => path === endpoint).length;
+
+test("影响预览按目标、操作和序号提交，关闭与离开页签使迟到响应失效", async () => {
+  const status = {...base(), providers: [provider("A", "Alpha"), provider("B", "Beta")]};
+  const previews = [];
+  const ui = await boot(status, {apiPost: endpoint => {
+    if (endpoint !== "setup/provider-impact") return status;
+    const read = deferred();
+    previews.push(read);
+    return read.promise;
+  }});
+  ui.get("tab-btn-models").onclick();
+  const a = ui.api.providers.openImpactModal("A", "delete");
+  const b = ui.api.providers.openImpactModal("B", "disable");
+  previews[1].resolve(impact);
+  await b;
+  assert.equal(ui.get("impact-title").textContent, "停用 Beta");
+  assert.ok(texts(ui.get("impact-kv")).includes("未知 处"));
+  previews[0].resolve(impact);
+  await a;
+  assert.equal(ui.get("impact-title").textContent, "停用 Beta");
+  ui.get("impact-confirm").onclick();
+  await flushRequests();
+  assert.deepEqual(ui.requests.at(-1), {endpoint: "setup/provider-toggle", body: {
+    provider_id: "B", enabled: false, confirm: true, force_confirm: true, csrf: status.csrf,
+  }});
+
+  const closed = ui.api.providers.openImpactModal("A", "delete");
+  ui.handlers.keydown({key: "Escape"});
+  previews[2].resolve(impact);
+  await closed;
+  assert.equal(ui.get("modal-impact").hidden, true);
+  const switched = ui.api.providers.openImpactModal("A", "disable");
+  ui.get("tab-btn-setup").onclick();
+  ui.get("tab-btn-models").onclick();
+  previews[3].resolve(impact);
+  await switched;
+  assert.equal(ui.get("modal-impact").hidden, true);
+  assert.equal(ui.get("impact-title").textContent, "停用 Beta");
+});
+
+test("目录外原模型和思考档位保留，编辑仅提交显式修改并恢复焦点", async () => {
+  const status = {...base(), providers: [provider("A", "gemini-outside")]};
+  status.report.efforts = ["low"];
+  const ui = await boot(status);
+  ui.get("tab-btn-models").onclick();
+  const button = collectNodes(ui.get("configured")).find(node => node.textContent === "编辑");
+  button.click();
+  assert.equal(ui.doc.activeElement, ui.get("model"));
+  assert.ok(ui.doc.body.classList.contains("has-modal"));
+  assert.equal(ui.get("model").value, "gemini-outside");
+  assert.match(ui.get("model").children.find(o => o.value === "gemini-outside").text, /当前配置.*未在缓存/);
+  assert.equal(ui.get("effort").value, "high");
+  assert.equal(ui.get("form-model-warn").hidden, true);
+  ui.handlers.keydown({key: "Escape"});
+  assert.equal(ui.doc.activeElement, button);
+  assert.equal(ui.doc.body.classList.contains("has-modal"), false);
+  assert.ok(!ui.get("model").children.some(o => o.value === "gemini-outside"));
+  button.click();
+  ui.get("tools-mode").value = "tools";
+  ui.get("model-form").onsubmit({preventDefault() {}});
+  await flushRequests();
+  assert.deepEqual(ui.requests.at(-1).body, {
+    csrf: "test-nonce", provider_id: "A", model: "gemini-outside", effort: "high", tools_mode: "tools",
+  });
+});
+
+test("工具策略保存同时拒绝写入开始前及终态前的旧轮询", async () => {
+  const initial = {...base(), tool_policy: policyWith("deny")};
+  const ui = await boot(initial);
+  const verify = () => {
+    assert.equal(policyButtons(ui)[1].getAttribute("aria-pressed"), "true");
+    assert.equal(ui.get("tool-policy-dirty-badge").hidden, true);
+    assert.equal(ui.get("tool-policy-reload-alert").hidden, false);
+  };
+  for (const startBeforeWrite of [true, false]) {
+    ui.api.render(initial);
+    policyButtons(ui)[1].click();
+    const read = deferred(), write = deferred();
+    ui.bridge.apiGet = () => read.promise;
+    ui.bridge.apiPost = () => write.promise;
+    let poll;
+    if (startBeforeWrite) poll = ui.api.poll();
+    const saving = ui.api.saveToolPolicy();
+    if (!startBeforeWrite) poll = ui.api.poll();
+    write.resolve(policyWith("allow_once"));
+    await saving;
+    verify();
+    read.resolve(initial);
+    await poll;
+    verify();
+  }
+});
+
+test("bfcache 清掉授权状态和所有定时器，仅恢复新的当前管理员授权链接", async () => {
+  const initial = {...base(), login: waitingLogin("old-ticket")};
+  const timer = timersFixture();
+  const ui = await boot(initial, timer);
+  assert.equal(ui.get("auth-url").value, initial.login.url);
+  const oldRead = deferred(), newRead = deferred(), pendingLogin = deferred();
+  let next = oldRead;
+  ui.bridge.apiGet = endpoint => endpoint === "setup/status" ? next.promise : Promise.resolve(emptyMonitor);
+  const poll = ui.api.poll();
+  ui.bridge.apiPost = () => pendingLogin.promise;
+  const action = ui.api.action("login");
+  ui.get("auth-code").value = "fixture-code";
+  ui.handlers.pagehide({persisted: true});
+  assert.equal(timer.timers.size, 0);
+  assert.equal(ui.get("auth-url").value, "");
+  assert.equal(ui.get("auth-code").value, "");
+  assert.equal(ui.get("authorization").hidden, true);
+  assert.equal(ui.get("login-hint").textContent, "");
+  next = newRead;
+  ui.handlers.pageshow({persisted: true});
+  oldRead.resolve(initial);
+  pendingLogin.resolve(initial);
+  await Promise.all([poll, action]);
+  assert.equal(ui.get("auth-url").value, "");
+  const latest = waitingLogin("latest-ticket", {url: "https://accounts.google.com/latest"});
+  newRead.resolve({...initial, login: latest});
+  await flushRequests();
+  assert.equal(ui.get("auth-url").value, latest.url);
+  assert.equal(ui.get("auth-code").value, "");
+  assert.equal(ui.get("authorization").hidden, false);
+  ui.api.dispose();
+  assert.equal(timer.timers.size, 0);
+  assert.equal(ui.page.listenerCount("visibilitychange"), 0);
+  assert.equal(ui.host.listenerCount("pagehide"), 0);
+});
+
+test("切换登录 ticket、归属和插件实例时清空验证码，同一会话普通轮询保留输入", async () => {
+  const initial = {...base(), login: waitingLogin("ticket-1", {owner: "owner-a"})};
+  const ui = await boot(initial);
+  ui.get("auth-code").value = "typed-code";
+  ui.api.render({...initial, login: {...initial.login, expires_in: 20}});
+  assert.equal(ui.get("auth-code").value, "typed-code");
+  for (const patch of [{ticket: "ticket-2"}, {owner: "owner-b"}, {owned: false}]) {
+    ui.get("auth-code").value = "typed-code";
+    ui.api.render({...initial, login: {...initial.login, ...patch}});
+    assert.equal(ui.get("auth-code").value, "");
+  }
+  assert.equal(ui.get("auth-url").value, "");
+  ui.api.render(initial);
+  ui.get("auth-code").value = "typed-code";
+  ui.api.render({...initial, csrf: "new-instance"});
+  assert.equal(ui.get("auth-code").value, "");
+  assert.equal(ui.get("auth-url").value, initial.login.url);
+});
+
+test("Provider 写操作使旧 monitor/status 失效，成功和失败终态都排队补刷", async () => {
+  for (const fails of [false, true]) {
+    const initial = {...base(), providers: [provider("A")]};
+    const ui = await boot(initial, {apiGet: ep => ep === "monitor/status" ? emptyMonitor : initial});
+    const reads = [];
+    const write = deferred();
+    ui.bridge.apiGet = endpoint => {
+      assert.equal(endpoint, "monitor/status");
+      const next = deferred();
+      reads.push(next);
+      return next.promise;
+    };
+    ui.bridge.apiPost = () => write.promise;
+    const old = ui.api.refreshMonitor();
+    const saving = ui.api.action("provider-delete", {provider_id: "A"});
+    if (fails) write.reject(new Error("failed"));
+    else write.resolve({...initial, providers: []});
+    await saving;
+    assert.equal(reads.length, 1);
+    reads[0].resolve({schema_version: 2, instances: [{model: "OLD_INSTANCE"}]});
+    await old;
+    assert.equal(reads.length, 2);
+    assert.ok(!texts(ui.get("monitor-instances")).includes("OLD_INSTANCE"));
+    reads[1].resolve({schema_version: 2, instances: [{model: "FRESH_INSTANCE"}]});
+    await flushRequests();
+    assert.ok(texts(ui.get("monitor-instances")).includes("FRESH_INSTANCE"));
+    assert.equal(ui.get("monitor-refresh").disabled, false);
+  }
+});
+
+test("每日用量隐藏后归位加载态，恢复按当前范围读并舍弃旧范围与未授权快照", async () => {
+  const reads = [];
+  const ui = await boot(base(), {apiGet: ep => {
+    if (!ep.startsWith("monitor/daily/")) return base();
+    const next = deferred();
+    reads.push({ep, ...next});
+    return next.promise;
+  }});
+  reads[0].resolve(dailySample(90, "old-90-model"));
+  await flushRequests();
+  const old = ui.api.loadDailyUsage(90);
+  const range30 = ui.api.loadDailyUsage(30);
+  assert.equal(ui.get("daily-range-30").getAttribute("aria-pressed"), "true");
+  assert.ok(!texts(ui.get("daily-summary")).includes("近 90 天累计"));
+  reads[1].resolve(dailySample(90, "late-90-model"));
+  await old;
+  assert.equal(ui.get("daily-range-30").disabled, true);
+  ui.doc.hidden = true;
+  ui.handlers.visibilitychange();
+  assert.equal(ui.get("daily-range-30").disabled, false);
+  ui.doc.hidden = false;
+  ui.handlers.visibilitychange();
+  assert.equal(reads.at(-1).ep, "monitor/daily/30");
+  reads[2].resolve(dailySample(30, "before-pause"));
+  await range30;
+  assert.equal(ui.get("daily-range-30").disabled, true);
+  reads[3].resolve(dailySample(30, "current-30"));
+  await flushRequests();
+  assert.equal(ui.get("daily-model-filter").children.at(-1).value, "current-30");
+  assert.equal(ui.get("daily-range-30").disabled, false);
+
+  const mismatch = ui.api.loadDailyUsage(30);
+  reads[4].resolve(dailySample(90, "wrong-response-range"));
+  await mismatch;
+  assert.match(texts(ui.get("daily-alert")).join(" "), /读取失败/);
+  assert.equal(ui.get("daily-model-filter").children.at(-1).value, "current-30");
+  const denied = ui.api.loadDailyUsage(30);
+  reads[5].reject(new Error("[AGY:FORBIDDEN] denied"));
+  await denied;
+  assert.equal(ui.get("daily-model-filter").children.length, 1);
+  assert.equal(ui.get("daily-summary").children.length, 0);
+});
+
+test("额度 POST 切页后作废，返回监控页使用新 GET 同步卡片和诊断", async () => {
+  const post = deferred(), cache = deferred();
+  let count = 0;
+  const ui = await boot(base(), {
+    apiGet: ep => ep === "monitor/quota" ? (++count === 1 ? quotaSample("起始") : cache.promise) : base(),
+    apiPost: () => post.promise,
+  });
+  await flushRequests();
+  const pending = ui.api.refreshQuotaManual();
+  ui.get("tab-btn-setup").onclick();
+  ui.get("tab-btn-monitor").onclick();
+  assert.equal(quotaReads(ui), 2);
+  cache.resolve(quotaSample("当前页面", {cli_version: "1.5.22"}));
+  await flushRequests();
+  post.resolve(quotaSample("旧页面", {cli_version: "1.5.21"}));
+  await pending;
+  assert.ok(quotaHasGroup(ui, "当前页面"));
+  assert.ok(!quotaHasGroup(ui, "旧页面"));
+  assert.match(ui.api.buildDiagnosticReport(), /CLI 版本: 1\.5\.22/);
+  assert.doesNotMatch(ui.api.buildDiagnosticReport(), /CLI 版本: 1\.5\.21/);
+  assert.equal(ui.requests.length, 1);
+});
+
+test("CSRF 轮换统一清空目录、草稿、弹窗、额度、历史和每日统计并只读同步", async () => {
+  const initial = {...base(), providers: [provider("A")], tool_policy: policyWith("deny")};
+  const full = {schema_version: 1, instances: [{provider_id: "A", total_turns: 1,
+    turns: [{model: "old-history", status: "ok"}]}]};
+  const ui = await boot(initial, {apiGet: ep => {
+    if (ep === "monitor/status") return emptyMonitor;
+    if (ep === "monitor/turns") return full;
+    if (ep === "monitor/quota") return quotaSample("旧额度", {cli_version: "1.5.20"});
+    if (ep === "monitor/daily/90") return dailySample(90, "old-daily");
+    return initial;
+  }});
+  ui.api.toggleTurnHistory(true);
+  await flushRequests();
+  assert.ok(texts(ui.get("turn-history-body")).includes("old-history"));
+  assert.equal(ui.get("daily-model-filter").children.at(-1).value, "old-daily");
+  assert.ok(quotaHasGroup(ui, "旧额度"));
+  policyButtons(ui)[1].click();
+  const policyWrite = deferred(), preview = deferred();
+  ui.bridge.apiPost = ep => ep === "setup/tool-policy" ? policyWrite.promise : preview.promise;
+  const save = ui.api.saveToolPolicy();
+  const impactRead = ui.api.providers.openImpactModal("A", "delete");
+  ui.get("open-add-model").onclick();
+  assert.equal(ui.get("modal-form").hidden, false);
+  const latest = {...base(), csrf: "reloaded", report: {}, tool_policy: policyWith("deny")};
+  const newDaily = deferred(), newMonitor = deferred(), newQuota = deferred();
+  ui.bridge.apiGet = ep => ({
+    "monitor/daily/90": newDaily.promise, "monitor/status": newMonitor.promise, "monitor/quota": newQuota.promise,
+  })[ep] ?? latest;
+  await ui.api.poll();
+  assert.equal(ui.get("modal-form").hidden, true);
+  assert.equal(ui.get("modal-impact").hidden, true);
+  assert.equal(ui.get("model").children.length, 1);
+  assert.equal(ui.get("tool-policy-dirty-badge").hidden, true);
+  assert.ok(!texts(ui.get("turn-history-body")).includes("old-history"));
+  assert.equal(ui.get("daily-model-filter").children.length, 1);
+  assert.ok(!quotaHasGroup(ui, "旧额度"));
+  assert.doesNotMatch(ui.api.buildDiagnosticReport(), /CLI 版本: 1\.5\.20/);
+  preview.resolve(impact);
+  policyWrite.resolve(policyWith("allow_once"));
+  await Promise.all([impactRead, save]);
+  assert.equal(ui.get("modal-impact").hidden, true);
+  assert.equal(policyButtons(ui)[0].getAttribute("aria-pressed"), "true");
+  newDaily.resolve(dailySample(90, "new-daily"));
+  newMonitor.resolve(emptyMonitor);
+  newQuota.resolve(quotaSample("新额度"));
+  await flushRequests();
+  assert.ok(quotaHasGroup(ui, "新额度"));
+  assert.equal(ui.get("daily-model-filter").children.at(-1).value, "new-daily");
+});
+
+test("历史请求合并、收起时失效，并准确区分最近样本、过期完整历史和权限拒绝", async () => {
+  const requests = [];
+  const ui = await boot(base(), {apiGet: ep => {
+    if (ep === "monitor/status") return emptyMonitor;
+    if (ep !== "monitor/turns") return base();
+    const read = deferred();
+    requests.push(read);
+    return read.promise;
+  }});
+  const full = title => ({schema_version: 1, instances: [{provider_id: "A", total_turns: 1,
+    turns: [{model: title, status: "unexpected"}]}]});
+  ui.api.toggleTurnHistory(true);
+  const first = ui.api.loadTurnHistory();
+  assert.equal(ui.api.loadTurnHistory(), first);
+  assert.equal(requests.length, 1);
+  ui.api.toggleTurnHistory(false);
+  ui.api.toggleTurnHistory(true);
+  requests[0].resolve(full("collapsed-request"));
+  await first;
+  assert.ok(!texts(ui.get("turn-history-body")).includes("collapsed-request"));
+  requests[1].resolve(full("full-history"));
+  await flushRequests();
+  assert.ok(texts(ui.get("turn-history-body")).includes("full-history"));
+  assert.ok(!texts(ui.get("turn-history-body")).includes("失败"));
+  assert.ok(texts(ui.get("turn-history-body")).includes("未知"));
+
+  const stale = ui.api.loadTurnHistory();
+  requests[2].reject(new Error("offline"));
+  await stale;
+  assert.match(texts(ui.get("turn-history-alert")).join(" "), /上次完整历史快照.*过期/);
+  ui.api.renderMonitor({schema_version: 2, instances: [{provider_id: "A",
+    recent_turns: [{model: "recent-sample", status: "ok"}]}]});
+  assert.match(texts(ui.get("turn-history-alert")).join(" "), /最近 1 条监控快照/);
+  assert.ok(texts(ui.get("turn-history-body")).includes("recent-sample"));
+  assert.ok(!texts(ui.get("turn-history-body")).includes("full-history"));
+
+  ui.get("monitor-refresh").onclick();
+  await flushRequests();
+  assert.equal(countGets(ui, "monitor/turns"), 4);
+  requests[3].reject(new Error("[AGY:UNAUTHENTICATED] denied"));
+  await flushRequests();
+  assert.match(texts(ui.get("turn-history-alert")).join(" "), /无权读取/);
+  assert.ok(!texts(ui.get("turn-history-body")).includes("recent-sample"));
+  assert.ok(!texts(ui.get("turn-history-body")).includes("full-history"));
+});
+
+test("授权弹窗只导航 HTTPS 官方 Google 域名，受限时提示手动复制", async () => {
+  const opened = [], visited = [];
+  let blocked = true;
+  const pop = {opener: {}, location: {replace: url => visited.push(url)}};
+  const ui = await boot({...base(), login: waitingLogin("ticket")}, {open: (...args) => {
+    opened.push(args);
+    return blocked ? null : pop;
+  }});
+  for (const url of ["http://accounts.google.com/path", "https://accounts.google.com.test/path",
+    ["https://accounts.google.com", "invalid.test/path"].join("@"), "https://accounts.google.com:443/path",
+    "https://accounts.google.com/path\n", "javascript:alert(1)"]) {
+    ui.get("auth-url").value = url;
+    ui.get("open-auth").onclick();
+    assert.match(ui.get("copy-status").textContent, /复制授权链接/);
+  }
+  assert.equal(opened.length, 0);
+  const valid = "https://accounts.google.com/path";
+  ui.get("auth-url").value = valid;
+  ui.get("open-auth").onclick();
+  assert.equal(opened.length, 1);
+  assert.match(ui.get("copy-status").textContent, /手动打开/);
+  blocked = false;
+  ui.get("open-auth").onclick();
+  assert.deepEqual(opened[1], ["about:blank", "_blank"]);
+  assert.equal(pop.opener, null);
+  assert.deepEqual(visited, [valid]);
+});
+
+test("桥接写入超时和过期 CSRF 只读核对，不自动重发操作", async () => {
+  const timer = timersFixture();
+  let status = base();
+  const frozen = deferred();
+  let posts = 0;
+  const ui = await boot(status, {...timer, apiGet: ep => ep === "setup/status" ? status : emptyMonitor,
+    apiPost: () => ++posts === 1 ? frozen.promise : Promise.reject(new Error("[AGY:CSRF_EXPIRED] expired")),
+  });
+  const writing = ui.api.action("check");
+  timer.fire(180_000);
+  await writing;
+  await flushRequests();
+  assert.match(ui.get("error").textContent, /结果未知/);
+  assert.equal(countGets(ui, "setup/status"), 2);
+  status = {...status, csrf: "rotated-on-recovery"};
+  await ui.api.action("check");
+  await flushRequests();
+  assert.equal(countGets(ui, "setup/status"), 3);
+  assert.equal(posts, 2);
+  assert.match(ui.get("error").textContent, /插件已重载/);
+  frozen.resolve(base());
+  await flushRequests();
+  assert.equal(posts, 2);
+  ui.api.dispose();
+  assert.equal(timer.timers.size, 0);
+});
+
+test("缺失监控计数保留未知，合法零值仍有独立显示", async () => {
+  const ui = await boot();
+  ui.api.renderMonitor({schema_version: 2, instances: [
+    {provider_id: "zero-turn", enabled: true, runtime_state: "active", summary: {total_turns: 0}},
+    {provider_id: "unreported", enabled: true, runtime_state: "active", summary: {}},
+  ]});
+  const [zero, missing] = ui.get("monitor-instances").children;
+  assert.match(texts(zero).join(" "), /会话 未知 \/ 未知 · 存活进程 未知/);
+  assert.ok(texts(missing).includes("未知"));
+  assert.ok(!texts(missing).includes("0"));
+  assert.ok(!texts(missing).some(s => s.includes("暂无样本")));
+});
+
+test("模块入口遍历所有原生模块、无循环依赖且全视图禁用 HTML 字符串注入", () => {
+  assert.match(html, /<script type="module" src="\.\/app\.js"><\/script>/);
+  const seen = new Set(), active = new Set();
+  const supported = new Set(scriptFiles.map(path => new URL(path, setupDir).href));
+  function visit(url) {
+    assert.ok(!active.has(url.href), "模块依赖成环 " + url.href);
+    assert.ok(supported.has(url.href), "模块超出视图目录 " + url.href);
+    if (seen.has(url.href)) return;
+    active.add(url.href);
+    const code = readFileSync(url, "utf8");
+    for (const [, importPath] of code.matchAll(/^\s*import\s+[^;"']+from\s*["']([^"']+)["']/gm)) {
+      assert.match(importPath, /^\.\/(?!.*(?:^|\/)\.\.\/)[\w./-]+\.js$/);
+      visit(new URL(importPath, url));
+    }
+    active.delete(url.href);
+    seen.add(url.href);
+  }
+  visit(new URL("app.js", setupDir));
+  assert.deepEqual(seen, supported);
+  assert.equal(moduleNames.length, 15);
+  assert.doesNotMatch(source, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/);
+});
+
+test("主题和窄屏样式满足文字对比度、内容换行与弹窗纵向滚动", async () => {
+  const css = readFileSync(new URL("style.css", setupDir), "utf8");
+  const luminance = hex => {
+    const rgb = hex.match(/[a-f\d]{2}/gi).map(pair => parseInt(pair, 16) / 255)
+      .map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  };
+  const ratio = (a, b) => (Math.max(luminance(a), luminance(b)) + 0.05) / (Math.min(luminance(a), luminance(b)) + 0.05);
+  const warningText = css.match(/--on-warning:\s*(#[\da-f]{6})/i)[1];
+  for (const mode of ["light", "dark"]) {
+    const palette = css.split('[data-theme-mode="' + mode + '"] {').at(-1).split("}")[0];
+    const color = name => palette.match(new RegExp(name + ":\\s*(#[\\da-f]{6})", "i"))[1];
+    for (const bg of ["--primary", "--primary-hover"]) assert.ok(ratio(color(bg), color("--on-primary")) >= 4.5);
+    assert.ok(ratio(color("--paused"), warningText) >= 4.5);
+  }
+  assert.match(css, /\.copy-row\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(css, /\.quota-bucket-title\s*\{[^}]*flex-wrap:\s*wrap[^}]*overflow-wrap:\s*anywhere/);
+  assert.match(css, /\.modal-card\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/);
+  const ui = await boot(base(), {localStorage: {
+    getItem() { throw new Error("blocked"); }, setItem() { throw new Error("blocked"); },
+  }});
+  assert.equal(ui.doc.documentElement.dataset.themeMode, "auto");
+  ui.get("theme-toggle").onclick();
+  assert.equal(ui.doc.documentElement.dataset.themeMode, "dark");
+  const modal = ui.get("modal-commands");
+  const first = ui.get("commands-close");
+  const last = new Element("button");
+  last.ownerDocument = ui.doc;
+  modal.append(first, last);
+  ui.get("open-commands").onclick();
+  assert.equal(ui.doc.activeElement, first);
+  ui.handlers.keydown({key: "Tab", shiftKey: true});
+  assert.equal(ui.doc.activeElement, last);
+  ui.handlers.keydown({key: "Tab"});
+  assert.equal(ui.doc.activeElement, first);
+  ui.handlers.keydown({key: "Escape"});
+  assert.equal(ui.doc.activeElement, ui.get("open-commands"));
+});
+
+test("事件夹具派发同节点多个监听器，命令复制保留可选中回退与页面清理", async () => {
+  const events = new Element();
+  const callbacks = [];
+  const first = () => callbacks.push("first");
+  events.addEventListener("click", first);
+  events.addEventListener("click", () => callbacks.push("second"));
+  events.addEventListener("click", first);
+  assert.equal(events.listenerCount("click"), 2);
+  events.click();
+  events.removeEventListener("click", first);
+  events.click();
+  assert.deepEqual(callbacks, ["first", "second", "second"]);
+
+  const copyAttempt = deferred();
+  let copies = 0;
+  const ui = await boot(base(), {clipboard: {writeText: () => {
+    copies++;
+    return copyAttempt.promise;
+  }}});
+  ui.get("open-commands").onclick();
+  const copy = collectNodes(ui.get("commands-list")).find(node => node.tag === "button");
+  const attempt = copy.click(), repeated = copy.click();
+  assert.equal(copies, 1);
+  copyAttempt.reject(new Error("blocked"));
+  await Promise.all([attempt, repeated]);
+  const field = copy.parentElement.children.find(node => node.tag === "textarea");
+  assert.equal(field.value, "/agy help");
+  assert.equal(field.selected, true);
+  ui.handlers.pagehide({persisted: true});
+  assert.equal(field.value, "");
+  assert.equal(field.parentElement, null);
+});
+
+test("轮询保留告警按钮和单个监听器，热力图仅保留一个键盘 Tab 入口", async () => {
+  const data = {...base(), providers: [{...provider("A"), config_drifted: true}]};
+  const ui = await boot(data);
+  const drift = ui.get("drift-alert").children[1];
+  drift.focus();
+  ui.api.render(data);
+  assert.equal(ui.get("drift-alert").children[1], drift);
+  assert.equal(ui.doc.activeElement, drift);
+  assert.equal(drift.listenerCount("click"), 1);
+  ui.api.renderDaily({...dailySample(90, "gemini-test"),
+    range: {days: 90, start: "2026-11-25", end: "2026-12-01"}});
+  const cells = collectNodes(ui.get("daily-heatmap")).filter(node => node.className === "hm-cell");
+  const [entry] = cells.filter(cell => cell.tabIndex === 0);
+  assert.equal(entry.dataset.date, "2026-12-01");
+  entry.focus();
+  entry.dispatch("keydown", {key: "ArrowUp"});
+  const focused = ui.doc.activeElement;
+  // 真实浏览器聚焦时会派发 focus，夹具独立派发以核对 Tab 索引变更。
+  focused.dispatch("focus");
+  assert.equal(focused.dataset.date, "2026-11-30");
+  assert.deepEqual(cells.filter(cell => cell.tabIndex === 0), [focused]);
+});
+
+test("额度倒计时和等价状态轮询就地更新，保留展开状态和焦点", async () => {
+  const sample = quotaSample("组", {groups: [{
+    name: "组", models_shared: ["A", "B", "C", "D"], buckets: [
+      {name: "额度", remaining_fraction: 0.6, reset_time: "2099-01-01T00:00:00Z"},
+    ],
+  }]});
+  const status = {...base(), quota_diagnostic: {...sample, groups_count: 1}};
+  const timer = timersFixture();
+  const ui = await boot(status, {...timer, apiGet: ep => ep === "monitor/quota" ? sample : status});
+  await flushRequests();
+  const drawer = collectNodes(ui.get("quota-body")).find(node => node.tag === "details");
+  const summary = drawer.children[0];
+  drawer.open = true;
+  summary.focus();
+  await ui.api.poll();
+  timer.fire(60_000);
+  assert.equal(collectNodes(ui.get("quota-body")).find(node => node.tag === "details"), drawer);
+  assert.equal(drawer.open, true);
+  assert.equal(ui.doc.activeElement, summary);
+  ui.get("tab-btn-tools").onclick();
+  assert.ok(![...timer.timers.values()].some(t => t.delay === 60_000));
+  ui.api.dispose();
+});
+
+test("路由变化立即作废旧影响预览，阻止携带旧确认提交 force_confirm", async () => {
+  const initial = {
+    ...base(),
+    providers: [provider("acp_a")],
+    routing: {configured_primary_id: "other", resolved_primary_id: "other", fallback_provider_ids: []},
+  };
+  let status = initial;
+  const ui = await boot(initial, {
+    apiGet: ep => ep === "setup/status" ? status : emptyMonitor,
+    apiPost: async (ep) => ep === "setup/provider-impact"
+      ? {impact: {requires_migration: false, references: {fallback: 0, auxiliary: 0, observed_session_overrides: 0}}}
+      : status,
+  });
+  ui.api.switchTab("models");
+  await ui.api.providers.openImpactModal("acp_a", "delete");
+  assert.equal(ui.get("modal-impact").hidden, false);
+  // 模拟后台路由已被加入 fallback_provider_ids，轮询读回新路由。
+  status = {
+    ...initial,
+    routing: {configured_primary_id: "other", resolved_primary_id: "other", fallback_provider_ids: ["acp_a"]},
+  };
+  ui.api.render(status);
+  assert.equal(ui.get("modal-impact").hidden, true);
+  assert.match(ui.get("error").textContent, /重新查看影响/);
+  const beforePosts = ui.requests.length;
+  ui.get("impact-confirm").onclick();
+  assert.equal(ui.requests.length, beforePosts);
+  ui.api.dispose();
+});
+
+test("普通轮询返回等价未查询摘要不会拦截首次在途 monitor/quota 及其自动刷新", async () => {
+  const unqueried = {schema_version: 1, fetched_at: null, stale: false, capability: "unknown", groups: [], error: null};
+  const refreshed = quotaSample("刷新成功", {fetched_at: "2026-12-02T06:00:00Z"});
+  const status = {...base(), quota_diagnostic: {capability: "unknown", fetched_at: null, stale: false, groups_count: 0, error_code: null}};
+  const quotaGet = deferred();
+  let quotaPosts = 0;
+  const ui = await boot(status, {
+    apiGet: ep => ep === "monitor/quota" ? quotaGet.promise : ep === "setup/status" ? status : emptyMonitor,
+    apiPost: async ep => {
+      if (ep === "setup/quota-refresh") {
+        quotaPosts++;
+        return refreshed;
+      }
+      return status;
+    },
+  });
+  // 在首次 monitor/quota 尚未返回期间，先来一次携带相同未查询摘要的普通轮询。
+  await ui.api.poll();
+  quotaGet.resolve(unqueried);
+  await flushRequests();
+  assert.equal(quotaPosts, 1);
+  assert.equal(ui.get("quota-badge").textContent, "已更新");
+  ui.api.dispose();
+});
+
+test("bfcache 恢复后在首轮状态核对完成前禁用写操作，同步完成后才放行", async () => {
+  const initial = {...base(), providers: [provider("acp_a")]};
+  const resumePoll = deferred();
+  let pollCalls = 0;
+  const ui = await boot(initial, {
+    apiGet: ep => {
+      if (ep === "setup/status") {
+        pollCalls++;
+        return pollCalls === 1 ? initial : resumePoll.promise;
+      }
+      return emptyMonitor;
+    },
+  });
+  ui.api.switchTab("models");
+  ui.handlers.pagehide({persisted: true});
+  ui.handlers.pageshow({persisted: true});
+  // 核对完成前，写操作必须被阻断。
+  await ui.api.action("provider-default", {provider_id: "acp_a", confirm: true});
+  assert.equal(ui.requests.length, 0);
+  assert.equal(ui.get("connection").dataset.state, "busy");
+  resumePoll.resolve(initial);
+  await flushRequests();
+  await ui.api.action("provider-default", {provider_id: "acp_a", confirm: true});
+  assert.equal(ui.requests.length, 1);
+  ui.api.dispose();
+});
+
+test("编辑弹窗监测到思考档位或工具模式被他人更新时立即关闭并提示重开", async () => {
+  const initial = {...base(), providers: [{...provider("acp_a"), thought_level: "low", tools_mode: "chat"}]};
+  const ui = await boot(initial);
+  ui.api.switchTab("models");
+  ui.api.providers.openEditModal("acp_a");
+  assert.equal(ui.get("modal-form").hidden, false);
+  // 另一管理员将思考档位由 low 改为 high。
+  ui.api.render({...initial, providers: [{...provider("acp_a"), thought_level: "high", tools_mode: "chat"}]});
+  assert.equal(ui.get("modal-form").hidden, true);
+  assert.match(ui.get("error").textContent, /重新打开编辑/);
+  ui.api.dispose();
+});
+
+test("每日统计缺失请求数时日均卡片显示未知而非 0.0 次，且无 Bridge 时展示未连接提示", async () => {
+  const ui = await boot();
+  ui.get("daily-metric-requests").onclick();
+  ui.api.renderDaily({
+    schema_version: 1,
+    range: {days: 30, start: "2026-11-30", end: "2026-12-01"},
+    models: ["gemini-test"],
+    days: [{date: "2026-12-01", requests: null, success: null, failed: null, total_tokens: 100, by_model: {}}],
+  });
+  const summaryTexts = texts(ui.get("daily-summary")).join(" ");
+  assert.match(summaryTexts, /日均 未知/);
+  assert.doesNotMatch(summaryTexts, /0\.0 次/);
+  ui.api.dispose();
+
+  // 无 Bridge 环境挂载应明确渲染未连接提示。
+  const offline = await boot(base(), {bridge: null});
+  assert.equal(offline.get("connection").textContent, "未连接 AstrBot");
+  assert.match(offline.get("error").textContent, /请从 AstrBot WebUI/);
+  offline.api.dispose();
+});
+
+test("每日统计返回 partial_data 时提示区明确标示数据可能不完整", async () => {
+  const ui = await boot();
+  ui.api.renderDaily({
+    ...dailySample(30, "gemini-test"),
+    partial_data: true,
+    partial_days: ["2026-12-01"],
+  });
+  assert.equal(ui.get("daily-alert").hidden, false);
+  const alertText = texts(ui.get("daily-alert")).join(" ");
+  assert.match(alertText, /1 天曾发生本地统计写入失败/);
+  assert.match(alertText, /可能不完整/);
+  ui.api.dispose();
+});
+
+test("plugin reload with same cli_revision closes open model modal and resets cached catalog", async () => {
+  let status = {
+    ...base(),
+    csrf: "csrf-old",
+    cli_revision: 1,
+    report: {
+      status: "passed",
+      stage: "done",
+      cli_version: "1.5.21",
+      models: [{id: "old-model", name: "Old Model"}],
+      selected_model: "old-model",
+      efforts: ["high"],
+    },
+    cached_models: [{id: "old-model", name: "Old Model"}],
+    efforts_by_model: {"old-model": ["high"]},
+  };
+  const ui = await boot(status, {
+    apiGet: async endpoint => {
+      if (endpoint === "setup/status") return status;
+      throw new Error("unavailable");
+    },
+  });
+  ui.get("open-add-model").onclick();
+  assert.equal(ui.get("modal-form").hidden, false);
+  assert.equal(ui.get("model").value, "old-model");
+
+  status = {
+    ...base(),
+    csrf: "csrf-new",
+    cli_revision: 1,
+    report: {
+      status: "passed",
+      stage: "done",
+      cli_version: "1.5.22",
+      models: [{id: "new-model", name: "New Model"}],
+      selected_model: "new-model",
+      efforts: ["low"],
+    },
+    cached_models: [{id: "new-model", name: "New Model"}],
+    efforts_by_model: {"new-model": ["low"]},
+  };
+  await ui.api.poll();
+  assert.equal(ui.get("modal-form").hidden, true);
+  assert.equal(ui.get("model").value, "new-model");
+  assert.equal(ui.get("effort").value, "default");
+  ui.api.dispose();
+});
+
+function sessionData(handle, rows = [{}]) {
+  return {
+    schema_version: 1,
+    instance: TEST_INSTANCE_ID,
+    sessions: rows.map((row, index) => ({
+      session_tag: "tag-" + index,
+      session_handle: handle,
+      state: "idle",
+      can_rebuild: true,
+      completed_turns: 2,
+      idle_seconds: 13,
+      last_turn: {reused: false, primary_reason: "manual_rebuild"},
+      ...row,
+    })),
+  };
+}
+
+const sessionNodes = ui => collectNodes(ui.get("monitor-instances"));
+const sessionButton = (ui, label) => sessionNodes(ui).find(n => n.tag === "button" && n.textContent === label);
+
+test("查看当前会话按需展开，常规刷新不重取；确认、取消与双击均只作用于当前行", async () => {
+  const monitor = monitorPayload();
+  monitor.instances.push({...monitor.instances[0], provider_id: "off", instance_id: null, runtime_state: "configured"});
+  let reply, reads = 0;
+  const ui = await boot(base(), {
+    apiGet: async (ep, params) => {
+      if (ep === "monitor/status") return monitor;
+      if (ep !== "monitor/sessions") return base();
+      assert.deepEqual({...params}, {instance: TEST_INSTANCE_ID});
+      reads++;
+      return reads === 1 ? sessionData("private-handle", [{}, {can_rebuild: false, block_code: "BUSY"}]) : sessionData("", []);
+    },
+    apiPost: () => new Promise(resolve => { reply = resolve; }),
+  });
+  assert.equal(reads, 0);
+  assert.equal(sessionNodes(ui).filter(n => n.textContent === "查看当前会话").length, 1);
+  const toggle = sessionButton(ui, "查看当前会话");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  await toggle.onclick();
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  monitor.instances[0].pool.live_processes = 2;
+  await ui.api.refreshMonitor();
+  assert.equal(reads, 1);
+  assert.equal(sessionNodes(ui).filter(n => n.textContent === "重建").length, 1);
+  assert.ok(sessionNodes(ui).some(n => n.textContent.includes("手动重建")));
+  assert.ok(sessionNodes(ui).some(n => n.textContent.includes("未知模型")));
+  assert.ok(!sessionNodes(ui).some(n => JSON.stringify([n.textContent, n.attributes, n.dataset]).includes("private-handle")));
+  assert.ok(!JSON.stringify(ui.api.buildDiagnosticReport()).includes("private-handle"));
+  const rebuild = sessionButton(ui, "重建");
+  rebuild.onclick();
+  assert.equal(ui.get("session-confirm").open, true);
+  assert.match(html, /释放这个 ACP 会话。下次消息将依据 AstrBot 历史重新建立连接。/);
+  ui.get("session-cancel").onclick();
+  assert.equal(ui.requests.length, 0);
+  rebuild.onclick();
+  const posted = ui.get("session-submit").onclick();
+  rebuild.onclick();
+  await ui.get("session-submit").onclick();
+  assert.equal(ui.requests.length, 1);
+  assert.deepEqual({...ui.requests[0].body}, {csrf: "test-nonce", instance: TEST_INSTANCE_ID, session_handle: "private-handle", confirm: true});
+  assert.equal(ui.requests[0].endpoint, "setup/session-rebuild");
+  reply({state: "retired", next_open: "on_request"});
+  await posted;
+  assert.equal(reads, 2);
+  assert.ok(!sessionButton(ui, "重建"));
+  ui.api.dispose();
+});
+
+test("409 和 404 仅刷新列表，保留具体原因且不重试 POST", async () => {
+  for (const [code, label] of [["TOOL_RESULT_PENDING", "正在等待工具结果"], ["FINALIZATION_PENDING", "正在等待工具收尾"],
+                               ["BUSY", "会话正在使用或回收"], ["SESSION_NOT_FOUND", "会话已失效"]]) {
+    let reads = 0;
+    const ui = await boot(base(), {
+      apiGet: async ep => ep === "monitor/status" ? monitorPayload() : ep === "monitor/sessions"
+        ? sessionData("sample-" + ++reads) : base(),
+      apiPost: async () => { throw new Error("[AGY:" + code + "] 操作失败。"); },
+    });
+    await sessionButton(ui, "查看当前会话").onclick();
+    sessionButton(ui, "重建").onclick();
+    await ui.get("session-submit").onclick();
+    assert.equal(reads, 2);
+    assert.equal(ui.requests.length, 1);
+    assert.ok(sessionNodes(ui).some(n => n.textContent.includes(label)));
+    ui.api.dispose();
+  }
+});
+
+test("收起、切页、隐藏、重载和失权使旧确认及迟到 GET 失效", async () => {
+  for (const action of ["collapse", "tab", "hidden", "pagehide", "reload", "forbidden"]) {
+    let resolveOld, reads = 0, denied = false;
+    const ui = await boot(base(), {apiGet: async ep => {
+      if (ep === "monitor/status") {
+        if (denied) throw new Error("[AGY:FORBIDDEN] 管理员会话已失效。");
+        return monitorPayload();
+      }
+      if (ep !== "monitor/sessions") return base();
+      if (++reads === 1) return new Promise(resolve => { resolveOld = resolve; });
+      return sessionData("fresh");
+    }});
+    const toggle = sessionButton(ui, "查看当前会话");
+    const old = toggle.onclick();
+    toggle.onclick();
+    await toggle.onclick();
+    const staleButton = sessionButton(ui, "重建");
+    staleButton.onclick();
+    if (action === "collapse") toggle.onclick();
+    if (action === "tab") ui.get("tab-btn-models").onclick();
+    if (action === "hidden") { ui.doc.hidden = true; ui.handlers.visibilitychange(); }
+    if (action === "pagehide") ui.handlers.pagehide({persisted: true});
+    if (action === "reload") ui.api.render({...base(), csrf: "new-load"});
+    if (action === "forbidden") { denied = true; await ui.api.refreshMonitor(); }
+    assert.equal(ui.get("session-confirm").open, false, action);
+    staleButton.onclick();
+    await ui.get("session-submit").onclick();
+    resolveOld(sessionData("old"));
+    await old;
+    assert.equal(ui.requests.length, 0);
+    assert.ok(!sessionButton(ui, "重建"));
+    ui.api.dispose();
+  }
 });

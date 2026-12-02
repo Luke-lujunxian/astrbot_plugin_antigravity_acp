@@ -1,0 +1,140 @@
+name: Release plugin
+
+'on':
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+
+  publish:
+    needs: [test]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require a newly created tag
+        env:
+          TAG_CREATED: ${{ github.event.created }}
+        run: |
+          if [[ "$TAG_CREATED" != true ]]; then
+            echo "::error::Release requires a new tag. Updating or deleting an existing tag is forbidden."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install YAML parser
+        run: |
+          python3 -m pip install --only-binary=:all: PyYAML==6.0.3
+
+      - name: Validate versions and extract release notes
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          import yaml
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          number = r"(?:0|[1-9][0-9]*)"
+          identifier = rf"(?:{number}|[0-9]*[A-Za-z-][A-Za-z0-9-]*)"
+          version_pattern = rf"{number}\.{number}\.{number}(?:-{identifier}(?:\.{identifier})*)?"
+          if not re.fullmatch(rf"v{version_pattern}", tag):
+              raise SystemExit("Invalid tag. Expected vX.Y.Z or vX.Y.Z with a SemVer prerelease suffix.")
+          version = tag[1:]
+
+          metadata = yaml.safe_load(Path("metadata.yaml").read_text(encoding="utf-8"))
+          if not isinstance(metadata, dict) or metadata.get("version") != version:
+              raise SystemExit(f"metadata.yaml version must match {version}.")
+
+          source = Path("agy_provider/_version.py").read_text(encoding="utf-8")
+          runtime_versions = re.findall(r'^PLUGIN_VERSION[ \t]*=[ \t]*"([^"\n]+)"[ \t]*$', source, re.MULTILINE)
+          if runtime_versions != [version]:
+              raise SystemExit(f"agy_provider/_version.py must declare PLUGIN_VERSION = \"{version}\".")
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          sections = re.split(r"(?m)(?=^##[ \t]+)", changelog)
+          heading = re.compile(rf"^##[ \t]+{re.escape(version)}(?=$|[ \t(（])")
+          matches = [section for section in sections if heading.match(section.split("\n", 1)[0])]
+          if len(matches) != 1:
+              raise SystemExit(f"CHANGELOG.md must contain exactly one '## {version}' section.")
+          section = matches[0]
+          if not section.partition("\n")[2].strip():
+              raise SystemExit(f"CHANGELOG.md section for {version} has no release notes.")
+
+          notes = Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
+          notes.write_text(section.rstrip() + "\n", encoding="utf-8")
+          PY
+
+      - name: Reject an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if lookup_error=$(gh release view "$GITHUB_REF_NAME" 2>&1 >/dev/null); then
+            echo "::error::Release $GITHUB_REF_NAME already exists. Refusing to overwrite it."
+            exit 1
+          fi
+          # The CLI reports its not-found sentinel on stderr.
+          if [[ "$lookup_error" != 'release not found' ]]; then
+            printf 'Could not check release %s: %s\n' "$GITHUB_REF_NAME" "$lookup_error" >&2
+            exit 1
+          fi
+
+      - name: Package and verify ZIP
+        id: package
+        run: |
+          prefix=astrbot_plugin_antigravity_acp
+          asset="$RUNNER_TEMP/${prefix}_${GITHUB_REF_NAME}.zip"
+          git archive --format=zip --prefix="$prefix/" -o "$asset" "$GITHUB_SHA"
+          unzip -t "$asset"
+
+          entries=$(unzip -Z1 "$asset")
+          for path in main.py metadata.yaml views/setup/{index.html,app.js,style.css}; do
+            if ! grep -Fxq "$prefix/$path" <<< "$entries"; then
+              echo "::error::Archive is missing $prefix/$path."
+              exit 1
+            fi
+          done
+          if grep -E '/views/setup/assets/|/frontend/|/tests/|/docs/' <<< "$entries"; then
+            echo "::error::Archive includes excluded paths."
+            exit 1
+          fi
+
+          checksum=$(sha256sum "$asset")
+          printf '\nCI: %s/%s/actions/runs/%s\n\nSHA-256: %s\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "${checksum%% *}" \
+            >> "$RUNNER_TEMP/release-notes.md"
+          printf 'asset=%s\n' "$asset" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ steps.package.outputs.asset }}
+        run: |
+          remote_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq '.sha')
+          if [[ "$remote_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::Remote tag $GITHUB_REF_NAME no longer points to $GITHUB_SHA."
+            exit 1
+          fi
+
+          flags=(--latest)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" "$ASSET" \
+            --verify-tag --target "$GITHUB_SHA" --title "$GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" "${flags[@]}"

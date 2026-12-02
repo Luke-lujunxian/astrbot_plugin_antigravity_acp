@@ -2,16 +2,16 @@
   <img src="logo.png" width="160" alt="AstrBot Antigravity ACP" />
 </p>
 
-# AstrBot Antigravity ACP (`astrbot_plugin_antigravity_acp`)
+# AstrBot Antigravity ACP 
 
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Docker-blue)
 ![Python](https://img.shields.io/badge/Python-3.11+-blue)
-![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.29.4%2C%3C4.30-orange)
-![Status](https://img.shields.io/badge/main-v0.8.6-brightgreen)
+![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.29.4%2C%3C4.31-orange)
+[![主分支版本](https://img.shields.io/badge/main-%E7%89%88%E6%9C%AC-brightgreen)](metadata.yaml)
 
-通过 Google 官方 `agy` 客户端内置的 ACP（Agent Client Protocol）协议，把 Antigravity 模型安全、稳定地接入 AstrBot，作为日常对话主力。
+通过 Google 官方 `agy` 客户端内置的 ACP（Agent Client Protocol）协议，把 Antigravity 模型接入 AstrBot，作为日常对话主力。
 
-> 💡 **主分支 v0.8.6（2026-11-27）**：修复宿主工具执行超时后，晚带回的工具结果被当作过期回填（`TOOL_STALE`）的问题——会话、运行与历史都匹配时，用真实结果重新生成一次回答，而不是报错后让宿主切到 fallback；跑满步数后的收尾请求也不再报 `TOOL_CONTEXT`（[#45](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/45) / [PR #46](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/46)）。可通过下方主分支 ZIP 或最新 Release 纯净包安装并重载插件。
+> 💡 **主分支 v0.9.6（2026-12-02）**：CLI 执行权限与认证诊断增强——POSIX 下区分执行位缺失、启动被拒与路径访问失败，并提示上游自更新失权的可能；`credential` 与 `UNEXPECTED_EOF_WHILE_READING` 组合改归 `TLS`，DNS 失败/连接重置归 `NETWORK`，避免代理断流被误判为登录失效；修复 CLI 原子替换后能力缓存不失效的缺口（[#66](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/66) / [PR #67](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/67)）。详见 [CHANGELOG](CHANGELOG.md#0962026-12-02)。
 
 ---
 
@@ -35,10 +35,12 @@
 
 折腾过反代、抓包提取 OAuth Token、或者接过野生号池的朋友应该都懂：**账号风控是玄学，哪天睡醒号就没了**。
 
-做这个插件最大的初衷，就是因为**被 Google 杀号杀怕了**。为了稳稳用上官方模型，本插件坚持**纯合规路线**：
+做这个插件最大的初衷，就是因为**被 Google 杀号杀怕了**。所以这个插件选择直接走官方 CLI 和 ACP，而不是反代：
 - **不碰逆向，不写黑科技**：只调用本机官方 `agy` 客户端，走标准 stdio 管道和 ACP 协议通信。
 - **免 API Key，零中转**：本地客户端自带鉴权，不需要搭建任何第三方 HTTP 反代服务，登录即用。
 - **权限安全默认熔断**：`agy` 原生拥有本地文件与命令执行能力；为防止提示词注入越权破坏系统，插件默认拒绝所有内置工具，仅在开启工具总闸后支持于 Linux CLI `1.5.17` / `1.5.18` 按需单次授权读取隔离会话工作区顶层 `.txt`（或独立开启实验性 `search_web`），文件编辑/写入、终端与浏览器保持锁定拒绝，其余外部工具调用交由 AstrBot 自身权限体系托管。
+
+[Google 附加服务条款](https://antigravity.google/terms)和[官方 FAQ](https://antigravity.google/docs/faq/)允许通过受支持的接口（包括第三方 ACP 界面和 headless）运行未修改的官方 Antigravity。凭据须留在官方运行时内；条款禁止绕过限制、把官方客户端改作外部推理代理，以及共享、池化或转售个人权益。ACP 接入不等于群聊中转、共享账号或任何第三方 Provider 场景均获许可。
 
 ### 📌 功能边界一览
 
@@ -53,7 +55,7 @@
 
 ## 2. 核心特性
 
-- **官方通道直连**：原生 stdio 管道通信，享受 Google 官方客户端的稳定连接与低风控保障（这不构成账号安全或上游可用性的绝对保证）。
+- **官方通道直连**：通过官方 CLI 进行原生 stdio 管道通信，无需额外搭建反代服务。
 - **双模能力支持**：支持多模态识图（Vision）以及内置 MCP 桥接工具调用（Tool Use），可无缝调用 AstrBot 的各种技能插件。
 - **可视化运行监控与管理面板**：运行监控、模型管理、环境与认证、工具权限页签协同，含会话池分段条、环形统计、Token 堆叠与延迟图，支持原位编辑、漂移修复、受控默认迁移及主题切换；路由和失败诊断为只读展示，不额外发起模型请求；账号额度按需刷新，近 24 小时脱敏请求明细跨重载保存。
 - **智能防雪崩**：具备 429 限流快速熔断、错误提前中断与疑似压缩后的上下文退役机制，避免异常重试浪费资源。
@@ -68,7 +70,7 @@
 agy --version
 agy acp --help
 ```
-> 注：插件不会自动下载二进制文件。Windows 用户请确保使用的是原生 `agy.exe`，不支持 `.cmd` 或 `.bat` 包装脚本。
+> 注：插件不会自动下载或更新 CLI。更新后可用「重新检测」或 `/agy doctor` 无生成复检。CLI 帮助与 ACP 声明不等于图片、MCP、内置工具或组件精简已实测。Windows 请使用原生 `agy.exe`；`.cmd` 或 `.bat` 包装脚本不受支持。
 
 ### 第二步：安装本插件
 在 AstrBot WebUI 插件管理页上传 [最新 Release 纯净包](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/latest) 或 [主分支 ZIP 包](https://github.com/sl251/astrbot_plugin_antigravity_acp/archive/refs/heads/main.zip)（已自动剔除测试与开发文件），也可以直接在 AstrBot 根目录下克隆：
@@ -101,16 +103,19 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 - **关于连通测试与额度**：
   插件「首次设置」里的环境检测、登录与拉取模型列表完全免费、不消耗模型额度；但 AstrBot 模型列表自带的「连通测试」会实际发送一条打招呼测试消息，消耗少量额度。另外，保存成功只代表协议握手通过，不等于实际对话一定可用。
 - **触发 429 限流问题**：
-  0.7.1 起已自动过滤 AstrBot 4.29.4 与 4.30 已知的失实本地能力声明，但这不等于完整支持 4.30（当前支持 `>=4.29.4,<4.30`）。若开启「使用电脑能力 → 本机环境」后仍出现 429，可暂在模型配置中改回「不允许任何环境」；这是针对该现象的临时对照，不是所有 429 的通用修复。
+  0.7.1 起已自动过滤 AstrBot 4.29.4 与 4.30 已知的失实本地能力声明，但这不等于完整支持 4.30（当前支持 `>=4.29.4,<4.31`；4.30 已通过 staging 冒烟，生产实机证据补记中）。若开启「使用电脑能力 → 本机环境」后仍出现 429，可暂在模型配置中改回「不允许任何环境」；这是针对该现象的临时对照，不是所有 429 的通用修复。
   0.7.2 另对 [#19](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/19) 的 Safe Mode 第 4 条规则实施结构锚定的等义改写，保留安全约束（实机已验收：不再出现该伪 429）；详见 [CHANGELOG](CHANGELOG.md)。
 - **只读诊断与统计指令**：
   - `/agy doctor`：进行无损连通性与会话自检。
   - `/agy cost` 查看各实例近 24 小时的缓存复用、Token 与进程池摘要。已结算的脱敏统计可跨插件重载恢复。
-  - `/agy quota` 手动查询官方 CLI 账号额度，`/agy usage [30|90|365]` 查看本地每日用量，`/agy help` 列出全部指令。
-  - 进入运行监控时按需更新账号额度，60 秒内优先使用缓存。也可点击「刷新额度」立即查询。
+  - `/agy quota` 查看官方 CLI 账号额度，`/agy quota refresh` 跳过额度缓存和失败冷却，立即查询。`/agy usage [30|90|365]` 查看本地每日用量，`/agy help` 列出全部指令。
+  - 进入运行监控时按需更新账号额度，60 秒内优先使用缓存。也可点击「刷新额度」立即查询。剩余额度通过官方 CLI 的 `/usage` 获取，目前 ACP 尚未提供原生额度查询接口，该方式在第三方客户端中的支持情况仍待官方确认。
   - QQ 私聊中 `/new` 正常、`/agy cost` 被当成聊天时，请在该会话实际使用的 AstrBot 配置「可用插件」中勾选 `astrbot_plugin_antigravity_acp` 并保存，再发 `/agy help`。
-- **工具跑得久之后出现 `TOOL_STALE` / `TOOL_TIMEOUT`，或回复与工具结果无关**：升级至含 #45 修复的 v0.8.6。工具执行超过 `tool_execution_timeout` 后，只要 ACP 会话仍存活且历史未被改写，晚带回的结果会用于一次无工具生成；否则返回 `TOOL_TIMEOUT` 且不自动重试。详情见 [宿主工具执行超时后的回填](docs/troubleshooting.md#宿主工具执行超时后的回填)。
+- **工具跑得久之后出现 `TOOL_STALE` / `TOOL_TIMEOUT`，或回复与工具结果无关**：确认已加载含 #45 修复的版本。宿主迟到的工具结果满足会话与原调用校验时可用于一次无工具生成，禁止重发工具。详见[宿主工具执行超时后的回填](docs/troubleshooting.md#宿主工具执行超时后的回填)。
 - **同一会话连续出现 `history_rewrite`**：升级至含 #33 修复的 v0.8.2 后，在同一会话连续发送消息，检查后续轮是否显示 `reused=true`。真实历史编辑等情况仍会触发重建。详情见 [会话复用排障](docs/troubleshooting.md#会话复用与历史重写)。
+- **工具回看图片后回复与图片无关，日志有 `TOOL_HISTORY` 并切到 fallback**：升级至含 #48 修复的 v0.9.0。宿主会在工具结果后追加一条图片消息，旧版把它当作被改写的历史。带图续轮仍要求标注与缓存路径逐一匹配，不匹配时照旧拒绝。
+- **带图消息报 `IMAGE_PATH 图片不在已授权媒体目录内`**：`media_roots` 未包含该图片所在的本地目录。宿主会把附加图片块（含其他插件注入的自动附图）落盘到 AstrBot 的 `data/temp`，Docker 下即 `/AstrBot/data/temp`，需加入 `media_roots` 后重载插件；QQ 直接发送的 http 图片走下载分支，不受此限（[#50](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/50)）。
+- **回复被莫名的指令块劫持（反复执行学习/规划、模型复述 `/learn`、`/plan`）**：升级至含 #58 修复的 v0.9.3。历史、工具结果与插件注入文本中的斜杠命令会被 `agy acp` 扫描执行；v0.9.3 起包装体转义 `/`、纯文本插入零宽字符并按会话命令名单防护。若仍出现，先确认版本与命中的命令词，已知边界见 [CHANGELOG 0.9.3](./CHANGELOG.md#0932026-11-30)。
 
 ---
 
@@ -118,13 +123,34 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 
 *(完整历史见 [`CHANGELOG.md`](./CHANGELOG.md))*
 
+- **v0.9.4**（2026-11-30）
+  - 额度查询失败可诊断：CLI 版本探测按可执行文件复用，临时目录清理失败不再覆盖查询结果，失败日志记录阶段、错误分类、退出码与耗时；新增 `/agy quota refresh` 跳过缓存与失败冷却立即查询（[#60](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/60) · [PR #61](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/61)）。
+  - 验证范围与未验证项见 [CHANGELOG 0.9.4](./CHANGELOG.md#0942026-11-30)。
+- **v0.9.3**（2026-11-30）
+  - 修复 `agy acp` 把历史、工具交换与插件注入文本中的 `/learn`、`/plan` 等当成真命令执行、注入 `<LEARN>`/`<PLAN>` 指令块劫持回复甚至多轮死循环的问题：JSON 包装体把 `/` 转义为 `\u002f`，纯文本对已注册命令插入零宽字符，含斜杠的首轮最多等 250 ms 接收会话命令通告（[#58](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/58) · [PR #59](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/59)）。
+  - 已知边界：以命令名开头的路径（如 `/plan.txt`）可能被改写；模型可能复述带零宽字符的命令。
+  - 验证范围与未验证项见 [CHANGELOG 0.9.3](./CHANGELOG.md#0932026-11-30)。
+- **v0.9.2**（2026-11-29）
+  - 修复 ACP 累计用量被宿主当成上下文占用、短会话在工具轮之后反复触发上下文压缩的问题：ACP 请求改由宿主计数器按当前消息与工具结果重新估算，`LLMResponse` 不再携带累计用量（[#56](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/56) · [PR #57](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/57)）。
+  - ACP 累计用量仍由插件运行监控与 `/agy cost` 记录；AstrBot 4.29.4 原生用量统计会缺少 ACP 部分。旧会话无需手动清理。
+  - 验证范围与未验证项见 [CHANGELOG 0.9.2](./CHANGELOG.md#0922026-11-29)。
+- **v0.9.1**（2026-11-28）
+  - 纯聊天、禁用工具、`tool_choice=none`、无工具收尾与自检不再走 `--agent` 自定义智能体，统一用官方 CLI 的默认 Agent + `workspace/AGENTS.md` 承载人设与护栏。自 CLI `1.5.17` 起自定义 Agent 按 4 倍计入 Gemini 额度，此改动让日常 `chat` 流量回到 1 倍（[#52](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/52) · [PR #53](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/53)）。
+  - 自检同步透传 `agy_customizations_mode`，旧 CLI 开 `minimal` 时自检即阻断，不再出现自检报绿而对话全 `UNSUPPORTED`；无工具会话遇到未登记内置工具补齐 `no_retry`/`no_fallback`，拒止文案不再向纯聊天用户建议切换模式；护栏补齐全部声明工具及 `read_url`/`execute_url`/`swarm` 等禁令（[PR #54](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/54)）。
+  - 注意：默认 Agent 会向模型声明内置工具，纯聊天对 `search_web` 等免事前审批工具改为依赖护栏 + 事后中止，不再有旧版 `tools: []` 的声明级隔离。
+  - 验证范围与未验证项见 [CHANGELOG 0.9.1](./CHANGELOG.md#0912026-11-28)。
+- **v0.9.0**（2026-11-28）
+  - 修复：模型调用看图类工具后，回复与图片无关或直接掉到备用模型（`TOOL_HISTORY`）。宿主会在工具结果之后再追加一条图片消息，旧版把它当作被改写的历史；现在带图的续轮正常完成，不匹配的仍照旧拒绝。
+  - 工具结果里的图片经 MCP 回传给官方 CLI；CLI 不支持图片时只送文本标注。
+  - 每日用量热力图修复悬停抽动与月标重叠；监控页新增可折叠的「历史调用记录」面板（只读接口 `GET monitor/turns`）。
+  - 升级须知：`media_roots` 需包含宿主落盘图片的目录（Docker 默认 `/AstrBot/data/temp`），否则自动附图会报 `IMAGE_PATH` 并整轮 fallback。
+  - 验证范围与未验证项见 [CHANGELOG 0.9.0](./CHANGELOG.md#0902026-11-28)。
 - **v0.8.6**：工具执行超时后晚带回的结果在会话、运行与历史都匹配时重建一次无工具生成，不再抛 `TOOL_STALE` 或切到 fallback；不匹配时返回 `TOOL_TIMEOUT`。跑满步数后的收尾请求不再报 `TOOL_CONTEXT`（[#45](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/45) · [PR #46](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/46)）。
 - **v0.8.5**：额度按需自动刷新、60 秒缓存与失败冷却；新增有界 SQLite 监控明细持久化（24 小时、每实例最多 100 轮），重载后恢复请求、耗时、Token 与复用统计，存储异常时降级为内存统计（[#43](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/43) · [PR #44](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/44)）。
 - **v0.8.4**：新增独立「工具权限」页签（`setup/tool-policy`）、官方 CLI 账号额度查询（`setup/quota-refresh` / `monitor/quota`）与本地每日用量热力图（`monitor/daily/*`），精简工具权限说明、汉化额度窗口与折叠长列表并重构 `/agy` 管理员指令可读性（[#38](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/38) · [PR #39](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/39)）；完成 CLI `1.5.18` 原生工具协议实测，开放 `read_file` 至 `1.5.18` 与只读分页校验，解除原生工具对宿主 MCP 非空的依赖并修正非搜索拒止文案（[#41](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/41) · [PR #42](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/42)）。
 - **v0.8.3**：重构「运行监控 / 模型管理 / 环境与认证」三标签页、新增原位编辑（`provider-update`）与配置漂移修复（`provider-repair`）、支持受控默认迁移及思考「跟随全局」明示（[#36](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/36) · [PR #37](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/37)）。
 - **v0.8.2**：修复临时用户文本导致的会话误重建，覆盖普通续聊及工具回填。[#35](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/35)
-- **v0.8.1**：替换为 feat/ui-redesign 原生可视化前端，兼容监控 v2 与复制降级，保留 v0.8.0 后端（实机待 #31）。
-- **v0.8.0**：原生 Dashboard 重构、默认模型路由核对、当前用户输入与历史分离、历史图片预算修复、无正文且未交接工具时的安全 fallback、持久失败诊断（[#34](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/34)；实机待 #31）。
+- **v0.8.0**：原生 Dashboard 重构、默认模型路由核对、当前用户输入与历史分离、历史图片预算修复、无正文且未交接工具时的安全 fallback、持久失败诊断（[#34](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/34)）。
 - **v0.7.5**：修复设置面板复制按钮在 sandbox iframe + 非 HTTPS 下全部失效（#28）——三级降级复制、按钮就地反馈、授权链接「在新标签打开」；轮询差量渲染与 5/10/20/30s 退避、bfcache 恢复、监控重建签名跳过、浅色对比度达 AA、三态主题持久化等 21 项 UI 修正（[#29](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/29)）。
 - **v0.7.4**：修复会话重建时历史窗口图片被重复提取为当前轮附件（#24）——仅当前最新用户消息的图片随请求附带，历史图在转录中保留哈希占位；跨轮重发同图不被误去重，预算裁剪不丢当前轮图片；当时仍会预检历史图片（该限制在 v0.8.0 修复）；新增 8 项单元回归与 3 项会话级集成测试（[#25](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/25)）。
 - **v0.7.3**：修复 Python 3.12+ 工具桥关闭死锁与同会话并发请求误杀活跃工具轮；补全 `anyOf`/联合类型数组 schema 适配；无损剥离 PNG 压缩辅助块并支持 8 位索引色；CLI 探测缓存、长历史二分裁剪与 ZIP 归档瘦身（[#22](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/22)）。
@@ -137,21 +163,12 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 
 # 🤖 给 Agent 看的上下文
 
-先读 [AGENTS.md](AGENTS.md)。当前版本以 [metadata.yaml](metadata.yaml) 为准，支持 AstrBot **`>=4.29.4,<4.30`**、Python **3.11+**。历次变更与验收见 [CHANGELOG](CHANGELOG.md)。
+先读 [AGENTS.md](AGENTS.md)，版本与宿主范围见 [metadata.yaml](metadata.yaml)。模型与认证只走官方 CLI，内置工具默认拒绝。输出或工具交接后的失败禁止自动重放。已核验的工具结果可作为文本历史用于一次无工具生成。
 
-| 当前契约 | 详细说明与证据入口 |
-| --- | --- |
-| 模型请求只走官方 `agy acp` stdio；每会话隔离目录，认证由官方 CLI 管理，不读取或记录凭据内容 | [架构与认证](docs/architecture.md)，[启动/登录排障](docs/troubleshooting.md#启动登录与模型设置) |
-| 内置工具默认拒绝。Linux + CLI 1.5.17 / 1.5.18 可单独启用隔离工作区顶层 `.txt` 只读授权（含 `StartLine`/`EndLine`/`ByteOffset`）。联网搜索可作为实验性开关单独开启（默认关闭）：CLI 不请求审批，插件只能在通知到达后中止，发现时请求可能已发出。两项均可脱离宿主 MCP 独立启用。`edit_file`、`write_file`、终端、浏览器及 `1.5.18` 调度/子代理/工作流工具保持拒绝；文本读取与搜索均与 MCP 共用次数预算 | [MCP 权限与 schema](docs/architecture.md#mcp-的两层权限与两份-schema)，[#41 调查报告](docs/issue41-builtin-tools-probe.md)，[#12 排障](docs/troubleshooting.md#empty权限拒绝与-12) |
-| 模型 schema 适配（含 `anyOf`/联合类型数组）与宿主原始契约独立；执行按原始 schema 校验，两者均参与工具指纹 | [#13 参数排障](docs/troubleshooting.md#tool_arguments-与-13) |
-| 默认严格会话复用；活跃工具轮等待回填期间同会话并发新请求按 `queue_timeout` 排队隔离；已输出可见正文、交接工具或进入工具续轮后失败禁止重试/fallback；仅思考/进度且未交接的失败可保留显式 fallback 资格 | [会话与防重放](docs/architecture.md#会话历史与防重放) |
-| system 仅过滤已知宿主能力声明并定点兼容改写已知 Safe Mode 单句；4.30 文案处理不是 4.30 宿主兼容证明；`content_429_candidate` 是候选遥测，不是上游根因 | [过滤与 429 边界](docs/architecture.md#system-过滤与-429-的证据边界)，[#14 / #19 排障](docs/troubleshooting.md#rate_limit--quota-与-14) |
-| 检测/保存不等于真实生成；用量缺失保留未知；监控只读现有脱敏快照，不发模型请求 | [排障 SOP](docs/troubleshooting.md)，[实机验收分层](docs/testing.md#实机验收) |
-| 工具/图片默认关闭，要求插件与宿主双开关；PNG 校验 CRC 后剥离压缩辅助块并支持 8 位索引色；不支持音频、视频、PDF 或图片生成；会话重建时仅附带当前最新用户消息中的图片，历史图保留哈希占位 | [关键配置](docs/architecture.md#关键配置)、[配置 schema](_conf_schema.json) |
-
-当前宿主定点兼容与退役条件见 [兼容补丁登记](docs/compatibility.md)，过期施工书与剩余事项见 [计划状态索引](docs/plan-status.md)。
-
-开发时按 [测试与交付规范](docs/testing.md) 记录通过/失败/跳过、环境与实机边界。定位错误直接用 [故障 → 源码 → 测试索引](docs/architecture.md#故障定位索引)，无需先读旧施工书。
+- 改模型、路由、权限、额度或监控接口，读[对应接口](docs/api.md)。
+- 改会话、工具桥、防重放或持久化，定位[架构中的对应章节](docs/architecture.md)。
+- 查报错，直接用[症状 → 源码 → 测试 → 排障](docs/troubleshooting.md#故障定位索引)。
+- 开发与交付按[测试规范](docs/testing.md)，历史验收范围查[计划状态](docs/plan-status.md)。
 
 ---
 

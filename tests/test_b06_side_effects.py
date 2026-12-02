@@ -3,12 +3,13 @@
 import ast
 import asyncio
 import copy
+import os
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 # Ensure offline astrbot stubs are present before importing agy_provider
 from tests import astrbot_stub  # noqa: F401
@@ -66,6 +67,7 @@ def _ensure_provider_stubs():
     core_provider = sys.modules.get("astrbot.core.provider") or types.ModuleType("astrbot.core.provider")
     sys.modules["astrbot.core.provider"] = core_provider
     entities = types.ModuleType("astrbot.core.provider.entities")
+    entities.LLMResponse = _LLMResponse
     entities.TokenUsage = _TokenUsage
     entities.ProviderType = types.SimpleNamespace(CHAT_COMPLETION="chat_completion")
     sys.modules["astrbot.core.provider.entities"] = entities
@@ -84,8 +86,10 @@ _LLMResponse, _DATA_ROOT = _ensure_provider_stubs()
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
 from agy_provider.host_compat import install_host_compat, uninstall_host_compat
+from agy_provider import provider as provider_module
 from agy_provider.provider import OWNER, AgyProvider
-from agy_provider.telemetry import TelemetryTracker, failure_snapshot, start_diagnostics, stop_diagnostics
+from agy_provider.sessions import Runtime
+from agy_provider.telemetry import failure_snapshot, start_diagnostics, stop_diagnostics
 from agy_provider.tools import PendingCall, ToolBroker, ToolSnapshot
 from agy_provider.transport import Event
 
@@ -99,6 +103,8 @@ DEFAULT_RUNNER_SOURCE = (
     / "runners"
     / "tool_loop_agent_runner.py"
 )
+HOST_RUNNER_SOURCE = os.environ.get("AGY_HOST_RUNNER_SOURCE")
+RUNNER_SOURCE = Path(HOST_RUNNER_SOURCE) if HOST_RUNNER_SOURCE else DEFAULT_RUNNER_SOURCE
 
 
 class _EmptyModelOutputError(Exception):
@@ -131,9 +137,7 @@ class _Retrying:
 
 
 def _make_4294_runner_cls(streaming_mode: bool = True):
-    source_text = DEFAULT_RUNNER_SOURCE.read_text(encoding="utf-8") if DEFAULT_RUNNER_SOURCE.is_file() else None
-    if source_text is None:
-        return None
+    source_text = RUNNER_SOURCE.read_text(encoding="utf-8")
 
     class Runner4294:
         EMPTY_OUTPUT_RETRY_ATTEMPTS = 2
@@ -144,7 +148,6 @@ def _make_4294_runner_cls(streaming_mode: bool = True):
             self.provider = provider
             self.fallback_providers = list(fallbacks)
             self.streaming = streaming
-            self._abort_signal = asyncio.Event()
             self.request_max_retries = 0
             self._func_tool = None
             self.run_context = types.SimpleNamespace(messages=[{"role": "user", "content": "hi"}])
@@ -157,6 +160,8 @@ def _make_4294_runner_cls(streaming_mode: bool = True):
 
         async def reset(self, provider, request, tool_schema_mode="full"):
             self.provider = provider
+            self.req = request
+            self._abort_signal = asyncio.Event()
 
         async def step_until_done(self):
             if False:
@@ -208,7 +213,7 @@ def _make_4294_runner_cls(streaming_mode: bool = True):
         "anext": anext,
         "logger": Mock(),
     }
-    exec(compile(exec_mod, str(DEFAULT_RUNNER_SOURCE), "exec"), ns)
+    exec(compile(exec_mod, str(RUNNER_SOURCE), "exec"), ns)
     Runner4294._iter_llm_responses = ns["_iter_llm_responses"]
     Runner4294._iter_llm_responses_with_fallback = ns["_iter_llm_responses_with_fallback"]
     return Runner4294
@@ -229,36 +234,20 @@ class _BackupProvider:
         yield _LLMResponse(role="assistant", completion_text="backup-ok", is_chunk=False)
 
 
-class _ScriptedRuntime:
-    def __init__(self, settings: Settings, stream_fn):
-        self.settings = settings
-        self.telemetry = TelemetryTracker(cost_log_enabled=False)
-        self.failure_guard = types.SimpleNamespace(
-            check=self._allow,
-            release_probe=lambda scope: None,
-            record_failure=lambda *a, **k: None,
-            record_success=lambda *a, **k: None,
-        )
-        self.turns = {}
-        self.entry_locks = {}
-        self.callers = 0
-        self.model_cache = []
+class _ScriptedRuntime(Runtime):
+    def __init__(self, settings: Settings, root: Path, stream_fn):
+        super().__init__(settings, root)
         self._stream_fn = stream_fn
+        self.stream_calls = 0
 
-    async def _allow(self, *a, **k):
-        return types.SimpleNamespace(allowed=True, half_open_scope=None, code=None, origin_turn_id=None, retry_after=0)
-
-    async def stream(self, request, key, model, effort, *args, meter=None, **kwargs):
-        source = self._stream_fn(request, key, model, effort, *args, meter=meter)
+    async def stream(self, request, key, model, effort, snapshot=None, *, meter=None, **kwargs):
+        source = self._stream_fn(request, key, model, effort, snapshot, meter=meter)
+        self.stream_calls += 1
         try:
             async for item in source:
                 yield item
         finally:
             await source.aclose()
-
-    async def close(self):
-        self.turns.clear()
-
 
 class _FakeFuncTool:
     def __init__(self, name="write_record"):
@@ -279,19 +268,31 @@ def _make_agy_provider(settings: Settings, stream_fn, pid="agy_primary"):
         {},
     )
     provider.settings = settings
-    provider.runtime = _ScriptedRuntime(settings, stream_fn)
+    provider.runtime = _ScriptedRuntime(settings, provider.runtime.root, stream_fn)
     return provider
 
 
-@unittest.skipUnless(DEFAULT_RUNNER_SOURCE.is_file(), "AstrBot v4.29.4 tool_loop_agent_runner.py required")
+@unittest.skipUnless(
+    HOST_RUNNER_SOURCE or DEFAULT_RUNNER_SOURCE.is_file(),
+    "Set AGY_HOST_RUNNER_SOURCE to the AstrBot v4.29.4 runner",
+)
 class B06SideEffectAndFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="agy-b06-test-")
         self.addCleanup(self.temp.cleanup)
+        self.addCleanup(_DATA_ROOT.__setitem__, 0, _DATA_ROOT[0])
         _DATA_ROOT[0] = self.temp.name
         self.settings = Settings(enable_tools=True, max_pending=8, max_concurrent=4)
-        start_diagnostics(Path(self.temp.name) / "diag")
         self.addCleanup(stop_diagnostics)
+        start_diagnostics(Path(self.temp.name) / "diag")
+
+    async def _make_runner(self, runner_cls, stream_fn, *, streaming=True):
+        agy = _make_agy_provider(self.settings, stream_fn)
+        self.addAsyncCleanup(agy.terminate)
+        backup = _BackupProvider()
+        runner = runner_cls(agy, [backup], streaming=streaming)
+        await runner.reset(agy, runner.req)
+        return agy, backup, runner
 
     async def _run_fallback(self, runner):
         responses = []
@@ -315,18 +316,16 @@ class B06SideEffectAndFallbackTests(unittest.IsolatedAsyncioTestCase):
                 (lambda: AgyError("EMPTY", "0 chunks"), "zero_chunks_agy_error"),
             ):
                 with self.subTest(streaming=streaming, case=case_name):
-                    async def stream_fn(req, key, model, effort, *, meter=None, exc_factory=exc_factory, case_name=case_name):
+                    async def stream_fn(req, key, model, effort, snapshot, *, meter=None):
                         if case_name != "zero_chunks_agy_error":
                             yield Event("thought", "Thinking internally...")
                             yield Event("text", "   \n\t  ")
                         raise exc_factory()
 
-                    agy = _make_agy_provider(self.settings, stream_fn)
-                    backup = _BackupProvider()
-                    runner = Runner(agy, [backup], streaming=streaming)
-                    runner._func_tool = None
+                    agy, backup, runner = await self._make_runner(Runner, stream_fn, streaming=streaming)
                     resps = await self._run_fallback(runner)
 
+                    self.assertEqual(agy.runtime.stream_calls, 1)
                     self.assertEqual(backup.calls, 1)
                     self.assertTrue(any(r.completion_text == "backup-ok" for r in resps))
 
@@ -337,13 +336,11 @@ class B06SideEffectAndFallbackTests(unittest.IsolatedAsyncioTestCase):
 
         for exc in (AgyError("UPSTREAM", "mid-stream fail"), RuntimeError("ordinary crash after text")):
             with self.subTest(exc=type(exc).__name__):
-                async def stream_fn(req, key, model, effort, *, meter=None, exc=exc):
+                async def stream_fn(req, key, model, effort, snapshot, *, meter=None):
                     yield Event("text", "已输出可见正文")
                     raise exc
 
-                agy = _make_agy_provider(self.settings, stream_fn)
-                backup = _BackupProvider()
-                runner = Runner(agy, [backup], streaming=True)
+                _, backup, runner = await self._make_runner(Runner, stream_fn)
                 resps = await self._run_fallback(runner)
 
                 self.assertEqual(backup.calls, 0)
@@ -372,12 +369,11 @@ class B06SideEffectAndFallbackTests(unittest.IsolatedAsyncioTestCase):
                     yield Event("thought", "正在准备写操作进度...\n")
                     raise exc
 
-                agy = _make_agy_provider(self.settings, stream_pre_fail)
-                backup = _BackupProvider()
-                runner = Runner(agy, [backup], streaming=True)
+                agy, backup, runner = await self._make_runner(Runner, stream_pre_fail)
                 runner._func_tool = _FakeFuncTool("write_record")
 
                 resps = await self._run_fallback(runner)
+                self.assertEqual(agy.runtime.stream_calls, 1)
                 self.assertEqual(writes[0], 0)
                 self.assertEqual(backup.calls, 1)
                 self.assertTrue(any(r.completion_text == "backup-ok" for r in resps))
@@ -389,9 +385,10 @@ class B06SideEffectAndFallbackTests(unittest.IsolatedAsyncioTestCase):
                 broker = ToolBroker(ToolSnapshot(_FakeFuncTool("write_record")), self.settings)
                 call = PendingCall(id="call-w1", name="write_record", arguments={"v": "row-1"},
                                    future=asyncio.get_running_loop().create_future(), created_at=0.0)
+                broker.turn_active = True
                 broker.pending[call.id] = call
                 client = types.SimpleNamespace(
-                    alive=True, prompt_terminal=False,
+                    alive=True, active=True, prompt_terminal=False,
                     prompt_deadline=asyncio.get_running_loop().time() + 60,
                     failure_event=asyncio.Event(), failed=None,
                 )
@@ -401,10 +398,9 @@ class B06SideEffectAndFallbackTests(unittest.IsolatedAsyncioTestCase):
                     yield Event("tools", result={"call": call, "broker": broker, "client": client})
                     # After ToolTurn resumes, never reach done if cancelled/timeout
 
-                agy = _make_agy_provider(self.settings, stream_with_handoff)
-                backup = _BackupProvider()
-                runner = Runner(agy, [backup], streaming=True)
+                agy, backup, runner = await self._make_runner(Runner, stream_with_handoff)
                 runner._func_tool = _FakeFuncTool("write_record")
+                self.addAsyncCleanup(broker.close)
 
                 if lose_mode == "continuation_stale":
                     # Hand off works cleanly, write executes once (receipt/save fails or tool_calls_result triggers error)
@@ -432,15 +428,16 @@ class B06SideEffectAndFallbackTests(unittest.IsolatedAsyncioTestCase):
                     # Hand off tool call cleanly, execute write once, then consumer/post-handoff failure occurs
                     gen = runner._iter_llm_responses_with_fallback()
                     got_tools = False
-                    async for resp in gen:
-                        if resp.tools_call_ids == [call.id]:
-                            got_tools = True
-                            self.assertEqual(call.state, "unknown")
-                            writes[0] += 1  # Write handler actually entered ONCE!
-                            # Lose completion receipt: simulate failure before tool result closes!
-                            break
-                    self.assertTrue(got_tools)
-                    await gen.aclose()
+                    try:
+                        async for resp in gen:
+                            if resp.tools_call_ids == [call.id]:
+                                got_tools = True
+                                self.assertEqual(call.state, "unknown")
+                                writes[0] += 1  # Simulate the host write before losing its receipt.
+                                break
+                        self.assertTrue(got_tools)
+                    finally:
+                        await gen.aclose()
                     self.assertEqual(writes[0], 1)
                     self.assertEqual(backup.calls, 0)
                     self.assertEqual(call.state, "unknown")
@@ -449,12 +446,13 @@ class B06SideEffectAndFallbackTests(unittest.IsolatedAsyncioTestCase):
                     for pending_turn in list(agy.runtime.turns.values()):
                         await pending_turn.close()
 
-                    # Now test host failing inside _iter_llm_responses AFTER handoff within the same _iter_llm_responses_with_fallback loop:
-                    # because _iter_llm_responses_with_fallback yields the non-chunk tools response and returns (closing executor),
-                    # closing raises inside finally/aclose (before fallback loop exits try:), OR failure occurs after handoff.
+                    # Inject the lost tool response after broker handoff, inside
+                    # the active request. The host treats a final tool response
+                    # as terminal and does not await a later stream finalizer.
                     broker2 = ToolBroker(ToolSnapshot(_FakeFuncTool("write_record")), self.settings)
                     call2 = PendingCall(id="call-w2", name="write_record", arguments={"v": "row-2"},
                                         future=asyncio.get_running_loop().create_future(), created_at=0.0)
+                    broker2.turn_active = True
                     broker2.pending[call2.id] = call2
                     writes2 = [0]
 
@@ -462,42 +460,29 @@ class B06SideEffectAndFallbackTests(unittest.IsolatedAsyncioTestCase):
                         yield Event("thought", "正在准备写操作进度...\n")
                         yield Event("tools", result={"call": call2, "broker": broker2, "client": client})
 
-                    agy2 = _make_agy_provider(self.settings, stream_handoff_then_fail)
-                    backup2 = _BackupProvider()
-                    runner2 = Runner(agy2, [backup2], streaming=True)
+                    agy2, backup2, runner2 = await self._make_runner(Runner, stream_handoff_then_fail)
                     runner2._func_tool = _FakeFuncTool("write_record")
 
-                    orig_stream = agy2.text_chat_stream
+                    def lose_tool_response(**kwargs):
+                        if kwargs.get("tools_call_ids") != [call2.id]:
+                            return _LLMResponse(**kwargs)
+                        self.assertTrue(call2.delivered)
+                        writes2[0] += 1
+                        if lose_mode == "ordinary_exc_after_write":
+                            raise RuntimeError("lost receipt writing artifact")
+                        if lose_mode == "agy_timeout_after_write":
+                            raise AgyError("TOOL_TIMEOUT", "lost receipt")
+                        raise asyncio.CancelledError()
 
-                    async def host_post_handoff_fail(**kw):
-                        inner = orig_stream(**kw)
-                        handed = False
-                        try:
-                            async for r in inner:
-                                if r.tools_call_ids:
-                                    handed = True
-                                    writes2[0] += 1
-                                yield r
-                        finally:
-                            await inner.aclose()
-                            if handed:
-                                if lose_mode == "ordinary_exc_after_write":
-                                    raise RuntimeError("lost receipt writing artifact")
-                                if lose_mode == "agy_timeout_after_write":
-                                    raise AgyError("TOOL_TIMEOUT", "lost receipt")
-                                raise asyncio.CancelledError()
-
-                    agy2.text_chat_stream = host_post_handoff_fail
                     gen2 = runner2._iter_llm_responses_with_fallback()
-                    seen_out = []
                     try:
-                        if lose_mode == "cancelled_after_write":
-                            with self.assertRaises(asyncio.CancelledError):
-                                async for item in gen2:
-                                    seen_out.append(item)
-                        else:
-                            async for item in gen2:
-                                seen_out.append(item)
+                        with patch.object(provider_module, "LLMResponse", lose_tool_response):
+                            if lose_mode == "cancelled_after_write":
+                                with self.assertRaises(asyncio.CancelledError):
+                                    async for _ in gen2:
+                                        pass
+                            else:
+                                seen_out = [item async for item in gen2]
                     finally:
                         await gen2.aclose()
                         for turn in list(agy2.runtime.turns.values()):
@@ -515,13 +500,11 @@ class B06SideEffectAndFallbackTests(unittest.IsolatedAsyncioTestCase):
         install_host_compat(Runner, owner=OWNER, logger=Mock())
         self.addCleanup(uninstall_host_compat, Runner)
 
-        async def stream_fn(req, key, model, effort, *, meter=None):
+        async def stream_fn(req, key, model, effort, snapshot, *, meter=None):
             yield Event("text", "分段1")
             raise RuntimeError("fail after yield")
 
-        agy = _make_agy_provider(self.settings, stream_fn)
-        backup = _BackupProvider()
-        runner = Runner(agy, [backup], streaming=True)
+        _, backup, runner = await self._make_runner(Runner, stream_fn)
         gen = runner._iter_llm_responses_with_fallback()
         try:
             # Advance each anext(gen) inside a separate asyncio task!

@@ -1,37 +1,45 @@
 # 计划与历史资料状态索引
 
-> 核对日期 **2026-11-26**。当前版本见 [metadata.yaml](../metadata.yaml)，发布与实测证据见 [CHANGELOG](../CHANGELOG.md)、[testing.md](testing.md) 和关联 PR/Issue。
+2026-12-02 核对基线：main / v0.10.0 `5a290e1`（PR #73 发版，收口审计专项五个 PR），包含 CLI 执行权限细分、认证与网络错误分类、CLI 能力缓存失效修复，以及会话池并发、ACP/MCP 防重放、前端模块化与单会话受控重建；宿主范围放宽为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据仅适用于所述提交、环境和场景。Issue 的关闭与验收是独立状态。
 
-## 当前有效资料
+## 近期已实现及证据范围
 
-- [AGENTS.md](../AGENTS.md)：Agent 工作入口、安全边界、开发流程。
-- [architecture.md](architecture.md)、[troubleshooting.md](troubleshooting.md)、[testing.md](testing.md)：当前架构、排障和分层验收。
-- [兼容补丁登记](compatibility.md)：#14、#19、#33、4.29.4 fallback 等宿主适配及协议边界。
-- [WebUI 观测面板计划](webui-observability-dashboard-plan.md)：P0 已落地；未勾选的 P1/P2 是可选积压功能，不是排期发布承诺。
+| Issue / PR | 已实现 | 已验证与仍缺证据 |
+| --- | --- | --- |
+| [#36](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/36) / [#37](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/37) | 模型原位编辑、配置漂移修复、受控默认迁移及影响预览 | PR 有离线和 Ubuntu/Windows CI，发行记录有 AstrBot 容器加载。真实 iframe 的主题、剪贴板和交互矩阵未完整记录。 |
+| [#38](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/38) / [#39](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/39) | 工具逐项权限、实验性搜索、官方额度、每日用量和管理员指令 | PR 有离线、CI 和 CLI 搜索观测；事后取消且未收到结果帧的记录不能证明联网请求未发出。QQ 完整端到端覆盖未确认。 |
+| [#41](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/41) / [#42](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/42) | 原生注册表、Linux 只读分页、无宿主 MCP 解耦 | PR 有离线、CI 及 Linux Docker / 官方 CLI 1.5.18 的无生成与无 MCP 分页冒烟。Windows/macOS 的原生读取未验证，其他 CLI 版本按当前能力门槛。写入梯队主动延期，继续拒绝。 |
+| [#43](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/43) / [#44](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/44) | 额度按需刷新，明细跨重载恢复 | PR 有离线、CI，及 Linux Docker 真实 CLI 额度、运行时重建和另启进程恢复。管理员 iframe 验收及带生产历史样本的宿主整进程重启未记录。 |
+| [#45](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/45) / [#46](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/46) | 执行超时后的迟到结果恢复、步数用尽的无工具收尾 | [发行记录](../CHANGELOG.md#0862026-11-27) 记载 [CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/45871142042) 四组通过、AstrBot 4.29.4 runner 源码离线回归，以及 Linux Docker / AstrBot 4.29.4 实机部署与一轮 webchat 验证。长工具场景未在实机复现，原故障中 fallback 日志与实际切换不符的原因仍未知。 |
+| [#48](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/48) / [#49](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/49) | 带图工具结果的续轮校验、MCP 图片回传与续轮判定连带修复 | [发行记录](../CHANGELOG.md#0902026-11-28) 记载 CI 四组通过与合并后离线回归；2026-11-28 在 Linux Docker / AstrBot 4.29.4 / 官方 CLI 实机以 webchat 复现并确认修复（`TOOL_HISTORY` 48 小时 5 次降为 0）。工具真正返回图片时 MCP `image` 块送达 CLI 的路径仅离线覆盖。连带排查出的 [#50](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/50) 为线上 `media_roots` 配置问题，已改配置验证，不涉及代码。 |
+| [#51](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/51) | 热力图悬停与月标修复、只读 `monitor/turns` 与历史调用记录面板 | PR 记载离线 Python/Node 回归与 CI 四组通过；v0.9.0 已部署 Linux Docker / AstrBot 4.29.4 实机（容器内回归 389 项通过、加载无报错），面板交互由维护者验收，`monitor/turns` 未经自动化实机调用验证。 |
+| [#52](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/52) / [#53](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/53) | 纯聊天与无工具路径改用默认 Agent + `AGENTS.md`，以及 `probe` 精简透传、未登记工具防重放与护栏/文档跟进加固 | PR #53 与跟进分支均有 Windows/Linux 离线回归（394 项，含 AstrBot 4.29.4 真实 runner 源码）及 Linux Docker / CLI `1.5.19` 实机 `probe`（`inherit`/`minimal`）、两轮会话复用、护栏拒止与 `/AstrBot/AGENTS.md` 无穿透核查。单账号精确额度倍率 A/B（沿用上游 `#1890`）、QQ/webchat 长对话与 Windows/macOS 实机未验证；CLI `1.5.19` 原生 `read_file` 保持 `unverified`。 |
+| [#58](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/58) / [#59](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/59) | 历史、工具交换与瞬态上下文的斜杠命令隔离，会话命令通告采集与首轮发现窗口 | [发行记录](../CHANGELOG.md#0932026-11-30) 记载 CI 八任务通过、合并后本地回归 408 项与 Node 47 项通过；PR 记载 `xiaoyu` 容器（AstrBot 4.29.4 / Python 3.12.13 / CLI 1.5.20）`inherit` 与 `minimal` 两模式的首轮/复用轮生成、命令通告到达与官方 CLI `steps` 复核。以命令名开头的路径改写行为在官方 CLI 中未验证；Windows/macOS 实机未验证。 |
+| [#60](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/60) / [#61](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/61) | 额度查询阶段诊断、CLI 版本探测复用、临时目录清理隔离与 `/agy quota refresh` | [发行记录](../CHANGELOG.md#0942026-11-30) 记载 CI 八任务通过、合并后本地回归 408 项与 Node 47 项通过。Windows 自定义代理现场的耗时来源、阶段日志可读性与真实 Windows/macOS 实机未验证；PR 交接明确离线与实机验证由维护者接手。 |
+| [#63](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/63) / [#64](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/64) | 会话生命周期与冷启动目录独占、池锁状态化、淘汰/回收/停机统一关闭任务、绝对截止时间；混合 fallback 按候选切换 schema 与临时会话身份；AstrBot 4.30 beta runner/manager 阶段性适配 | [发行记录](../CHANGELOG.md#0952026-12-01) 记载 PR CI 与合并后 `2d723a9` 回归全绿；2026-12-01 `shanghai` 实机（宿主 Python 3.13.5 与 AstrBot 4.29.4 容器 Python 3.12.13）全量 428 项通过、11 项 Windows 专属跳过，B06 4/4、`test_host_replay` + `test_routing` 20 项未跳过（注入官方 v4.30.0-beta.2 源码），交叉回归 87 项通过。真实 iframe、真实 CLI 生成与工具调用、Windows/macOS、4.30 完整宿主与生产部署未验证。 |
+| [#63](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/63) / [#65](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/65) | 深浅主题热力图色阶修正；一键复制脱敏诊断报告与 `.github/ISSUE_TEMPLATE/bug_report.yml` | [发行记录](../CHANGELOG.md#0952026-12-01) 记载 Node 53/53、Python 全量回归与 CI 全绿。诊断报告的真实 iframe 交互（360px、主题切换、HTTP/HTTPS 剪贴板与降级）未在实机执行；报告字段白名单与脱敏由离线回归覆盖。 |
+| [#66](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/66) / [#67](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/67) | POSIX CLI 执行权限细分诊断、`credential` + EOF 归 `TLS` 的分类修正、额度查询同分类、CLI 原子替换后能力缓存重新核对 | [发行记录](../CHANGELOG.md#0962026-12-02) 记载 PR #67 CI 四矩阵全绿；Windows 本地 413 项通过（3.12 注入宿主源码 422 项）、Node 55 项、注入 4.29.4/4.30.0-beta.2 runner/manager 52 项回归通过。真实 CLI 自更新失权、容器卷/ACL/noexec、真实 Google 刷新或代理断流、真实 iframe 与生产部署未验证。 |
+| [#63](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/63) / [#68](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/68) [#70](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/70) [#69](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/69) [#72](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/72) [#71](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/71) 与 [v0.10.0](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.10.0) | 审计专项收口：固定 4.29.4 runner 契约 CI、CLI 变更失效与能力证据刷新；会话池并发/资源生命周期与 ACP/MCP 工具防重放加固；防御性安全边界、路由与配置漂移修复、4.30.0 正式版契约适配；前端零构建模块化与状态竞态修复；单会话脱敏诊断与受控重建。宿主范围放宽至 `>=4.29.4,<4.31` | [发行记录](../CHANGELOG.md#01002026-12-02) 记载五个 PR CI 全绿、Windows/Linux 离线全量回归（413–465 项）与注入 4.29.4 / 4.30.0-beta.2 / 4.30.0 正式版 runner/manager 的定向回归。2026-12-02 `shanghai` 以官方 AstrBot 4.30.0 镜像（Python 3.12.16）+ 生产数据副本完成 staging 冒烟（插件加载、host_compat、CLI 检测 `passed`、CLI 1.5.22、5 个模型）；随后生产升级 AstrBot 4.30.0 并部署插件 0.10.0（旧目录备份），维护者实机验收 WebUI 与消息发送通过。**未验证**：真实 iframe 完整交互矩阵、QQ 端到端工具链、Windows/macOS 实机、长期高并发与生产延迟。 |
 
-## 已完成或只供追溯的施工记录
+#45 Issue 正文混合了主 runner 和子 Agent 的步数日志。原线上触发为工具交接后的执行超时，主 runner 的耗尽收尾是另一路。见[维护者的根因更正](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/45#issuecomment-7199090573)。PR #40 已关闭，文档说明随后随 #42 合入。
 
-| 历史文档 | 结论/当前用途 |
+## 关闭、延期与未验证
+
+- [#31](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/31)（内部独立 QA）与 [#10](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/10)（fallback 滞留调查）以不计划继续关闭。旧的「待 #31 验收」不构成任务或通过记录。
+- [#32](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/32) 主要修复已合入，§5 的并发争用、池锁和专用 Agent 调查主动延期。历史 WebUI 计划的 P1/P2 仅供追溯，已交付能力按当前源码及上表。
+- AstrBot 4.30 已完成 beta.2/正式版源码契约适配、staging 冒烟与生产实机验收（2026-12-02：`shanghai` 升级 4.30.0 官方镜像，插件 0.10.0 加载、`host_compat`、CLI 检测 `passed`、WebUI 与消息发送由维护者验收），宿主范围放宽到 `>=4.29.4,<4.31`。真实 iframe 完整交互矩阵、QQ 端到端工具链、Windows/macOS 实机、跨平台认证、长期运行与高并发延迟仍待对应证据。见[兼容登记](compatibility.md)和[实机验收方法](testing.md#实机验收)。
+- #63 候选离线回归：Windows / Python 3.11、3.12 各 421 项通过、30 项跳过；Node 22 共 57 项通过。固定 4.29.4 runner 门禁 8/8；另注入 4.29.4 runner/manager 与 4.30.0-beta.2 或 4.30.0 正式版 runner/manager，分别通过 53 项定向回归。宿主源码用例通过夹具模拟 CLI 和工具。
+- #63 候选代码在 AstrBot 4.29.4 Linux 容器（Python 3.12.13）内以官方 CLI 1.5.21 做隔离无生成复验：`inherit` 和 `minimal` 各完成 ACP v1 握手和新建会话、返回 5 个模型；旧包装脚本在 `initialize` 返回 `CLI_WRAPPER`（退出码 1）。三次检查目录均已回收。图片只见握手声明，内置读取未命中已验证版本；未发送模型 prompt，未验证实际组件精简或工具执行，也未部署候选代码。
+- #63 会话池在 Windows / Python 3.12 对照 v0.9.6：基线和候选各通过 6 项定向回归，覆盖同会话竞争、慢回收时无关会话继续运行、容量/截止时间、清理取消和停机竞争，以及重载后拒绝旧工具结果。两次测试用时分别 2.414 和 2.220 秒，仅为单次测试总耗时。真实进程峰值、长工具并发和生产延迟仍待测量。
+- 现有明细可追溯已观测的模型、复用/重建原因、工具交接及 fallback。v0.10.0 已交付[前端模块化](architecture.md#设置页前端模块)和[单会话受控重建](api.md#当前会话与受控重建)，写操作使用短时管理句柄，历史明细的脱敏观测标记继续仅供追溯。
+
+## 历史记录
+
+| 材料 | 追溯用途 |
 | --- | --- |
-| [0.5.0 会话与成本任务书](next-version-task.md) | 历史设计；当前会话逻辑以源码和测试为准 |
-| [Agent 文档“下一版本”计划](agent-docs-next-release-plan.md) | **已完成并纳入 v0.7.1**（#16/#17）；当时的未合并字样已标注为历史口径 |
-| [LiftGate 0.6.0 加固施工书](liftgate-hardening-plan.md) | #9 相关历史设计；当前契约和已验/未验要另见 [PR #9 验收](pr9-acceptance.md) 及 CHANGELOG |
-| [429 内容相关调研](429-prompt-investigation.md) | 旧阶段证据/假设；后续 #19 Safe Mode 与 #14 能力声明处理见 [兼容补丁](compatibility.md)，不能把所有 429 归为内容原因 |
-| [0.5.0 实现记录](impl-notes-0.5.0.md)、[PR #9 验收](pr9-acceptance.md) | 版本固定的历史验收材料，不证明当前所有部署平台已验 |
-| [旧版交接与报告](archive/HANDOFF_0.4.0.md)、[0.4.0](archive/TEST_REPORT_0.4.0.md)、[0.4.1](archive/TEST_REPORT_0.4.1.md) | 早期交接和测试证据，不作当前任务入口 |
-| [review-bundle](archive/review-bundle/) | 审读快照、旧补丁材料及历史源码副本 |
+| [#30 前端](acp-30-frontend-handoff.md)、[#32 后端](acp-32-backend-handoff.md)、[离线 QA](acp-30-32-offline-qa.md) | 旧 Vue 构建、候选交接及测试证据。当前面板使用原生 `views/setup/`。 |
+| [观测面板计划](webui-observability-dashboard-plan.md)、[429 调研](429-prompt-investigation.md) | 早期方案和调查假设。 |
+| [#41 工具探针](issue41-builtin-tools-probe.md)、[PR #9 验收](pr9-acceptance.md)、[#16 验证](agent-docs-validation.md) | 固定版本、场景的真实或离线证据，核对各自环境和跳过项。 |
+| [Agent 旧施工书](agent-docs-next-release-plan.md)、[LiftGate](liftgate-hardening-plan.md)、[0.5.0 任务书](next-version-task.md)与[实现记要](impl-notes-0.5.0.md)、[v0.4.0 交接](archive/HANDOFF_0.4.0.md)与[v0.4.1 测试记录](archive/TEST_REPORT_0.4.1.md) | 保留当时的交付范围和原始记录。 |
 
-历史 Issue、PR 与 CHANGELOG 仍按旧的根目录路径引用上述文件；本次只把它们归档到 `docs/archive/` 并同步本索引与安全说明，不重写旧实测数据、不把“待测”擅自改成“通过”。
-
-## 待处理与待验证
-
-1. **#38 / #41 只读梯队已合并（v0.8.4），写操作与跨平台实机待验证**：PR #39 与 PR #42 已合入落地工具权限独立页签、CLI 账号额度、每日用量热力图、`/agy` 命令精简、统一内置工具注册表、无 MCP 解耦及 Linux CLI `1.5.17`/`1.5.18` 受限工作区 `.txt` 只读（含按行分页）；#41 中 `write_file`/`edit_file` 等写入操作需单独评审安全配额后另案推进，Windows/macOS 及未来 CLI `>=1.5.19` 工具授权暂保留 `unverified`。
-2. **#36 已合并（v0.8.3），#30/#32 实机矩阵仍待补全**：PR #37 已合并并落地三标签页、原地编辑（`provider-update`）、漂移修复（`provider-repair`）、受控默认迁移及前端缓存防护；v0.8.0 Vue 前端交接仅供历史追溯；历史图片预算、当前输入、路由与 fallback 边界由离线测试覆盖。#31 跨平台/真实宿主长期视觉与 CLI 验收待记录；#32 §5 并发争用、池锁与专用 Agent 调查延期。
-2. **WebUI P1/P2**：趋势/故障筛选/复制诊断等属于非紧急可选功能，必须分项真实验收，不能由 P0 的完成状态推断。
-3. **AstrBot 4.30**：仅识别部分已知模板文案，尚无完整运行兼容证据。
-4. **真实环境矩阵**：Windows 工具调用、macOS 认证/环境、长期运行、QQ 生产消息路径及更多并发组合需要分层验证。
-5. **兼容补丁清理**：先按 [compatibility.md](compatibility.md) 核实相应上游问题是否消失，再带回归和可回滚依据逐项移除；不把安全/协议不变量当历史补丁删除。
-
-## 维护约定
-
-新任务优先写当前 Issue/PR 或更新本索引，不再创建名为“下一版本”的全量施工书。历史文档保留版本标记和原始证据；有新的发布或补丁退役时只更新有效入口、此索引和具体发行日志。
+任务管理和新增验收证据按[开发与交付规范](testing.md#开发流程)更新，保留历史正文。

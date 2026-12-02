@@ -2,8 +2,14 @@
 
 import asyncio
 import hashlib
+import hmac
+import json
+import importlib
+import json
+from importlib import metadata as importlib_metadata
 import os
 import platform
+import re
 import secrets
 from collections import Counter
 from copy import deepcopy
@@ -11,14 +17,17 @@ from pathlib import Path
 
 from astrbot.api import logger
 
+from ._version import PLUGIN_VERSION
 from .builtin_tools import supports_read, tool_policy
 from .quota import QuotaService
 from .turn_history import HISTORY_ID, valid_history_id
-from .errors import AgyError
-from .web_errors import WEB_HEADERS, web_error
+from .errors import AUTH_HINT, PERMISSION_HINTS, AgyError
+from .web_errors import WEB_HEADERS, session_web_error, web_error
+from .session_admin import rebuild_session
 from .login import LoginFlow
 from .paths import plugin_data_root
 from .probe import probe
+from .process import cli_changed, configured_binary_identity
 from .routing import (
     OverrideObservations,
     compute_acp_modalities,
@@ -35,13 +44,34 @@ from .routing import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_antigravity_acp"
+
+
+def _rebuild_body(raw):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    try:
+        data = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise AgyError("CONFIG", "重建请求需要有效的 JSON 对象。") from None
+    if (not isinstance(data, dict) or data.keys() != {"csrf", "instance", "session_handle", "confirm"}
+            or data["confirm"] is not True or not isinstance(data["session_handle"], str)
+            or not 0 < len(data["session_handle"]) <= 256):
+        raise AgyError("CONFIG", "请明确确认单个会话的重建操作。")
+    return data
+
+
 HINTS = {
     "NOT_INSTALLED": "当前 AstrBot 运行环境的默认路径中未找到 CLI，不代表其他目录未安装。已有 CLI 时请在插件配置填写 command 绝对路径；Docker 使用容器内路径，保存并重载后重新检测。",
     "COMMAND_NOT_FOUND": "配置的 command 路径不存在或不是文件。请核对 AstrBot 的运行用户及容器内路径；显式配置不会自动回退到其他 CLI。修改后保存并重载插件。",
     "STARTUP_EXIT": "CLI 已启动，但在完成 ACP 握手前退出。请检查原生可执行文件、脚本依赖和运行用户；旧包装脚本可能不接受升级后的隔离目录。不要仅凭此错误重新安装或登录。",
     "CLI_WRAPPER": "启动脚本拒绝了当前隔离目录或认证链接。请把 command 改为官方原生可执行文件，或更新旧脚本的目录限制；插件升级后数据目录可能已变化。保存并重载后重新检测。",
     "TRANSPORT": "CLI 的 ACP 输出管道已关闭。请检查进程状态、启动脚本与 ACP 兼容性；仅此错误不能确定是网络或认证问题。",
-    "AUTH": "点击「开始官方登录」。终端兜底：用运行 AstrBot 的同一用户执行 agy acp --login，再重新检测。",
+    "CLI_CHANGED": "CLI 文件已变更，旧的能力检测已失效。请等待更新完成后重新检测。",
+    "AUTH": AUTH_HINT,
     "AUTH_BRIDGE": "检查官方认证文件及父目录权限。Windows 文件桥需要符号链接权限；若使用系统钥匙串，可在插件配置关闭 auth_bridge 后重载并检测。",
     "CONFIG": "检查插件配置中的 CLI 路径、代理模式和代理地址；保存后重载插件。",
     "PERMISSION": "当前 AstrBot 用户无权执行 CLI 或访问所需目录，请检查安装用户和文件权限。",
@@ -50,7 +80,7 @@ HINTS = {
     "PROXY_AUTH": "代理认证失败，请检查插件代理配置或 AstrBot 服务的代理环境变量。",
     "PROXY": "检查代理是否启动、地址是否可达。Docker 中的 127.0.0.1 是容器自身。",
     "NETWORK": "检查 AstrBot 所在环境的 DNS、网络出口和代理，再重新检测。",
-    "TLS": "检查系统时间、证书链和代理证书。",
+    "TLS": "检查 AstrBot 所在环境的代理连通性、证书链和系统时间，再重新检测。",
     "TIMEOUT": "操作超时，请检查网络和 CLI 状态；需要时调整插件超时配置后重载。",
     "NO_MODELS": "当前账号没有返回可用 Gemini 模型，请检查登录账号和模型权限。",
     "MODEL": "模型目录可能已变化，请重新检测并选择当前返回的模型。",
@@ -67,14 +97,52 @@ HINTS = {
 def next_step(report):
     if report.get("status") == "passed":
         if report.get("minimal_tools_status") == "unsupported":
-            return "聊天检查通过，但当前 CLI 不支持工具组件精简。请恢复 agy_customizations_mode=inherit；工具模式尚未验收。"
+            return "基础检查通过，但当前 CLI 不支持组件精简参数。请恢复 agy_customizations_mode=inherit。"
         return "环境与模型目录检查通过。选择模型并保存即可配置；此检查没有发送对话。"
-    return HINTS.get(report.get("error_code"), "请重新检测；仍失败时用 /agy doctor 获取脱敏诊断。")
+    if (
+        report.get("error_code") == "UNSUPPORTED"
+        and report.get("minimal_tools_status") == "unsupported"
+    ):
+        return "当前 CLI 不支持组件精简参数（--include-default-customizations）。请恢复 agy_customizations_mode=inherit 并重载后重新检测。"
+    code = report.get("error_code")
+    if code == "PERMISSION":
+        return PERMISSION_HINTS.get(report.get("permission_detail"), HINTS[code])
+    return HINTS.get(code, "请重新检测；仍失败时用 /agy doctor 获取脱敏诊断。")
+
+
+def _host_version():
+    """只读读取当前 AstrBot 宿主版本；无法确认时返回 None。"""
+    candidates = []
+    for mod_name, attr in (
+        ("astrbot.core.config.default", "VERSION"),
+        ("astrbot", "__version__"),
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+            candidates.append(getattr(mod, attr, None))
+        except Exception:
+            pass
+    try:
+        candidates.append(importlib_metadata.version("astrbot"))
+    except Exception:
+        pass
+    for raw in candidates:
+        if isinstance(raw, str):
+            match = re.fullmatch(
+                r"[vV]?([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}"
+                r"(?:(?:a|b|rc|[-.]?(?:alpha|beta|dev|post|rc))\.?[0-9]{1,4})?)",
+                raw.strip(),
+            )
+            if match:
+                return match[1]
+    return None
 
 
 def environment(settings=None):
     container = Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
     return {
+        "plugin_version": PLUGIN_VERSION,
+        "host_version": _host_version(),
         "system": platform.system(), "python": platform.python_version(),
         "container": container, "proxy_mode_note": "登录与对话共用插件代理设置",
         "discovery_hint": (
@@ -105,7 +173,7 @@ def _provider_defaults():
     return DEFAULT_CONFIG, PROVIDER_TYPE
 
 
-async def ensure_provider_source(manager):
+async def ensure_provider_source(manager, *, before_write=None):
     """Persist the source relationship and per-instance history identities.
 
     ProviderManager has no source-creation method. Use its configuration and
@@ -128,12 +196,16 @@ async def ensure_provider_source(manager):
         or not hasattr(config, "__getitem__")
         or not callable(getattr(config, "save_config", None))
     ):
+        if before_write is not None:
+            before_write()
         logger.warning(
             "当前 AstrBot 宿主缺少 provider_sources 或 resource_lock 接口，已跳过模型来源绑定。"
         )
         return None
 
     async with lock:
+        if before_write is not None:
+            before_write()
         providers = config.get("provider")
         sources = config.get("provider_sources")
         if not isinstance(providers, list) or not isinstance(sources, list):
@@ -205,20 +277,57 @@ async def ensure_provider_source(manager):
         return source["id"]
 
 
+async def _request_raw(request):
+    limit = 16 * 1024
+    headers = getattr(request, "headers", {})
+    length = headers.get("content-length", headers.get("Content-Length"))
+    if length is not None:
+        value = str(length)
+        if not value.isascii() or not value.isdigit() or len(value) > 16 or int(value) > limit:
+            raise AgyError("CONFIG", "请求长度无效或过长。")
+    stream = getattr(request, "stream", None)
+    if callable(stream):
+        raw = bytearray()
+        async for chunk in stream():
+            if len(raw) + len(chunk) > limit:
+                raise AgyError("CONFIG", "请求过长。")
+            raw.extend(chunk)
+        return bytes(raw)
+    raw = await request.body()
+    if len(raw) > limit:
+        raise AgyError("CONFIG", "请求过长。")
+    return raw
+
+
+def _parse_json_data(raw):
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        raise AgyError("CONFIG", "请求必须是有效 JSON。") from None
+
+
+async def _request_data(request):
+    return _parse_json_data(await _request_raw(request))
+
+
 class Onboarding:
     def __init__(self, context, settings, config=None):
         self.context, self.settings = context, settings
         self.config = config
-        self.quota = QuotaService(settings)
+        self.quota = QuotaService(settings, logger=logger)
         self.root = plugin_data_root()
         self.csrf = secrets.token_urlsafe(32)
         self.closed = False
         self.job = None
         self.operation = ""
         self.report = {"status": "pending", "stage": "discovery"}
+        self.report_identity = None
+        self.cli_revision = 0
         self.result = None
         self.action_error = ""
-        self.login = LoginFlow(settings, self.root, self._check)
+        self.auth_epoch = 0
+        self.owner_key = secrets.token_bytes(32)
+        self.login = LoginFlow(settings, self.root, self._check, self._auth_changed)
         self.routes = []
         self.overrides = OverrideObservations()
         self.override_hook = self.overrides.changed
@@ -235,9 +344,32 @@ class Onboarding:
         if self.busy or self.login.busy:
             raise AgyError("BUSY", "检测、登录或保存正在进行，请等待完成。")
 
+    def _login_owner(self, request):
+        # 宿主附带会话身份时仅保存其带密钥摘要；旧式请求仍以管理员身份绑定。
+        headers = getattr(request, "headers", {})
+        session = (getattr(request, "session_id", None) or headers.get("Authorization")
+                   or headers.get("authorization")
+                   or getattr(request, "cookies", {}).get("astrbot_dashboard_jwt"))
+        if session:
+            return request.username, hmac.digest(self.owner_key, session.encode(), "sha256")
+        return request.username
+
+    def _auth_changed(self):
+        self.auth_epoch += 1
+        self.cached_models.clear()
+        self.efforts_by_model.clear()
+        self.report = {"status": "pending", "stage": "authentication"}
+        self.quota.invalidate()
+        try:
+            from .provider import active_instances
+        except ImportError:
+            return
+        for inst in active_instances():
+            inst.runtime.invalidate_model_cache()
+
     def _known_models(self):
         models = self.report.get("models")
-        if isinstance(models, list) and models:
+        if self.report.get("status") == "passed" and isinstance(models, list) and models:
             return models
         return self.cached_models
 
@@ -282,7 +414,28 @@ class Onboarding:
         return None
 
     def _read_supported(self):
+        self._invalidate_changed_cli()
         return self.report.get("verified_read") is True and supports_read(self.report.get("cli_version"))
+
+    def _invalidate_changed_cli(self):
+        if self.report_identity is None or self.report_identity == configured_binary_identity(self.settings):
+            return
+        self._clear_cli_report()
+
+    def _clear_cli_report(self):
+        if self.report_identity is not None:
+            self.cli_revision += 1
+        self.report_identity = None
+        self.cached_models = []
+        self.efforts_by_model.clear()
+        self.report = {"status": "blocked", "stage": "discovery", "error_code": "CLI_CHANGED"}
+
+    def _require_cli_identity(self, cli_identity):
+        if cli_identity is None:
+            return
+        if configured_binary_identity(self.settings) != cli_identity:
+            self._clear_cli_report()
+            raise cli_changed()
 
     def policy(self):
         config = self.config or {}
@@ -315,9 +468,35 @@ class Onboarding:
             raise
         return self.policy()
 
+    def _quota_diagnostic(self):
+        """投影现有额度缓存；snapshot 会检查登录环境和 CLI 文件元数据。
+
+        环境变化时旧缓存会失效；这里不读取令牌内容、不启动 CLI 或刷新额度。
+        """
+        if self.quota is None or self.quota.closed:
+            return None
+        try:
+            snap = self.quota.snapshot()
+        except Exception:
+            return None
+        error = snap.get("error")
+        fetched_at = snap.get("fetched_at")
+        groups = snap.get("groups")
+        return {
+            "cli_revision": snap.get("cli_revision"),
+            "capability": snap.get("capability"),
+            "cli_version": snap.get("cli_version"),
+            "fetched_at": fetched_at,
+            "stale": snap.get("stale"),
+            "groups_count": len(groups) if fetched_at and isinstance(groups, list) else None,
+            "error_code": error.get("code") if isinstance(error, dict) else None,
+        }
+
     def snapshot(self, owner=""):
+        self._invalidate_changed_cli()
         return {
             "tool_policy": self.policy(),
+            "cli_revision": self.cli_revision,
             "command_scope_warning": self.command_scope_warning(),
             "csrf": self.csrf, "busy": self.busy, "operation": self.operation,
             "report": deepcopy(self.report), "hint": next_step(self.report),
@@ -326,6 +505,7 @@ class Onboarding:
             "environment": environment(self.settings), "login": self.login.snapshot(owner),
             "providers": self.providers(), "result": self.result,
             "routing": routing_snapshot(self.context.provider_manager),
+            "quota_diagnostic": self._quota_diagnostic(),
             "action_error": self.action_error,
             "action_hint": HINTS.get(self.action_error, "操作未完成，请重新检测或查看模型配置。") if self.action_error else "",
             "global_effort": self.settings.thought_level,
@@ -334,13 +514,67 @@ class Onboarding:
         }
 
     async def _check(self, model="", effort="default"):
+        self._invalidate_changed_cli()
         self.report = {"status": "checking", "stage": "discovery"}
+        check_identity = None
+        check_revision = None
+        invalidated = False
+
+        def is_stale():
+            nonlocal invalidated
+            if invalidated:
+                return True
+            if check_identity is None:
+                return False
+            if (
+                self.cli_revision != check_revision
+                or self.report_identity != check_identity
+                or configured_binary_identity(self.settings) != check_identity
+            ):
+                invalidated = True
+                return True
+            return False
+
+        def discovered(identity):
+            nonlocal check_identity, check_revision, invalidated
+            if self.report_identity != identity:
+                self.cli_revision += 1
+                self.cached_models = []
+                self.efforts_by_model.clear()
+            self.report_identity = identity
+            check_identity = identity
+            check_revision = self.cli_revision
+            invalidated = False
+            self.report = {"status": "checking", "stage": "discovery"}
+
+        epoch = self.auth_epoch
 
         def progress(report):
+            if epoch != self.auth_epoch:
+                return
+            if is_stale():
+                self._clear_cli_report()
+                return
+            self._invalidate_changed_cli()
+            if self.report.get("error_code") == "CLI_CHANGED" or is_stale():
+                self._clear_cli_report()
+                return
             report["status"] = "checking"
             self.report = report
 
-        self.report = await probe(self.settings, details=True, model=model, effort=effort, progress=progress)
+        report = await probe(self.settings, details=True, model=model, effort=effort,
+                             progress=progress, on_discovery=discovered)
+        if epoch != self.auth_epoch:
+            raise AgyError("MODEL", "登录状态已变化，请重新检测。")
+        if report.get("error_code") == "CLI_CHANGED" or is_stale():
+            self._clear_cli_report()
+            return self.report
+        self.report = report
+        self._invalidate_changed_cli()
+        if self.report.get("error_code") == "CLI_CHANGED":
+            return self.report
+        if self.report.get("status") != "passed":
+            return self.report
         models = self.report.get("models")
         if isinstance(models, list) and models:
             self.cached_models = deepcopy(models)
@@ -372,6 +606,7 @@ class Onboarding:
 
     def start_apply(self, model, effort, use_default, tools_mode=None, create_only=False):
         self._available()
+        self._invalidate_changed_cli()
         if (
             not isinstance(effort, str)
             or effort not in {"default", "low", "medium", "high"}
@@ -412,17 +647,26 @@ class Onboarding:
         if report.get("status") != "passed":
             raise AgyError(report.get("error_code", "LOCAL"), "配置前检查未通过。")
         await self._run_shielded(
-            self._save_provider(model, effort, use_default, tools_mode, create_only=create_only),
+            self._save_provider(model, effort, use_default, tools_mode,
+                                create_only=create_only, cli_identity=self.report_identity),
             "agy:save-provider",
         )
 
-    async def _save_provider(self, model, effort, use_default, tools_mode=None, create_only=False):
+    async def _save_provider(self, model, effort, use_default, tools_mode=None,
+                             create_only=False, *, cli_identity=None):
         DEFAULT_CONFIG, PROVIDER_TYPE = _provider_defaults()
 
         target_mode = "chat" if tools_mode is None else tools_mode
         match_any_mode = tools_mode is None
         manager = self.context.provider_manager
-        source_id = await ensure_provider_source(manager)
+        check_cli = (
+            (lambda: self._require_cli_identity(cli_identity))
+            if cli_identity is not None
+            else None
+        )
+        source_id = await ensure_provider_source(manager, before_write=check_cli)
+        if check_cli is not None:
+            check_cli()
         existing = None
         existing_mode = "inherit"
         for candidate in list(manager.providers_config):
@@ -451,6 +695,7 @@ class Onboarding:
                 expected=deepcopy(existing),
                 use_default=use_default,
                 modalities=compute_acp_modalities(self.settings, effective_mode),
+                before_write=check_cli,
             )
         else:
             suffix_seed = (
@@ -474,6 +719,8 @@ class Onboarding:
             config["custom_extra_body"]["agy_thought_level"] = effort
             config["custom_extra_body"]["agy_tools_mode"] = target_mode
             config["modalities"] = compute_acp_modalities(self.settings, target_mode)
+            if check_cli is not None:
+                check_cli()
             await manager.create_provider(config)
             effective_mode = target_mode
         # 由宿主持久化实例与全局默认，不维护第二套易漂移的插件状态文件。
@@ -490,6 +737,7 @@ class Onboarding:
             self.result["default_selected"] = True
 
     async def _update_provider(self, provider_id, model, effort, tools_mode):
+        self._invalidate_changed_cli()
         manager = self.context.provider_manager
         current = next((row for row in self.providers() if row["id"] == provider_id), None)
         if current is None:
@@ -497,21 +745,22 @@ class Onboarding:
         known_ids = {row["id"] for row in self._known_models()}
         model_changed = current["model"] != model
         effort_changed = current["thought_level"] != effort
-        cached_efforts = self.efforts_by_model.get(model, [])
-        needs_probe = (
-            (model_changed and model not in known_ids)
-            or (
-                effort != "default"
-                and (model_changed or effort_changed)
-                and effort not in cached_efforts
-            )
-        )
-        if needs_probe:
-            actual_effort = self.settings.thought_level if effort == "default" else effort
+        actual_effort = self.settings.thought_level if effort == "default" else effort
+        probed = False
+        if model not in known_ids or (
+            actual_effort != "default" and actual_effort not in self.efforts_by_model.get(model, ())
+        ):
+            probed = True
             report = await self._check(model, actual_effort)
             if report.get("status") != "passed":
                 raise AgyError(report.get("error_code", "LOCAL"), "配置前检查未通过。")
-        source_id = await ensure_provider_source(manager)
+        cli_identity = self.report_identity if (probed or model_changed or effort_changed) else None
+        check_cli = (
+            (lambda: self._require_cli_identity(cli_identity))
+            if cli_identity is not None
+            else None
+        )
+        source_id = await ensure_provider_source(manager, before_write=check_cli)
         changed_model = await self._run_shielded(
             update_acp_provider(
                 manager,
@@ -521,6 +770,7 @@ class Onboarding:
                 tools_mode=tools_mode,
                 settings=self.settings,
                 source_id=source_id,
+                cli_identity=cli_identity,
             ),
             "agy:update-provider",
         )
@@ -590,7 +840,7 @@ class Onboarding:
         if callable(getattr(manager, "register_provider_change_hook", None)):
             manager.register_provider_change_hook(self.override_hook)
         for action in (
-            "status", "check", "login", "login-code", "login-cancel", "apply",
+            "status", "check", "login", "login-code", "login-cancel", "apply", "session-rebuild",
             "provider-impact", "provider-default", "provider-delete",
             "provider-toggle", "provider-update", "provider-repair", "tool-policy", "quota-refresh",
         ):
@@ -615,10 +865,8 @@ class Onboarding:
             if action != "status":
                 if (request.content_type or "").split(";", 1)[0].strip().lower() != "application/json":
                     raise AgyError("CONFIG", "此操作需要 JSON 请求。")
-                raw = await request.body()
-                if len(raw) > 16384:
-                    raise AgyError("CONFIG", "请求过长。")
-                data = await request.json(default={})
+                raw = await _request_raw(request)
+                data = _rebuild_body(raw) if action == "session-rebuild" else _parse_json_data(raw)
                 if (
                     not isinstance(data, dict)
                     or not isinstance(data.get("csrf"), str)
@@ -626,9 +874,14 @@ class Onboarding:
                     or not secrets.compare_digest(data["csrf"], self.csrf)
                 ):
                     return web_error("CSRF_EXPIRED", "页面已过期，请刷新后重试。", 403)
+                if action == "session-rebuild":
+                    result = await rebuild_session(self, data["instance"], data["session_handle"])
+                    return json_response(result, headers=WEB_HEADERS)
                 model = data.get("model", "")
                 if not isinstance(model, str) or len(model) > 1024:
                     raise AgyError("CONFIG", "模型 ID 无效。")
+                if any(key in data and not isinstance(data[key], str) for key in ("effort", "tools_mode")):
+                    raise AgyError("CONFIG", "思考档位和工具模式必须为字符串。")
                 if action == "tool-policy":
                     return json_response(self.save_policy(data), headers=WEB_HEADERS)
                 if action == "quota-refresh":
@@ -711,12 +964,11 @@ class Onboarding:
                     self._available()
                     self.result, self.action_error = None, ""
                     self.report = {"status": "pending", "stage": "authentication"}
-                    self.quota.invalidate()
-                    self.login.start(request.username)
+                    self.login.start(self._login_owner(request))
                 elif action == "login-code":
-                    await self.login.submit(request.username, data.get("ticket", ""), data.get("code"))
+                    await self.login.submit(self._login_owner(request), data.get("ticket", ""), data.get("code"))
                 elif action == "login-cancel":
-                    await self.login.cancel(request.username, data.get("ticket", ""))
+                    await self.login.cancel(self._login_owner(request), data.get("ticket", ""))
                 elif action == "apply":
                     self.start_apply(
                         model,
@@ -725,8 +977,10 @@ class Onboarding:
                         data.get("tools_mode"),
                         data.get("create_only", False),
                     )
-            return json_response(self.snapshot(request.username), headers=WEB_HEADERS)
+            return json_response(self.snapshot(self._login_owner(request)), headers=WEB_HEADERS)
         except AgyError as exc:
+            if action == "session-rebuild":
+                return session_web_error(exc)
             status_code = 400
             if exc.code == "BUSY":
                 status_code = 409

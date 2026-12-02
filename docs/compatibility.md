@@ -1,23 +1,27 @@
 # 兼容补丁登记与退役条件
 
-> 插件版本见 [metadata.yaml](../metadata.yaml)，运行范围为 AstrBot `>=4.29.4,<4.30` 和 Python 3.11+。**识别 4.30 的部分文案不代表兼容 4.30 runner/API**。修改前先固定宿主、CLI、模型、重现路径与基线 SHA，参考 [测试与交付](testing.md)。
+> 插件版本和宿主范围见 [metadata.yaml](../metadata.yaml)。AstrBot 4.30.0 已完成官方 runner/manager 源码契约核对、阶段性适配、staging 冒烟与生产实机验收（2026-12-02：`shanghai` 升级 4.30.0 官方镜像 + 插件 0.10.0，插件加载、host_compat、CLI 检测 `passed`、WebUI 与消息发送由维护者验收通过），宿主范围已放宽到 `>=4.29.4,<4.31`。真实 iframe 完整交互矩阵等其余边界见下。退役前固定宿主、CLI、模型、复现和基线 SHA，按[测试规范](testing.md)核验。
 
 ## 宿主/上游定点兼容
 
 | 编号/位置 | 具体边界 | 保留理由 | 退役或调整的证据门槛 |
 | --- | --- | --- | --- |
-| #14 `system_prompt.py::filter_host_capabilities` | 仅过滤已知 AstrBot 4.29.4/4.30 的失实“本地电脑能力”独立行或可验证完整块；未知结构保留 | 宿主声明本机执行能力，但 Provider 有意不开放内置 shell/file/browser；原报告曾独立复现内容相关 429 | 宿主真实提供可协商的能力合同，或目标版本不再注入该声明；与原宿主 system 做字节级差异回归，再按宿主版本逐步删除 |
+| #14 `system_prompt.py::filter_host_capabilities` | 仅过滤已知 AstrBot 4.29.4/4.30 的失实“本地电脑能力”独立行或可验证完整块；未知结构保留 | 宿主声明超出当前受限工具范围的本机能力；原报告曾独立复现内容相关 429 | 宿主真实提供可协商的能力合同，或目标版本不再注入该声明；与原宿主 system 做字节级差异回归，再按宿主版本逐步删除 |
 | #19 `system_prompt.py::_rewrite_safe_mode_rules` | 仅匹配完整 Safe Mode 规则列表内的第 4 条，将 `style/role-play` 等义改成 `style and role-play`，保留规则与语义 | 4.29.4 真实样本出现无明细 429，定点改写在记录的实机链路恢复 | 上游规则文本/服务策略稳定修复；以新旧真实模板和合成规则测试证明无误删、无回归，再撤销 |
-| 4.29.4 `host_compat.py` | 仅拦截本 Provider 已输出可见正文、已交接或工具续轮后失败的 fallback/retry 路径，不改变其他 Provider | 宿主 runner 异常处理可能重复生成，甚至重复有副作用工具 | 目标 AstrBot 版本原生保证不重放；需用该版本源码与真实流式/工具中断路径验证后再移除包装 |
+| 4.29.4 `host_compat.py` | 仅拦截本 Provider 触发的交付后 fallback/retry，其他 Provider 自身的运行原样透传。#45 通过 runner 步数和 signal 识别无工具收尾 | 宿主 runner 异常处理可能重复生成，甚至重复有副作用工具 | 目标 AstrBot 版本原生保证不重放；须核对该版本真实 runner 的备用 Provider 调用数，并回归正常收尾、超时恢复与拒绝旧结果 |
+| 4.30 `host_compat.py` / `routing.py` | 按每轮实际候选切换 `tool_schema_mode`、`req.func_tool` 与临时 `session_id`；结束清理按本次 `_abort_signal` 匹配；读取 4.30 的 `agent.runtime=astrbot`、两参数路由解析和 `request.conversation.cid` | 4.30 runner 可取消并重启同一步，混合备用链会中途切换 Provider；旧逻辑会在原生候选上残留 ACP schema，或在 steering 后误清后续 run | 目标版本原生按候选提供 schema 与独立 run 身份；用真实 runner/manager 回归混合链、steering、工具回填与结束清理后，再按版本拆分或退役 |
+| #56 `host_compat.py` / `provider.py` | ACP 请求每步调用宿主计数器，按当前消息估算压缩所需的上下文占用。ACP 累计用量由插件监控与 `/agy cost` 提供 | 4.29.4 将 `LLMResponse.usage.total` 同时用于统计和上下文压缩，累计工具轮用量会让短会话反复压缩 | 核对目标宿主能分开记录用量和上下文，并验证旧会话、工具结果和切换 Provider 后的压缩判断 |
 | #33 `provider.py` / `messages.py` | 仅将确认带临时标记的当前用户文本从预期回放中排除；字典缺标记时按原始附加文本顺序及位置逐项核对 | AstrBot 4.29.4 序列化消息时会丢失私有标记，但持久化时仍会丢弃对应内容 | 宿主向 Provider 保留临时标记或直接提供持久化视图，并通过临时文本、真实编辑、工具回填回归后，可移除字典匹配 |
+| #58 `messages.py` / `transport.py` / `sessions.py` | 历史、工具交换和瞬态上下文的 JSON 包装体将斜杠编码为 `\u002f`。发送前在纯文本中的内置及当前会话通告的命令斜杠后插入 `\u200b`，宿主消息与指纹保持原值。含斜杠的首轮最多等待 250 ms 接收通告，超时使用内置命令名单 | `agy acp` 1.5.20 扫描整个 prompt，且无 `--disable-slash-commands` 参数 | 官方 CLI 提供显式禁用参数，或确认其仅解析显式命令。用真实 CLI 验证历史、工具结果、附加文本与复用轮后可退役 |
 | #7 `notices.py` / `errors.py` | 对 CLI 的跨分片重试提示做有界识别，避免把容量告警当正文并做保守分类 | 上游错误不总有稳定结构化字段；用户曾遇到 `API error (attempt N)` 进入回答 | CLI/ACP 提供可靠的结构化错误，且真实告警/部分正文场景全部通过回归；不能仅凭单条日志删除 |
+| #63 `process.py` / `probe.py` / `sessions.py` / `onboarding.py` / `quota.py` | 用已解析路径和文件元数据识别 CLI 替换；检测过程交叉核对版本和帮助，新会话使用当前 CLI，旧报告、权限提示、目录/档位和额度失效 | 官方 CLI 可原子更新，版本、帮助和 ACP 结果属于各自的进程；元数据不一致时不能沿用旧证据 | 官方提供可绑定本次进程的版本及受协商能力、可确认的无生成额度接口后，再分别退役探测和门槛；仍需验证更新竞态和在用会话不受影响 |
 | Windows #8/#9/#22 `paths.py` / `process.py` / `windows_job.py` | 长路径、进程树清理与 Python 3.12+ 关闭顺序兼容 | 平台和运行时差异客观存在 | 分平台证明旧路径不再需要；不能从 Ubuntu 绿灯推断 Windows 不需要 |
 
 ## 协议适配及安全不变量（不可按“临时补丁”直接删除）
 
 | 位置 | 必须维持的契约 |
 | --- | --- |
-| #12 `transport.py` / `tool_turn.py` | 只允许当前活跃 prompt 中已观测、匹配的 MCP 调用获得一次性许可；宿主审批、工具身份、预算和结果回填继续生效。内置终端/文件/web/browser 请求依然拒绝 |
+| #12 `transport.py` / `tool_turn.py` | 只允许当前活跃 prompt 中已观测、匹配的 MCP 调用获得一次性许可；宿主审批、工具身份、预算和结果回填继续生效。内置工具按[当前策略](api.md#工具策略)单独处理，固定拒绝项保持拒绝 |
 | #13 `tools.py` | Gemini wire schema 和宿主原始 schema 分离，模型侧补充兼容字段不应收窄宿主可接受参数；原始参数继续由宿主执行前校验 |
 | #24 `messages.py` / `media.py` | 历史图仅作哈希占位、当前轮图片才当 ACP 附件；这属于历史重放正确性，不是可以随宿主升级直接删除的兼容层 |
 | `failure_guard.py` / `telemetry.py` | 限流/配额冷却与候选 429 遥测是本地防雪崩和观测机制；`content_429_candidate` **不证明**上游 429 的根因 |
@@ -25,8 +29,8 @@
 
 ## 仍需关注的验证边界
 
-- **历史图片预算（#32）**：v0.8.0 历史媒体仅占位并保留指纹，当前附件执行媒体校验及预算；不能以跳过当前图片校验或损坏会话复用指纹作为后续修复。真实宿主验收待 #31。
-- **4.30 宿主尚未完成兼容验收**，macOS、长期认证刷新、生产高并发、QQ 工具链也不能用离线模拟替代。
+- **历史图片预算（#32）**：v0.8.0 历史媒体仅占位并保留指纹，当前附件执行媒体校验及预算；不能以跳过当前图片校验或损坏会话复用指纹作为后续修复。实机证据范围见[状态索引](plan-status.md)。
+- **4.30 其余实机边界**。正式版 `b6dfe22` 与 beta.2 `6ee16ac` 的 manager 文件相同；正式版 runner `step()` 优先读取 `LLMResponse.context_token_usage`，工具图片回填增加 `tool_result_index` 和 `_turn_continuation`。2026-12-02 已完成官方 4.30.0 镜像 staging 冒烟与 `shanghai` 生产升级实机验收（插件 0.10.0 加载、host_compat、CLI 检测与消息发送），宿主范围放宽到 `>=4.29.4,<4.31`；真实 iframe 完整交互矩阵、QQ 端到端工具链、Windows/macOS 实机、长期高并发与生产延迟仍待对应实机证据。
 - 新版可能让旧补丁不再触发；应先用诊断或测试记录命中率与真实模板，再逐项退役，不要一次性全删。
 
-当前故障索引见 [架构导航](architecture.md#故障定位索引)，具体排障见 [troubleshooting.md](troubleshooting.md)。
+见[无工具收尾与超时恢复](architecture.md#无工具收尾与超时恢复)和[故障定位索引](troubleshooting.md#故障定位索引)。

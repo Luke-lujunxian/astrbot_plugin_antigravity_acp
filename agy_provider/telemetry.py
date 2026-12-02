@@ -10,6 +10,7 @@ import re
 import statistics
 import time
 import uuid
+import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ REBUILD_REASON_PRIORITY = (
     "process_dead",
     "idle_expired",
     "pool_evicted",
+    "manual_rebuild",
     "runtime_restart",
     "cold_start",
     "system_changed",
@@ -64,7 +66,7 @@ TOOLS_DISABLED TOOL_ARGUMENTS TOOL_BUDGET TOOL_CANCELLED TOOL_CHOICE
 TOOL_CONCURRENCY TOOL_CONTEXT TOOL_DUPLICATE TOOL_HISTORY TOOL_ID TOOL_PERMISSION
 TOOL_PROTOCOL TOOL_RESULT TOOL_RESULT_LIMIT TOOL_SCHEMA TOOL_SESSION TOOL_STALE
 TOOL_TERMINATED TOOL_TIMEOUT TOOL_UNKNOWN TRANSPORT UNSUPPORTED UPSTREAM
-CLI_WRAPPER COMMAND_NOT_FOUND PROXY_AUTH PROXY NETWORK TLS IMAGE IMAGE_BYTES IMAGE_COUNT
+CLI_CHANGED CLI_WRAPPER COMMAND_NOT_FOUND PROXY_AUTH PROXY NETWORK TLS IMAGE IMAGE_BYTES IMAGE_COUNT
 IMAGE_DOWNLOAD IMAGE_EOI IMAGE_FORMAT IMAGE_MIME IMAGE_PATH IMAGE_PIXELS IMAGE_SSRF
 IMAGE_TIMEOUT IMAGE_URL IMAGES_DISABLED HOST ROUTE_MISMATCH REFERENCE_BLOCKED
 """.split())
@@ -157,17 +159,32 @@ def _valid_nonneg_int(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def safe_model_id(value: object) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+/-]{0,191}", value):
+        return value
+    return None
+
+
+def session_turn_projection(record: dict) -> dict:
+    """本代最后一轮，只保留已结算的枚举与布尔字段。"""
+    fields = event_fields(record)
+    reasons = [r for r in REBUILD_REASON_PRIORITY if r in record["rebuild_reasons"]]
+    return {
+        "reused": record["reused"] is True,
+        "primary_reason": record["primary_reason"] if record["primary_reason"] in reasons else None,
+        "rebuild_reasons": reasons,
+        "history_relation": record["history_relation"] if record["history_relation"] in _VALID_HISTORY_RELATIONS else "unknown",
+        **{key: fields[key] for key in (
+            "tool_handed_off", "tool_result_supplied", "fallback_allowed", "fallback_reason",
+        )},
+    }
+
+
 def _history_stats(record: dict) -> dict:
     """Keep only the fields needed for statistics. Apply the same projection on read."""
     def choice(key, values, default=None):
         value = record.get(key)
         return value if isinstance(value, str) and value in values else default
-
-    def model_id(key):
-        value = record.get(key)
-        if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+/-]{0,191}", value):
-            return value
-        return None
 
     reasons = record.get("rebuild_reasons")
     cache = record.get("cache_fields_present")
@@ -177,8 +194,8 @@ def _history_stats(record: dict) -> dict:
         value = record.get(key)
         counts[key] = value if type(value) is int and 0 <= value < 2**53 else None
     return {
-        "model": model_id("model") or "",
-        "negotiated_model": model_id("negotiated_model"),
+        "model": safe_model_id(record.get("model")) or "",
+        "negotiated_model": safe_model_id(record.get("negotiated_model")),
         "mode": choice("mode", {"chat", "tools"}, "unknown"),
         "status": choice("status", {"ok", "error", "cancelled", "short_circuited"}, "unknown"),
         "error_code": choice("error_code", MONITOR_ERROR_CODES, "UPSTREAM" if record.get("error_code") else None),
@@ -259,6 +276,7 @@ class TurnMeter:
         self._clock = tracker.clock
         self._started_at = self._clock()
         self._finished = False
+        self._session_ref = None
         self._usage: dict[str, int | None] | None = None
         self._usage_source: str | None = None
         # Content-429 candidate observability (docs/429 doc P1): heuristic
@@ -306,6 +324,7 @@ class TurnMeter:
         self.no_fallback = False
         self.builtin_used = False
         self.builtin_observed = False
+        self.auto_builtin_possible = False
         self.tool_calls: int = 0
         self.request_sent: bool = False
         self.rpc_stage = "idle"
@@ -319,6 +338,8 @@ class TurnMeter:
         if client is None:
             return
         self.request_sent = self.request_sent or getattr(client, "prompt_sent", False)
+        if getattr(client, "auto_builtin_possible", False):
+            self.auto_builtin_possible = True
         stage = getattr(client, "stage", "idle")
         self.rpc_stage = stage if stage in {
             "idle", "initialize", "session/new", "session/set_config_option", "session/prompt", "rpc"
@@ -355,9 +376,19 @@ class TurnMeter:
                 self.body_seen = True
                 self.body_streamed |= streaming
 
+    def mark_auto_builtin_possible(self) -> None:
+        """同步标记自动放行的内置搜索可能已触发，避免异步清理前漏锁防重放。"""
+        self.auto_builtin_possible = True
+
     @property
     def replay_blocked(self):
-        return self.body_seen or self.tool_handed_off or self.tool_result_supplied or self.builtin_used
+        return (
+            self.body_seen
+            or self.tool_handed_off
+            or self.tool_result_supplied
+            or self.builtin_used
+            or self.auto_builtin_possible
+        )
 
     def observe_output(self, *, has_output: bool) -> None:
         """Record whether this turn produced any body text, thought, or tool call."""
@@ -416,6 +447,11 @@ class TurnMeter:
     def finished(self) -> bool:
         return self._finished
 
+    def bind_session(self, session):
+        # 工具续轮有多个结算出口。只有仍属于原代的结算可以更新会话。
+        self._session_ref = weakref.ref(session)
+        session.settling_meter = self
+
     def finish(self, *, status: str, error_code: str | None = None) -> dict | None:
         if self._finished:
             return None
@@ -442,7 +478,7 @@ class TurnMeter:
 
         fallback_reason = None
         if status in {"error", "short_circuited"}:
-            if self.builtin_observed:
+            if self.builtin_observed or self.auto_builtin_possible:
                 fallback_reason = "builtin_observed"
             elif self.builtin_used:
                 fallback_reason = "builtin_grant"
@@ -521,6 +557,11 @@ class TurnMeter:
                 "attempt": self._retry_attempt,
             }
         self._tracker.record_turn(record)
+        session = self._session_ref() if self._session_ref else None
+        if session is not None and session.settling_meter is self:
+            session.last_turn = session_turn_projection(record)
+            session.settling_meter = None
+        self._session_ref = None
         return record
 
 
@@ -628,12 +669,12 @@ class TelemetryTracker:
             self._emitted_times.append(self.clock())
             _emit_json_line(line)
 
-    def safe_recent_turns(self, limit: int = 20, *, now: float | None = None) -> list[dict]:
-        """Newest first; fresh, bounded, recursive allowlist, never raw history."""
+    def _safe_turns(self, limit: int, *, max_limit: int, now: float | None = None) -> list[dict]:
+        """最新记录在前；严格白名单裁剪并按时间窗口过滤，绝不暴露原始历史。"""
         self._prune_history(now)
-        limit = min(20, max(0, limit)) if type(limit) is int else 20
+        bounded = min(max_limit, max(0, limit)) if type(limit) is int else max_limit
         rows = []
-        for record in list(reversed(self.history))[:limit]:
+        for record in list(reversed(self.history))[:bounded]:
             row = {
                 "recorded_at": safe_timestamp(record.get("recorded_at")),
                 "model": safe_label(record.get("model")),
@@ -668,6 +709,14 @@ class TelemetryTracker:
                 }
             rows.append(row)
         return rows
+
+    def safe_recent_turns(self, limit: int = 20, *, now: float | None = None) -> list[dict]:
+        """Newest first; fresh, bounded, recursive allowlist, never raw history."""
+        return self._safe_turns(limit, max_limit=20, now=now)
+
+    def safe_turn_history(self, limit: int = MAX_HISTORY_TURNS, *, now: float | None = None) -> list[dict]:
+        """最新记录在前；返回近 24 小时窗口内最多 100 条脱敏历史记录，供按需详情视图读取。"""
+        return self._safe_turns(limit, max_limit=MAX_HISTORY_TURNS, now=now)
 
     def monitor_summary(self, *, now: float | None = None) -> dict:
         """Use /agy cost denominators, preserving unknown token buckets as null."""
@@ -759,14 +808,14 @@ class TelemetryTracker:
         cache_checked = [
             t
             for t in reported
-            if t["cache_fields_present"].get("cachedReadTokens", False)
+            if t["cache_fields_present"].get("cachedReadTokens", False) and t["input_cached"] is not None
         ]
         missing_cache_fields = len(reported) - len(cache_checked)
 
         total_input_other = sum(t["input_other"] or 0 for t in reported)
-        total_input_cached = sum(t["input_cached"] or 0 for t in reported)
+        total_input_cached = sum(t["input_cached"] for t in cache_checked) if cache_checked else None
         total_output = sum(t["output"] or 0 for t in reported)
-        total_input = total_input_other + total_input_cached
+        total_input = total_input_other + (total_input_cached or 0)
 
         checked_other = sum(t["input_other"] or 0 for t in cache_checked)
         checked_cached = sum(t["input_cached"] or 0 for t in cache_checked)
@@ -774,7 +823,8 @@ class TelemetryTracker:
 
         failed_reported = [t for t in reported if t["status"] != "ok"]
         failed_other = sum(t["input_other"] or 0 for t in failed_reported)
-        failed_cached = sum(t["input_cached"] or 0 for t in failed_reported)
+        failed_cache = [t["input_cached"] for t in cache_checked if t["status"] != "ok"]
+        failed_cached = sum(failed_cache) if failed_cache else None
         failed_output = sum(t["output"] or 0 for t in failed_reported)
         known_input_other = [t["input_other"] for t in reported if t["input_other"] is not None]
 
@@ -848,6 +898,7 @@ class TelemetryTracker:
             "failed_reported_turns": len(failed_reported),
             "failed_input_other": failed_other,
             "failed_input_cached": failed_cached,
+            "failed_cache_samples": len(failed_cache),
             "failed_output": failed_output,
             "rebuild_reasons": ranked_reasons,
             "evictions": dict(self.evictions),
@@ -868,6 +919,7 @@ _REASON_LABELS = {
     "process_dead": "子进程已退出",
     "idle_expired": "空闲超时回收",
     "pool_evicted": "会话池淘汰",
+    "manual_rebuild": "手动重建",
     "runtime_restart": "实例重启",
     "cold_start": "冷启动",
     "system_changed": "系统提示变更",
@@ -945,9 +997,12 @@ def format_cost_report(instances: list[dict], settings_summary: dict) -> str:
                 f"{_pct(summary['unavailable_ratio'])}）"
             )
         else:
+            partial = summary["total_input_cached"] is not None and (
+                summary["missing_cache_field_turns"] or summary["unavailable_usage_turns"]
+            )
             lines.append(
                 f"Token：输入 {_fmt_num(summary['total_input_other'])} · "
-                f"缓存 {_fmt_num(summary['total_input_cached'])} · "
+                f"缓存 {_fmt_num(summary['total_input_cached'])}{'（已知小计）' if partial else ''} · "
                 f"输出 {_fmt_num(summary['total_output'])}"
             )
             cache_line = (
@@ -964,10 +1019,11 @@ def format_cost_report(instances: list[dict], settings_summary: dict) -> str:
             lines.append(cache_line)
 
         if summary["failed_reported_turns"] > 0:
+            partial = 0 < summary.get("failed_cache_samples", 0) < summary["failed_reported_turns"]
             lines.append(
                 f"失败消耗（{summary['failed_reported_turns']} 轮）："
                 f"输入 {_fmt_num(summary['failed_input_other'])} · "
-                f"缓存 {_fmt_num(summary['failed_input_cached'])} · "
+                f"缓存 {_fmt_num(summary['failed_input_cached'])}{'（已知小计）' if partial else ''} · "
                 f"输出 {_fmt_num(summary['failed_output'])}"
             )
         if summary["rebuild_reasons"]:

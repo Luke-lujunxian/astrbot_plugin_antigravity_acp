@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import binascii
 import json
@@ -5,8 +6,10 @@ import os
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 import zlib
+from contextlib import aclosing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -23,7 +26,8 @@ from agy_provider.messages import (
     normalize,
     prepare_context,
 )
-from agy_provider.process import LaunchInfo, launch_args as real_launch_args
+from agy_provider.paths import remove_tree_robust
+from agy_provider.process import LaunchInfo, launch_args as real_launch_args, populate_home
 from agy_provider.sessions import (
     Runtime,
     SentWindow,
@@ -77,13 +81,261 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
                 done_event = event
         return "".join(text_parts), done_event
 
+    async def test_cancel_during_home_creation_and_cleanup_with_concurrent_shutdown(self):
+        runtime = Runtime(Settings(auth_bridge=False), self.root)
+        self.enterContext(patch.object(runtime, "launch_info", AsyncMock(return_value=LaunchInfo("fake", "1.5.2", False))))
+        loop = asyncio.get_running_loop()
+        created, removing = asyncio.Event(), asyncio.Event()
+        finish_write, finish_remove = threading.Event(), threading.Event()
+        other = runtime.root / "session-other"
+        other.mkdir(parents=True)
+        sentinel = other / "keep"
+        sentinel.touch()
+
+        def populate(home, *args, **kwargs):
+            populate_home(home, *args, **kwargs)
+            loop.call_soon_threadsafe(created.set)
+            if not finish_write.wait(5):
+                raise AssertionError("creation barrier timed out")
+
+        def remove(home, *, strict):
+            self.assertNotEqual(home, other)
+            loop.call_soon_threadsafe(removing.set)
+            if not finish_remove.wait(5):
+                raise AssertionError("cleanup barrier timed out")
+            remove_tree_robust(home, strict=strict)
+
+        async def open_session():
+            async with runtime.lease("cold", False) as session:
+                await runtime.open(session, "synthetic persona")
+
+        with (patch("agy_provider.sessions.populate_home", populate),
+              patch("agy_provider.sessions.remove_tree_robust", remove),
+              patch("agy_provider.sessions.AcpClient") as client):
+            request = asyncio.create_task(open_session())
+            try:
+                await asyncio.wait_for(created.wait(), 2)
+                home = runtime.sessions["cold"].home
+                self.assertTrue((home / "workspace" / "AGENTS.md").is_file())
+                request.cancel()
+                close = asyncio.create_task(runtime.close())
+                await asyncio.sleep(0)
+                request.cancel()
+                finish_write.set()
+                await asyncio.wait_for(removing.wait(), 2)
+                request.cancel()
+                close.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(close.done())
+                self.assertFalse(request.done())
+            finally:
+                finish_write.set()
+                finish_remove.set()
+            for task in (request, close):
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+            await runtime.close()
+            client.assert_not_called()
+        self.assertFalse(home.exists())
+        self.assertTrue(sentinel.exists())
+        self.assertEqual(runtime.pool_stats()["active_sessions"], 0)
+
+    async def test_partial_home_write_failure_rolls_back_before_lease_returns(self):
+        runtime = Runtime(Settings(auth_bridge=False), self.root)
+        self.addAsyncCleanup(runtime.close)
+        self.enterContext(patch.object(runtime, "launch_info", AsyncMock(return_value=LaunchInfo("fake", "1.5.2", False))))
+
+        def fail(home, *args, **kwargs):
+            (home / "partial").write_text("synthetic")
+            raise OSError("write failed")
+
+        with patch("agy_provider.sessions.populate_home", fail):
+            with self.assertRaisesRegex(OSError, "write failed"):
+                async with runtime.lease("cold", False) as session:
+                    await runtime.open(session, "synthetic persona")
+        self.assertEqual(list(runtime.root.iterdir()), [])
+        self.assertEqual(runtime.callers, 0)
+
+    async def test_runtime_discovery_refreshes_version_and_flags_after_atomic_replacement(self):
+        binary = self.root / "agy.exe"
+        incoming = self.root / "new-agy.exe"
+        binary.write_bytes(b"v1")
+        incoming.write_bytes(b"v2")
+        if os.name == "posix":
+            binary.chmod(0o755)
+            incoming.chmod(0o755)
+        stamp = binary.stat()
+        os.utime(incoming, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        runtime = Runtime(Settings(command=str(binary)), self.root)
+        self.addAsyncCleanup(runtime.close)
+        capture = AsyncMock(side_effect=[
+            "agy 1.5.20", "--gemini-dir --app-data-dir --login",
+            "agy 1.5.21", "--gemini-dir --app-data-dir --disable-telemetry",
+        ])
+        with patch("agy_provider.process.capture", capture):
+            first = await runtime.launch_info()
+            self.assertIs(await runtime.launch_info(), first)
+            self.assertEqual(capture.await_count, 2)
+            incoming.replace(binary)
+            second = await runtime.launch_info()
+            self.assertEqual(capture.await_count, 4)
+        self.assertEqual((first.version, second.version), ("agy 1.5.20", "agy 1.5.21"))
+        self.assertTrue(first.supports_login)
+        self.assertFalse(second.supports_login)
+        self.assertTrue(second.disable_telemetry)
+
+    async def test_model_catalog_follows_new_cli_without_retiring_running_sessions(self):
+        runtime = Runtime(Settings(auth_bridge=False, max_sessions=2), self.root)
+        self.addAsyncCleanup(runtime.close)
+        old, new = ("old",), ("new",)
+        running = SimpleNamespace(alive=True, close=AsyncMock())
+
+        async def open_catalog(session, system):
+            session.cli_identity = current.return_value
+            version = session.cli_identity[0]
+            return {"models": {"availableModels": [{"modelId": f"gemini-{version}"}]}}
+
+        with (
+            patch("agy_provider.sessions.configured_binary_identity", return_value=old) as current,
+            patch.object(runtime, "open", side_effect=open_catalog) as opened,
+        ):
+            async with runtime.lease("active", temporary=False) as active:
+                active.client = running
+                active.cli_identity = old
+                self.assertEqual(await runtime.get_models(), ["gemini-old"])
+                self.assertEqual(await runtime.get_models(), ["gemini-old"])
+                current.return_value = new
+                self.assertEqual(await runtime.get_models(), ["gemini-new"])
+                self.assertEqual(opened.await_count, 2)
+                self.assertIs(active.client, running)
+                running.close.assert_not_awaited()
+
+    async def test_eviction_keeps_slot_without_blocking_an_unrelated_lease(self):
+        runtime = Runtime(Settings(max_sessions=2, max_concurrent=2), self.root)
+        started, finish = asyncio.Event(), asyncio.Event()
+        self.addAsyncCleanup(runtime.close)
+        self.addCleanup(finish.set)
+
+        async def slow_close():
+            started.set()
+            await finish.wait()
+
+        victim = Session(client=SimpleNamespace(alive=True, close=AsyncMock(side_effect=slow_close)), used_at=0)
+        survivor = Session(client=SimpleNamespace(alive=True, close=AsyncMock()))
+        runtime.sessions.update(old=victim, live=survivor)
+
+        async def acquire(key, deadline=None):
+            async with runtime.lease(key, False, deadline=deadline) as session:
+                return session
+
+        waiter = asyncio.create_task(acquire("new"))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            self.assertIs(await asyncio.wait_for(acquire("live"), 1), survivor)
+            self.assertEqual(runtime.pool_stats()["live_processes"], 2)
+            async with runtime.lease("live", False):
+                for key in ("old", "another", "new"):
+                    with self.assertRaises(AgyError) as failure:
+                        await acquire(key, asyncio.get_running_loop().time() + 0.05)
+                    self.assertEqual(failure.exception.code, "BUSY")
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+            self.assertEqual(runtime.pool_stats()["active_sessions"], 2)
+        finally:
+            finish.set()
+        await acquire("replacement")
+        self.assertEqual(runtime.callers, 0)
+        self.assertFalse(runtime.retiring)
+        self.assertFalse(runtime.reservations)
+
+    async def test_pool_lock_and_capacity_waits_honor_deadline(self):
+        runtime = Runtime(Settings(max_concurrent=1, max_sessions=1), self.root)
+        self.addAsyncCleanup(runtime.close)
+        loop = asyncio.get_running_loop()
+
+        async def queued():
+            with self.assertRaises(AgyError) as failure:
+                async with runtime.lease("other", False, deadline=loop.time() + 0.04):
+                    self.fail("unexpected admission")
+            self.assertEqual(failure.exception.code, "BUSY")
+
+        async with runtime.pool:
+            await asyncio.wait_for(queued(), 1)
+        async with runtime.lease("active", False, deadline=loop.time() + 0.02):
+            await asyncio.wait_for(queued(), 1)
+        self.assertEqual(runtime.callers, 0)
+
+    async def test_shutdown_after_history_trim_stops_before_prompt(self):
+        runtime = Runtime(Settings(auth_bridge=False, history_bytes=4096), self.root)
+        self.addAsyncCleanup(runtime.close)
+        request = ConversationInput(system="", messages=[
+            {"role": "user", "content": "old" * 2000},
+            {"role": "assistant", "content": "old response"},
+            {"role": "user", "content": "current"},
+        ])
+        client = SimpleNamespace(alive=True, close=AsyncMock(), wait_for_available_commands=AsyncMock())
+
+        async def open_session(session, *args):
+            session.client = client
+            return {}
+
+        with patch.object(runtime, "open", side_effect=open_session), \
+                patch("agy_provider.sessions.select", new_callable=AsyncMock), \
+                patch("agy_provider.sessions.tool_events") as generate:
+            async with aclosing(runtime.stream(request, "session", "gemini-test", "low")) as stream:
+                trimmed = await anext(stream)
+                self.assertEqual(trimmed.kind, "history_trimmed")
+                self.assertGreater(trimmed.result["omitted_messages"], 0)
+                await asyncio.wait_for(runtime.close(), 3)
+                with self.assertRaises(AgyError) as caught:
+                    await anext(stream)
+                self.assertEqual(caught.exception.code, "CLOSED")
+        generate.assert_not_called()
+        client.close.assert_awaited_once()
+        self.assertEqual(runtime.active_leases, 0)
+
+    async def test_close_before_tool_task_starts_wakes_waiting_consumer(self):
+        runtime = Runtime(Settings(), self.root)
+        self.addAsyncCleanup(runtime.close)
+        turn = ToolTurn(runtime, None, "key", "model", "low", ToolSnapshot(None), asyncio.Event())
+        runtime.turns["key"] = turn
+        await turn.close()
+        self.assertTrue(turn.done_event.is_set())
+        self.assertNotIn("key", runtime.turns)
+        with self.assertRaises(AgyError) as failure:
+            await asyncio.wait_for(anext(turn.events()), 1)
+        self.assertEqual(failure.exception.code, "CANCELLED")
+
+    async def test_shutdown_joins_sweeper_retirement_once(self):
+        runtime = Runtime(Settings(idle_ttl=0.01), self.root)
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def slow_close():
+            started.set()
+            await finish.wait()
+
+        close_client = AsyncMock(side_effect=slow_close)
+        runtime.sessions["idle"] = Session(client=SimpleNamespace(alive=True, close=close_client), used_at=0)
+        async with runtime.lease("active", False):
+            await asyncio.wait_for(started.wait(), 2)
+            shutdown = asyncio.create_task(runtime.close())
+            try:
+                await asyncio.sleep(0)
+                self.assertFalse(shutdown.done())
+            finally:
+                finish.set()
+            await asyncio.wait_for(shutdown, 2)
+        close_client.assert_awaited_once()
+        self.assertEqual(runtime.pool_stats()["active_sessions"], 0)
+
     async def test_two_rounds_matching_prefix_open_only_once(self):
         settings = Settings(auth_bridge=False, session_reuse_mode="strict")
         runtime = Runtime(settings, self.root / "rt")
         self.addAsyncCleanup(runtime.close)
 
-        def fake_launch(info, home, use_default_agent=False, *, customizations_mode="inherit"):
-            args = real_launch_args(info, home, use_default_agent, customizations_mode=customizations_mode)
+        def fake_launch(info, home, *, customizations_mode="inherit"):
+            args = real_launch_args(info, home, customizations_mode=customizations_mode)
             return [sys.executable, str(FIXTURE), "echo", *args[1:]]
 
         with (
@@ -127,13 +379,60 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(last_record["history_relation"], "exact")
         self.assertEqual(last_record["replay_bytes"], 0)
 
+    async def test_slash_commands_are_neutralized_on_rebuild_and_reuse(self):
+        settings = Settings(auth_bridge=False, session_reuse_mode="strict")
+        runtime = Runtime(settings, self.root / "rt")
+        self.addAsyncCleanup(runtime.close)
+        history = [
+            {"role": "user", "content": "以前问过 /learn"},
+            {"role": "assistant", "content": "解释了 /learn"},
+        ]
+        req1 = normalize(history, "现在问/learn 和 /Review.Topic", "sys", [], settings.history_bytes)
+        hashes1 = req1.hashes
+        with (
+            patch.dict(os.environ, {"AGY_TEST_LOG": str(self.log_path)}),
+            patch(
+                "agy_provider.sessions.discover",
+                AsyncMock(return_value=LaunchInfo("fake", "agy 1.5.20", False)),
+            ),
+            patch(
+                "agy_provider.sessions.launch_args",
+                return_value=[sys.executable, str(FIXTURE), "slash-commands-late"],
+            ),
+        ):
+            answer, _ = await self._run_turn(runtime, req1, effort="default")
+            req2 = normalize(
+                [*req1.messages, {"role": "assistant", "content": answer}],
+                "/LEARN\n继续 /review.topic",
+                "sys",
+                [],
+                settings.history_bytes,
+            )
+            hashes2 = req2.hashes
+            self.assertEqual((await self._run_turn(runtime, req2, effort="default"))[0], "reply:2")
+
+        events = _read_cli_log(self.log_path)
+        self.assertEqual(sum(e["event"] == "new" for e in events), 1)
+        first, second = ["\n".join(e["texts"]) for e in events if e["event"] == "prompt"]
+        body, current = first.split("</astrbot_history>\n\n", 1)
+        self.assertEqual(body.count(r"\u002flearn"), 2)
+        self.assertEqual(json.loads(body.split("\n", 1)[1])["messages"], history)
+        self.assertEqual(current, "现在问/\u200blearn 和 /\u200bReview.Topic")
+        self.assertEqual(second, "/\u200bLEARN\n继续 /\u200breview.topic")
+        self.assertEqual(req1.hashes, hashes1)
+        self.assertEqual(req2.hashes, hashes2)
+        first_record, second_record = runtime.telemetry.history
+        self.assertTrue(second_record["reused"])
+        self.assertEqual(first_record["prompt_bytes"], len(first.encode()))
+        self.assertEqual(second_record["prompt_bytes"], len(second.encode()))
+
     async def test_real_system_change_forces_rebuild_and_records_reason(self):
         settings = Settings(auth_bridge=False, session_reuse_mode="strict")
         runtime = Runtime(settings, self.root / "rt-sys")
         self.addAsyncCleanup(runtime.close)
 
-        def fake_launch(info, home, use_default_agent=False, *, customizations_mode="inherit"):
-            args = real_launch_args(info, home, use_default_agent, customizations_mode=customizations_mode)
+        def fake_launch(info, home, *, customizations_mode="inherit"):
+            args = real_launch_args(info, home, customizations_mode=customizations_mode)
             return [sys.executable, str(FIXTURE), "echo", *args[1:]]
 
         with (
@@ -208,8 +507,8 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         runtime = Runtime(settings, self.root / "rt-struct")
         self.addAsyncCleanup(runtime.close)
 
-        def fake_launch(info, home, use_default_agent=False, *, customizations_mode="inherit"):
-            args = real_launch_args(info, home, use_default_agent, customizations_mode=customizations_mode)
+        def fake_launch(info, home, *, customizations_mode="inherit"):
+            args = real_launch_args(info, home, customizations_mode=customizations_mode)
             return [sys.executable, str(FIXTURE), "echo", *args[1:]]
 
         with (
@@ -336,8 +635,8 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         runtime = Runtime(settings, self.root / "rt-dual")
         self.addAsyncCleanup(runtime.close)
 
-        def fake_launch(info, home, use_default_agent=False, *, customizations_mode="inherit"):
-            args = real_launch_args(info, home, use_default_agent, customizations_mode=customizations_mode)
+        def fake_launch(info, home, *, customizations_mode="inherit"):
+            args = real_launch_args(info, home, customizations_mode=customizations_mode)
             return [sys.executable, str(FIXTURE), "echo", *args[1:]]
 
         with (
@@ -417,8 +716,8 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         runtime = Runtime(settings, self.root / "rt-anon")
         self.addAsyncCleanup(runtime.close)
 
-        def fake_launch(info, home, use_default_agent=False, *, customizations_mode="inherit"):
-            args = real_launch_args(info, home, use_default_agent, customizations_mode=customizations_mode)
+        def fake_launch(info, home, *, customizations_mode="inherit"):
+            args = real_launch_args(info, home, customizations_mode=customizations_mode)
             return [sys.executable, str(FIXTURE), "echo", *args[1:]]
 
         with (
@@ -581,8 +880,8 @@ class SessionImageRebuildTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(runtime.close)
         png_url = _minimal_png_data_url()
 
-        def fake_launch(info, home, use_default_agent=False, *, customizations_mode="inherit"):
-            args = real_launch_args(info, home, use_default_agent, customizations_mode=customizations_mode)
+        def fake_launch(info, home, *, customizations_mode="inherit"):
+            args = real_launch_args(info, home, customizations_mode=customizations_mode)
             return [sys.executable, str(FIXTURE), "echo", *args[1:]]
 
         with (
@@ -648,8 +947,8 @@ class SessionImageRebuildTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(runtime.close)
         png_url = _minimal_png_data_url()
 
-        def fake_launch(info, home, use_default_agent=False, *, customizations_mode="inherit"):
-            args = real_launch_args(info, home, use_default_agent, customizations_mode=customizations_mode)
+        def fake_launch(info, home, *, customizations_mode="inherit"):
+            args = real_launch_args(info, home, customizations_mode=customizations_mode)
             return [sys.executable, str(FIXTURE), "echo", *args[1:]]
 
         with (
@@ -716,8 +1015,8 @@ class SessionImageRebuildTests(unittest.IsolatedAsyncioTestCase):
         png_url = _minimal_png_data_url()
         launch_scenarios = ["echo", "no-image"]
 
-        def fake_launch(info, home, use_default_agent=False, *, customizations_mode="inherit"):
-            args = real_launch_args(info, home, use_default_agent, customizations_mode=customizations_mode)
+        def fake_launch(info, home, *, customizations_mode="inherit"):
+            args = real_launch_args(info, home, customizations_mode=customizations_mode)
             scenario = launch_scenarios.pop(0) if launch_scenarios else "no-image"
             return [sys.executable, str(FIXTURE), scenario, *args[1:]]
 

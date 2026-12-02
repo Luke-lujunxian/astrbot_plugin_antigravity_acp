@@ -30,6 +30,22 @@ class _QuotaEntry:
     code: str = "QUOTA"
 
 
+class ProbeLease:
+    """跨入口和工具任务传递同一资格；结算后旧清理不再触碰守卫。"""
+
+    def __init__(self, guard, scope):
+        self.guard = guard
+        self.scope = scope
+
+    def release(self):
+        if self.scope is not None:
+            self.guard.release_probe(self.scope)
+            self.scope = None
+
+    def consume(self):
+        self.scope = None
+
+
 class FailureGuard:
     """Cache only failure markers (never success answers) with bounded TTL maps."""
 
@@ -71,7 +87,7 @@ class FailureGuard:
         session_key: str | None,
     ) -> tuple | None:
         if isinstance(logical_request_id, str) and logical_request_id:
-            return (provider_id, "req", logical_request_id)
+            return (provider_id, "req", session_key, logical_request_id)
         if session_key and request_fingerprint:
             return (provider_id, "sess", session_key, request_fingerprint)
         # Never deduplicate across anonymous users lacking both session and request ID.

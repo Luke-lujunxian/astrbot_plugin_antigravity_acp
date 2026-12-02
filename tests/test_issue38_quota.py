@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -7,7 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from agy_provider.config import Settings
-from agy_provider.errors import AgyError
+from agy_provider.errors import AgyError, remote_error
 from agy_provider import quota
 from agy_provider.process import spawn
 
@@ -19,7 +20,11 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
         self.service = quota.QuotaService(Settings())
         self.addAsyncCleanup(self.service.close)
         self.environment = self.enterContext(patch.object(quota, "_environment", return_value=(("test",), True)))
-        self.enterContext(patch.object(quota, "resolve_binary", return_value="agy"))
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.binary = Path(directory) / "agy"
+        self.binary.touch()
+        self.enterContext(patch("agy_provider.process.resolve_binary", return_value=str(self.binary)))
+        self.enterContext(patch.object(quota, "resolve_binary", return_value=str(self.binary)))
         self.version = self.enterContext(patch.object(quota, "capture", AsyncMock(return_value="1.5.17")))
         self.groups = quota._groups(SAMPLE.read_bytes())
         self.query = self.enterContext(patch.object(quota, "_usage", AsyncMock(return_value=self.groups)))
@@ -118,6 +123,100 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.service.refresh(force=True))["groups"], self.groups)
         self.assertEqual(self.query.await_count, 2)
 
+    async def test_refresh_transport_error_does_not_clear_snapshot_or_require_manual_retry(self):
+        await self.service.refresh()
+        self.query.side_effect = remote_error("credential refresh: UNEXPECTED_EOF_WHILE_READING FAKE-PRIVATE")
+        failed = await self.service.refresh(force=True)
+        self.assertEqual(failed["error"]["code"], "TLS")
+        self.assertEqual(failed["groups"], self.groups)
+        self.assertTrue(failed["stale"])
+        self.assertNotIn("FAKE-PRIVATE", str(failed))
+        self.assertEqual(await self.service.refresh(), failed)
+        self.service.retry_after -= quota.RETRY_COOLDOWN_SECONDS + 1
+        self.query.side_effect = None
+        self.assertFalse((await self.service.refresh())["stale"])
+        self.assertEqual(self.query.await_count, 3)
+
+    async def test_version_cache_detects_an_atomic_binary_replacement(self):
+        replacement = self.binary.with_name("incoming")
+        self.binary.write_bytes(b"v1")
+        replacement.write_bytes(b"v2")
+        stamp = self.binary.stat()
+        os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.version.side_effect = ["1.5.17", "1.5.21"]
+        old = await self.service.refresh()
+        self.assertEqual((await self.service.refresh(force=True))["cli_version"], "1.5.17")
+        replacement.replace(self.binary)
+        status = self.service.snapshot()
+        self.assertGreater(status["cli_revision"], old["cli_revision"])
+        self.assertEqual(status["login_env"], old["login_env"])
+        self.assertEqual(status["groups"], [])
+        self.assertEqual(self.query.await_count, 2)
+        self.assertEqual((await self.service.refresh())["cli_version"], "1.5.21")
+        self.assertEqual(self.version.await_count, 2)
+
+    async def test_replacement_clears_unsupported_cooldown_without_manual_refresh(self):
+        self.version.side_effect = ["1.5.2", "1.5.21"]
+        self.assertEqual((await self.service.refresh())["error"]["code"], "UNSUPPORTED")
+        self.query.assert_not_awaited()
+        self.binary.write_bytes(b"upgraded")
+        self.assertEqual((await self.service.refresh())["groups"], self.groups)
+        self.query.assert_awaited_once()
+
+    async def test_replacement_during_version_probe_never_dispatches_usage(self):
+        async def replace(*args, **kwargs):
+            self.binary.write_bytes(b"changed")
+            return "1.5.21"
+
+        self.version.side_effect = replace
+        data = await self.service.refresh()
+        self.assertEqual(data["error"]["code"], "CLI_CHANGED")
+        self.query.assert_not_awaited()
+
+    async def test_replacement_during_usage_discards_inflight_result(self):
+        async def replace(*args):
+            self.binary.write_bytes(b"changed")
+            return self.groups
+
+        self.query.side_effect = replace
+        data = await self.service.refresh()
+        self.assertEqual(data["error"]["code"], "CLI_CHANGED")
+        self.assertEqual(data["groups"], [])
+        self.assertEqual(self.service.snapshot()["capability"], "unknown")
+
+    async def test_aba_replacement_during_usage_reports_cli_changed(self):
+        current = ("cli-a",)
+
+        async def aba_usage(*args):
+            nonlocal current
+            current = ("cli-b",)
+            self.service.snapshot()
+            current = ("cli-a",)
+            self.service.snapshot()
+            return self.groups
+
+        with (
+            patch.object(quota, "configured_binary_identity", side_effect=lambda _s: current),
+            patch.object(quota, "resolve_binary", return_value="cli-a"),
+        ):
+            self.query.side_effect = aba_usage
+            data = await self.service.refresh(force=True)
+        self.assertEqual(data["error"]["code"], "CLI_CHANGED")
+        self.assertEqual(data["groups"], [])
+
+    def test_failed_usage_payload_preserves_specific_diagnostics(self):
+        for reason, code in (
+            ("credential refresh: UNEXPECTED_EOF_WHILE_READING", "TLS"),
+            ("credential refresh: ECONNRESET", "NETWORK"),
+            ("authentication failed: context deadline exceeded", "TIMEOUT"),
+            ("credential refresh: invalid_grant", "AUTH"),
+            ("credential helper failed", "QUOTA_FAILED"),
+        ):
+            with self.subTest(code=code), self.assertRaises(AgyError) as caught:
+                quota._groups(json.dumps({"status": "failed", "error": reason + " FAKE-PRIVATE"}))
+            self.assertEqual(caught.exception.code, code)
+            self.assertNotIn("FAKE-PRIVATE", str(caught.exception))
+
     async def test_transient_failure_expires_and_environment_change_clears_definite_error(self):
         self.query.side_effect = AgyError("QUOTA_FAILED", "private")
         failed = await self.service.refresh()
@@ -128,15 +227,18 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.service.refresh())["stale"])
         self.assertEqual(self.query.await_count, 2)
 
+        self.binary.write_bytes(b"older")
         self.version.return_value = "1.5.2"
         unsupported = await self.service.refresh(force=True)
+        self.assertEqual(unsupported["error"]["code"], "UNSUPPORTED")
         self.service.retry_after -= 61
         self.assertEqual(await self.service.refresh(), unsupported)
-        self.assertEqual(self.version.await_count, 3)
+        self.assertEqual(self.version.await_count, 2)
         self.environment.return_value = (("new login",), True)
+        self.binary.write_bytes(b"updated version")
         self.version.return_value = "1.5.17"
         self.assertEqual((await self.service.refresh())["groups"], self.groups)
-        self.assertEqual(self.version.await_count, 4)
+        self.assertEqual(self.version.await_count, 3)
 
 
 class QuotaChildTests(unittest.IsolatedAsyncioTestCase):
@@ -168,3 +270,29 @@ class QuotaChildTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TimeoutError):
             async with asyncio.timeout(0.3):
                 await self.child("import time; time.sleep(10)")
+
+    async def test_terminal_stderr_distinguishes_refresh_from_real_auth_rejection(self):
+        for status in (0, 17):
+            for message, expected in (
+                ("authentication failed to refresh credential\n[SSL: UNEXPECTED_EOF_WHILE_READING]", "TLS"),
+                ("authentication failed: invalid_grant", "AUTH"),
+            ):
+                script = f"import sys; print({message + ' FAKE-PRIVATE'!r}, file=sys.stderr); sys.exit({status})"
+                with self.subTest(status=status, expected=expected), self.assertRaises(AgyError) as caught:
+                    await self.child(script)
+                self.assertEqual((caught.exception.code, caught.exception.exit_code), (expected, status))
+                self.assertNotIn("FAKE-PRIVATE", str(caught.exception))
+
+    async def test_terminal_json_and_stderr_agree_independently_of_exit_code(self):
+        for status in (0, 17):
+            for reason, expected in (("authentication failed", "TLS"), ("invalid_grant", "AUTH")):
+                payload = json.dumps({"status": "error", "error": reason + " FAKE-PRIVATE"})
+                script = (
+                    f"import sys; print({payload!r}); "
+                    "print('credential: UNEXPECTED_EOF_WHILE_READING FAKE-PRIVATE', file=sys.stderr); "
+                    f"sys.exit({status})"
+                )
+                with self.subTest(status=status, expected=expected), self.assertRaises(AgyError) as caught:
+                    await self.child(script)
+                self.assertEqual((caught.exception.code, caught.exception.exit_code), (expected, status))
+                self.assertNotIn("FAKE-PRIVATE", str(caught.exception))

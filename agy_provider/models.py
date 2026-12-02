@@ -4,8 +4,31 @@ from .errors import AgyError
 from .transport import AcpClient
 
 
+def _objects(container, key):
+    if not isinstance(container, dict):
+        raise AgyError("PROTOCOL", "ACP 模型目录或选项必须是对象。")
+    entries = container.get(key, [])
+    if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+        raise AgyError("PROTOCOL", "ACP 模型目录或选项列表无效。")
+    return entries
+
+
+def _model_data(result):
+    models = result.get("models", {})
+    if not isinstance(models, dict):
+        raise AgyError("PROTOCOL", "ACP 模型目录必须是对象。")
+    return models
+
+
 def options(result: dict) -> list[dict]:
-    return [opt for opt in (result.get("configOptions") or []) if isinstance(opt, dict)]
+    entries = _objects(result, "configOptions")
+    for item in entries:
+        if item.get("category") in ("model", "thought_level") or item.get("id") in ("model", "thought_level"):
+            if not isinstance(item.get("id"), str) or not item["id"]:
+                raise AgyError("PROTOCOL", "ACP 模型选项缺少有效 ID。")
+            if item.get("currentValue") is not None and not isinstance(item["currentValue"], str):
+                raise AgyError("PROTOCOL", "ACP 模型选项当前值无效。")
+    return entries
 
 
 def find_option(config: list[dict], category: str) -> dict | None:
@@ -23,9 +46,7 @@ def choices(option: dict | None) -> dict[str, str]:
     found = {}
     if not option:
         return found
-    for item in option.get("options") or []:
-        if not isinstance(item, dict):
-            continue
+    for item in _objects(option, "options"):
         if isinstance(item.get("value"), str):
             found[item["value"]] = str(item.get("name", item["value"]))
         else:
@@ -35,8 +56,8 @@ def choices(option: dict | None) -> dict[str, str]:
 
 def catalog_names(result: dict) -> dict[str, str]:
     found = choices(find_option(options(result), "model"))
-    model_data = result.get("models") or {}
-    for model in model_data.get("availableModels", []):
+    model_data = _model_data(result)
+    for model in _objects(model_data, "availableModels"):
         if isinstance(model, dict) and isinstance(model.get("modelId"), str):
             found[model["modelId"]] = str(model.get("name", model["modelId"]))
     # Name as well as id is checked because upstream ids can be opaque.
@@ -58,6 +79,7 @@ def catalog(result: dict) -> list[str]:
 
 
 async def select(client: AcpClient, result: dict, model: str, effort: str) -> list[dict]:
+    client.confirmed_model = None
     available = catalog(result)
     if model not in available:
         raise AgyError("MODEL", "所选模型不在当前 Gemini 目录中，请重新获取模型列表。")
@@ -71,7 +93,7 @@ async def select(client: AcpClient, result: dict, model: str, effort: str) -> li
         if model_option:
             changed = await client.set_option(model_option["id"], model)
             config = options(changed) or config
-            actual = find_option(config, "model")
+            actual = find_option(options(changed), "model")
             confirmed = bool(actual and actual.get("currentValue") == model)
             if actual and actual.get("currentValue") not in {None, model}:
                 raise AgyError("MODEL", "AGY 未切换到请求的模型。")
@@ -85,7 +107,10 @@ async def select(client: AcpClient, result: dict, model: str, effort: str) -> li
             # advertise or apply the previous model's thought levels in that case.
             config = options(changed)
             reported = (find_option(config, "model") or {}).get("currentValue")
-            confirmed = (reported or (changed.get("models") or {}).get("currentModelId")) == model
+            current_id = _model_data(changed).get("currentModelId")
+            if any(value is not None and value != model for value in (reported, current_id)):
+                raise AgyError("MODEL", "AGY 未切换到请求的模型。")
+            confirmed = model in (reported, current_id)
         else:
             raise AgyError("UNSUPPORTED", "此 CLI 没有提供模型选择能力。")
     client.confirmed_model = model if confirmed else None
@@ -102,7 +127,10 @@ async def select(client: AcpClient, result: dict, model: str, effort: str) -> li
         changed = await client.set_option(level["id"], effort)
         updated_model = find_option(options(changed), "model")
         if updated_model:
-            client.confirmed_model = model if updated_model.get("currentValue") == model else None
+            actual_model = updated_model.get("currentValue")
+            client.confirmed_model = model if actual_model == model else None
+            if actual_model is not None and actual_model != model:
+                raise AgyError("MODEL", "AGY 切换思考档位后模型不匹配。")
         actual = find_option(options(changed), "thought_level")
         if actual and actual.get("currentValue") not in {None, effort}:
             raise AgyError("UNSUPPORTED", "AGY 未应用所选思考档位。")
