@@ -159,11 +159,13 @@ def _is_idn_hostname(value: str) -> bool:
     return _is_ascii_hostname(ascii_host)
 
 
-def _split_email(value: str) -> tuple[str, str] | None:
+def _split_email(value: str, *, allow_idn: bool) -> tuple[str, str] | None:
     if not value or len(value) > 320 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         return None
+    if not allow_idn and not value.isascii():
+        return None
     if value.startswith('"'):
-        # 线性扫描带引号的 local-part。
+        # 线性扫描带引号的 local-part（RFC 5322/6531 允许引号内包含空格）。
         escaped = False
         end_quote = -1
         for i in range(1, len(value)):
@@ -187,24 +189,19 @@ def _split_email(value: str) -> tuple[str, str] | None:
     local, domain = value.split("@", 1)
     if not local or len(local) > 64 or local.startswith(".") or local.endswith(".") or ".." in local:
         return None
-    if not all(_LOCAL_ATOM_RE.match(part) for part in local.split(".")):
+    if allow_idn:
+        if not all(
+            part and not any(c.isspace() or c in '@<>()[],;:\\"' for c in part)
+            for part in local.split(".")
+        ):
+            return None
+    elif not all(_LOCAL_ATOM_RE.match(part) for part in local.split(".")):
         return None
     return local, domain
 
 
 def _is_email(value: str, *, allow_idn: bool) -> bool:
-    if allow_idn:
-        if not value or len(value) > 320 or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in value):
-            return False
-        if value.count("@") == 1 and not value.startswith('"'):
-            local, domain = value.split("@", 1)
-            if not local or len(local) > 64 or local.startswith(".") or local.endswith(".") or ".." in local:
-                return False
-            # IDN 本地部分允许非 ASCII，仅拒绝分隔空白与控制字符。
-            if not all(part and not any(c in '@<>()[],;:\\"' for c in part) for part in local.split(".")):
-                return False
-            return _is_idn_hostname(domain)
-    parts = _split_email(value)
+    parts = _split_email(value, allow_idn=allow_idn)
     if parts is None:
         return False
     _, domain = parts
@@ -229,14 +226,17 @@ def _valid_percent_escapes(text: str) -> bool:
         idx = pos + 3
 
 
+_URI_DISALLOWED_CHARS = frozenset('<>"\\{}|^`')
+
+
 def _is_uri(value: str, *, require_scheme: bool, allow_unicode: bool) -> bool:
     if not value and require_scheme:
         return False
     if not allow_unicode and not value.isascii():
         return False
-    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in value):
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() or ch in _URI_DISALLOWED_CHARS for ch in value):
         return False
-    if "\\" in value or not _valid_percent_escapes(value):
+    if not _valid_percent_escapes(value):
         return False
     try:
         parsed = urlsplit(value)
@@ -247,6 +247,11 @@ def _is_uri(value: str, *, require_scheme: bool, allow_unicode: bool) -> bool:
         return False
     if parsed.scheme and not _SCHEME_RE.match(parsed.scheme):
         return False
+    # RFC 3986 §4.2：相对引用若无 scheme 且不以 /、?、# 开头，首段路径不能包含 ':'
+    if not parsed.scheme and not parsed.netloc and not value.startswith(("/", "?", "#")):
+        first_segment = parsed.path.split("/", 1)[0]
+        if ":" in first_segment:
+            return False
     # 非法的独立 '[' 或 ']'（非 IPv6 字面量）由 urlsplit 或下面检查拦截。
     if ("[" in parsed.path or "]" in parsed.path or "[" in parsed.query or "]" in parsed.query
             or "[" in parsed.fragment or "]" in parsed.fragment):

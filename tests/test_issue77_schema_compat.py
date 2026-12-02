@@ -368,6 +368,43 @@ class Issue77SchemaCompatTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.perf_counter() - t0, 1.0)
         self.assertGreater(MAX_REGEX_WORK_UNITS, 10000)
 
+        # \p{L} Unicode 属性类应复用 DFA 状态转移缓存而非回退为无缓存 NFA
+        # 即使后接扇出巨大的空串闭包，长输入仍保持线性耗时
+        anchor_fanout = "(?:" + "|".join(["^"] * 120) + ")"
+        unicode_dfa_schema = {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "pattern": f"\\p{{L}}(?:a|{anchor_fanout})*b",
+                }
+            },
+        }
+        validate_schema(unicode_dfa_schema)
+        t_uni = time.perf_counter()
+        validate({"text": "汉字" + ("a" * 20000) + "b"}, unicode_dfa_schema)
+        with self.assertRaises(AgyError) as uni_miss:
+            validate({"text": "汉" + ("a" * 20000)}, unicode_dfa_schema)
+        self.assertEqual(uni_miss.exception.code, "TOOL_ARGUMENTS")
+        self.assertLess(time.perf_counter() - t_uni, 1.0)
+
+        # 当 DFA 状态数溢出回退至 NFA 时，_epsilon_closure 每步节点遍历必须计入全局预算
+        closure_budget_schema = {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "pattern": f"(?:a|b)*a(?:a|b){{9}}(?:a|{anchor_fanout})*c",
+                }
+            },
+        }
+        validate_schema(closure_budget_schema)
+        t_closure = time.perf_counter()
+        with self.assertRaises(AgyError) as closure_err:
+            validate({"text": "a" * 16000}, closure_budget_schema)
+        self.assertEqual(closure_err.exception.code, "TOOL_ARGUMENTS")
+        self.assertLess(time.perf_counter() - t_closure, 1.0)
+
     def test_format_semantics_across_json_schema_dialects(self):
         # 1) Draft-07（Zod 默认导出）：已知 format 强制校验，未知 format 放行
         draft07_schema = {
@@ -457,6 +494,44 @@ class Issue77SchemaCompatTests(unittest.IsolatedAsyncioTestCase):
         validate({"em": "user@example.com"}, draft2020_assert)
         with self.assertRaises(AgyError):
             validate({"em": "not-an-email"}, draft2020_assert)
+
+        # 4) RFC 3986 URI 非法字符 / 首段冒号相对引用，以及 email 与 idn-email 一致性边界
+        strict_fmt_schema = {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {
+                "u": {"type": "string", "format": "uri"},
+                "ur": {"type": "string", "format": "uri-reference"},
+                "irir": {"type": "string", "format": "iri-reference"},
+                "em": {"type": "string", "format": "email"},
+                "iem": {"type": "string", "format": "idn-email"},
+            },
+        }
+        validate({
+            "u": "https://example.com/path?a=1#frag",
+            "ur": "/123:456",
+            "irir": "./123:456?q=北京",
+            "em": '"a b"@example.com',
+            "iem": '"中文"@example.com',
+        }, strict_fmt_schema)
+        validate({"iem": '"a b"@example.com'}, strict_fmt_schema)
+        validate({"iem": "user@[192.0.2.1]"}, strict_fmt_schema)
+        validate({"iem": "用户@例子.测试"}, strict_fmt_schema)
+
+        for field_name, bad_val in (
+            ("u", "https://example.com/a<b>c"),
+            ("u", "https://example.com/a{b}"),
+            ("u", "https://example.com/a`b"),
+            ("ur", "123:456"),
+            ("irir", "123:456"),
+            ("irir", "https://example.com/a<b>c"),
+            ("em", '"中文"@example.com'),
+            ("iem", '"user@example.com'),
+        ):
+            with self.subTest(strict_field=field_name, value=bad_val):
+                with self.assertRaises(AgyError) as caught:
+                    validate({field_name: bad_val}, strict_fmt_schema)
+                self.assertEqual(caught.exception.code, "TOOL_ARGUMENTS")
 
     def test_nested_advanced_keywords_and_gemini_wire_separation(self):
         schema = {

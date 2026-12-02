@@ -14,7 +14,7 @@ MAX_QUANTIFIER_BOUND = 1024
 MAX_NFA_STATES = 1024
 MAX_CHARCLASS_ITEMS = 256
 MAX_DFA_STATES = 512
-MAX_REGEX_WORK_UNITS = 1_000_000
+MAX_REGEX_WORK_UNITS = 500_000
 
 _MAX_CODEPOINT = 0x10FFFF
 
@@ -811,7 +811,12 @@ class CompiledRegex:
         out1 = self._out1
         out2 = self._out2
         args = self._args
+        eps_steps = 0
+        limit = budget[0]
         while work:
+            eps_steps += 1
+            if eps_steps > limit:
+                raise RegexBudgetError("正则表达式匹配超过资源预算。")
             lsb = work & -work
             q = lsb.bit_length() - 1
             work ^= lsb
@@ -841,14 +846,19 @@ class CompiledRegex:
                             work |= bit
             elif op == _OP_LOOKAHEAD:
                 if at_start:
+                    budget[0] -= eps_steps
+                    eps_steps = 0
                     positive, sub = args[q]
-                    if sub._run(text, budget) == positive:
+                    matched_la = sub._run(text, budget) == positive
+                    limit = budget[0]
+                    if matched_la:
                         nxt = out1[q]
                         if nxt >= 0:
                             bit = 1 << nxt
                             if not (visited & bit):
                                 visited |= bit
                                 work |= bit
+        budget[0] -= eps_steps
         return closure
 
     def _step_char_mask(self, state_mask: int, ch: str, eq_id: int) -> int:
@@ -887,12 +897,10 @@ class CompiledRegex:
         has_word = self._has_word_anchor
         use_eq = not self._has_props and self._ascii_eq is not None
         dfa = self._dfa
-        steps = 0
-        limit = budget[0]
 
         for i, ch in enumerate(text):
-            steps += 1
-            if steps > limit:
+            budget[0] -= 1
+            if budget[0] < 0:
                 raise RegexBudgetError("正则表达式匹配超过资源预算。")
             nxt_pos = i + 1
             at_end = nxt_pos == n
@@ -906,32 +914,18 @@ class CompiledRegex:
 
             if use_eq:
                 eq_id = self._classify(ch)
-                key = (state, eq_id, flags)
-                nxt_state = dfa.get(key)
-                if nxt_state is None:
-                    # NFA 回退展开也计入资源预算，防止极少数状态爆炸模式耗尽 CPU。
-                    steps += state.bit_count()
-                    if steps > limit:
-                        raise RegexBudgetError("正则表达式匹配超过资源预算。")
-                    raw = self._step_char_mask(state, ch, eq_id)
-                    nxt_state = self._epsilon_closure(
-                        raw,
-                        at_start=False,
-                        at_end=at_end,
-                        prev_word=prev_word,
-                        curr_word=curr_word,
-                        text=text,
-                        budget=budget,
-                    )
-                    if len(dfa) < MAX_DFA_STATES:
-                        with self._dfa_lock:
-                            if len(dfa) < MAX_DFA_STATES:
-                                dfa.setdefault(key, nxt_state)
+                key: tuple[int, int, int] | tuple[int, str, int] = (state, eq_id, flags)
             else:
-                steps += state.bit_count()
-                if steps > limit:
+                eq_id = -1
+                key = (state, ch, flags)
+
+            nxt_state = dfa.get(key)
+            if nxt_state is None:
+                # NFA 回退展开与 _epsilon_closure 节点遍历均实时计入共享预算，防止恶意大图阻塞。
+                budget[0] -= state.bit_count()
+                if budget[0] < 0:
                     raise RegexBudgetError("正则表达式匹配超过资源预算。")
-                raw = self._step_char_mask(state, ch, -1)
+                raw = self._step_char_mask(state, ch, eq_id)
                 nxt_state = self._epsilon_closure(
                     raw,
                     at_start=False,
@@ -941,16 +935,17 @@ class CompiledRegex:
                     text=text,
                     budget=budget,
                 )
+                if len(dfa) < MAX_DFA_STATES:
+                    with self._dfa_lock:
+                        if len(dfa) < MAX_DFA_STATES:
+                            dfa.setdefault(key, nxt_state)
 
             state = nxt_state
             if state & self._match_bit:
-                budget[0] -= steps
                 return True
             if not state:
-                budget[0] -= steps
                 return False
 
-        budget[0] -= steps
         return bool(state & self._match_bit)
 
     def search(self, text: str, budget: list[int] | None = None) -> bool:
