@@ -40,7 +40,9 @@
 <a id="why-acp"></a>
 ## 为什么走官方 CLI + ACP，而不做反代？
 
-折腾过反代、抓包提取 OAuth Token 或野生号池的朋友都懂：**账号风控是玄学，哪天睡醒号就没了**。本插件只调用本机官方 `agy` 客户端，走标准 stdio 管道与 ACP 协议通信——零中转、凭据全留官方客户端保管，并对本机高危内置工具默认熔断；**但请注意，走官方 ACP 接入 AstrBot 仍可能触发上游风控，并不等于零封号风险。**
+相比反代和直接调用非公开接口，本插件选择了更简单的接入方式：通过 ACP 协议与本机官方 `agy` 客户端通信，将 Antigravity 的模型能力接入 AstrBot。
+
+整个过程无需 API Key 或第三方中转，账号认证由官方客户端负责，工具调用则交由 AstrBot 管理。
 
 ![ACP 架构图：用户经 AstrBot 和 ACP 插件连接官方 agy CLI，MCP 工具由宿主审批，CLI 高危工具默认拒绝](docs/assets/acp-architecture.svg)
 
