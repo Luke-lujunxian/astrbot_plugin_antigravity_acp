@@ -61,8 +61,8 @@ flowchart LR
 
 > [!WARNING]
 > **账号风控与封号风险提示**
-> - **官方 ACP ≠ 绝对安全**：[Google 附加服务条款](https://antigravity.google/terms) 与 [官方 FAQ](https://antigravity.google/docs/faq/) 允许经受支持的接口（含第三方 ACP 界面与 headless）运行未修改的官方 Antigravity，凭据须留在官方运行时内，条款禁止绕过限制、将其改作外部推理代理及共享 / 池化 / 转售个人权益。把个人客户端接入 AstrBot / 聊天平台并非典型 IDE 使用场景，**仍存在触发限流、权益收回甚至封号（含连带 Google 账号）的风险**。
-> - **使用建议**：**强烈建议仅单人低频自用，避免用于多人公开群聊共享或高频并发，并尽量使用非主力（小号）Google 账号**；相关账号风险由使用者自行承担。账号限制与封号情况反馈可参考或补充至 [Issue #62](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/62)。
+> - **官方 ACP ≠ 绝对安全**：[Google 附加服务条款](https://antigravity.google/terms) 与 [官方 FAQ](https://antigravity.google/docs/faq/) 允许经受支持的接口运行未修改的官方 Antigravity，把个人客户端接入 AstrBot / 聊天平台并非典型 IDE 使用场景，**仍存在触发限流、权益收回甚至封号的风险**。
+> - **使用建议**：**强烈建议仅单人低频自用，避免用于多人公开群聊共享或高频并发，并尽量使用非主力Google 账号**；相关账号风险由使用者自行承担。账号限制与封号情况反馈可参考或补充至 [Issue #62](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/62)。
 
 ---
 
