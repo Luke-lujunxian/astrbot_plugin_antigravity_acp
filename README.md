@@ -5,12 +5,12 @@
 
   <p>
     <strong>免反代 · 免 API Key · 官方直连</strong><br />
-    经由 Google 官方 <code>agy</code> CLI 的原生 ACP（Agent Client Protocol）协议，把 Antigravity / Gemini 接成 AstrBot 原生 Provider。<br />
-    支持深度思考、多模态识图与工具调用，自带 429 归因与宿主兼容加固。
+    通过 Google 官方 <code>agy</code> CLI 和 ACP（Agent Client Protocol），将 Antigravity / Gemini 接入 AstrBot，作为原生模型提供商。<br />
+    支持思考强度调节、图片输入、MCP 工具调用，以及可视化额度和会话管理。
   </p>
 
   <p>
-    <a href="CHANGELOG.md#01002026-12-02"><img src="https://img.shields.io/badge/Version-v0.10.0-3c96ca?style=flat-square" alt="Version v0.10.0" /></a>
+    <a href="https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/latest"><img src="https://img.shields.io/github/v/release/sl251/astrbot_plugin_antigravity_acp?label=Version&amp;color=3c96ca&amp;style=flat-square" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/AstrBot-%3E%3D4.29.4%2C%3C4.31-f59e0b?style=flat-square" alt="AstrBot >=4.29.4,<4.31" />
     <img src="https://img.shields.io/badge/Python-3.11%2B-3b82f6?style=flat-square" alt="Python 3.11+" />
     <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Docker-64748b?style=flat-square" alt="Platform" />
@@ -46,27 +46,27 @@
 
 ![ACP 架构图：用户经 AstrBot 和 ACP 插件连接官方 agy CLI，MCP 工具由宿主审批，CLI 高危工具默认拒绝](docs/assets/acp-architecture.svg)
 
-| ✅ 支持的功能 (Do) | ❌ 坚决不做的事 (Don't) |
+| 支持的功能 | 设计边界 |
 | :--- | :--- |
-| 调用本机官方 `agy` 客户端，走标准 stdio / ACP 通信 | **不做号池切换与多号轮询**（单实例仅绑定当前登录账号） |
-| 桥接 AstrBot 对话上下文、多模态图片与 MCP 技能工具 | **不做提示词破限与客户端伪造**（不改 IDE 指纹，仅定点兼容） |
-| 提供零构建原生 WebUI 向导、监控、额度与受控管理 | **不提取、复制或存储 OAuth Token**（登录凭证留存官方运行时） |
-| 独立会话隔离沙箱、进程树清理与交付后防重放保护 | **不开放未受控的本机终端、文件写入或浏览器操作** |
+| 调用本机官方 `agy` 客户端，走标准 stdio / ACP 通信 | 使用当前登录账号，不提供号池或多号轮询 |
+| 桥接 AstrBot 对话上下文、多模态图片与 MCP 技能工具 | 使用官方客户端，不提供破限或客户端伪造功能 |
+| 提供 WebUI 设置向导、运行监控、额度查询与会话管理 | 登录凭证由官方客户端管理 |
+| 独立会话目录、进程清理与工具防重放 | CLI 内置终端、写文件和浏览器操作保持禁用 |
 
 > [!WARNING]
 > **账号风控与封号风险提示**
-> - **官方 ACP ≠ 绝对安全**：[Google 附加服务条款](https://antigravity.google/terms) 与 [官方 FAQ](https://antigravity.google/docs/faq/) 允许经受支持的接口运行未修改的官方 Antigravity，把个人客户端接入 AstrBot / 聊天平台并非典型 IDE 使用场景，**仍存在触发限流、权益收回甚至封号的风险**。
-> - **使用建议**：**强烈建议仅单人低频自用，避免用于多人公开群聊共享或高频并发，并尽量使用非主力Google 账号**；相关账号风险由使用者自行承担。账号限制与封号情况反馈可参考或补充至 [Issue #62](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/62)。
+> - Google 允许通过受支持的接口接入官方 Antigravity，但接入聊天机器人仍可能触发上游限流、权益收回或账号限制。具体规则见 [Google 附加服务条款](https://antigravity.google/terms) 与 [官方 FAQ](https://antigravity.google/docs/faq/)。
+> - 建议个人自用，避免公开共享账号或高频并发，谨慎使用主力账号。相关反馈集中记录在 [Issue #62](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/62)。
 
 ---
 
 <a id="features"></a>
 ## ✨ 核心特性
 
-- **官方通道直连 & 完整能力**：原生 stdio 直连 `agy acp`，支持思考强度调节（`default` / `low` / `medium` / `high`）、多模态识图（Vision）与 MCP 工具调用；纯聊天走官方默认 Agent，保持常规额度倍率。
-- **零构建原生 WebUI 仪表盘**：对齐 AstrBot 4.x 设计风格、部署无需 Node.js；内置实时监控（会话池、复用率、缓存占比、Token 构成与耗时分布）、单会话脱敏诊断与受控重建（0 消耗且不删聊天历史）、官方额度窗口、30/90/365 天本地用量热力图、模型原位编辑与一键复制脱敏诊断报告。
-- **默认零信任权限隔离**：内置工具默认全部拒绝，外部工具经 MCP 交由 AstrBot 宿主审批；开启总闸后仅在 Linux CLI `1.5.17` / `1.5.18` 支持按需单次授权读取隔离工作区顶层 `.txt`（或独立开启实验性 `search_web`），终端、写文件与浏览器永久锁定拒绝。
-- **防雪崩与宿主兼容加固**：支持 `AstrBot >=4.29.4, <4.31`（含 4.30.0 生产实机验收），具备 429 熔断与候选归因、交付正文/工具后防重放拦截、超时迟到工具结果无工具收尾、上下文防误压缩与斜杠命令防劫持。
+- **官方 CLI 接入**：原生 stdio 直连 `agy acp`，支持思考强度调节（`default` / `low` / `medium` / `high`）、多模态识图（Vision）与 MCP 工具调用；纯聊天走官方默认 Agent，保持常规额度倍率。
+- **WebUI 管理面板**：对齐 AstrBot 4.x 设计风格、部署无需 Node.js；内置实时监控（会话池、复用率、缓存占比、Token 构成与耗时分布）、单会话脱敏诊断与受控重建（0 消耗且不删聊天历史）、官方额度窗口、30/90/365 天本地用量热力图、模型原位编辑与一键复制脱敏诊断报告。
+- **工具权限与会话隔离**：内置工具默认全部拒绝，外部工具经 MCP 交由 AstrBot 宿主审批；开启总闸后仅在 Linux CLI `1.5.17` / `1.5.18` 支持按需单次授权读取隔离工作区顶层 `.txt`（或独立开启实验性 `search_web`），终端、写文件与浏览器永久锁定拒绝。
+- **稳定性与宿主兼容**：支持 `AstrBot >=4.29.4, <4.31`（含 4.30.0 生产实机验收），具备 429 熔断与候选归因、交付正文/工具后防重放拦截、超时迟到工具结果无工具收尾、上下文防误压缩与斜杠命令防劫持。
 
 ---
 
@@ -86,7 +86,7 @@ agy acp --help
 
 ### 2. 安装本插件
 
-在 AstrBot WebUI 插件管理页上传 [最新 Release 纯净包](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/latest) 或 [主分支 ZIP](https://github.com/sl251/astrbot_plugin_antigravity_acp/archive/refs/heads/main.zip)（已自动剔除测试与文档资产），或在 AstrBot 目录下克隆：
+推荐在 AstrBot WebUI 插件管理页上传 [最新 Release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/latest) 中的插件安装包（已剔除测试与文档资产）。也可以使用 [主分支源码 ZIP](https://github.com/sl251/astrbot_plugin_antigravity_acp/archive/refs/heads/main.zip)，或在 AstrBot 目录下克隆：
 
 ```bash
 git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.git data/plugins/astrbot_plugin_antigravity_acp
@@ -107,7 +107,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 | 场景 | 配置位置 | 说明 |
 | :--- | :--- | :--- |
 | **国内网络代理** | 插件 `proxy_mode=custom` + `proxy_url` | 仅注入给 `agy` 子进程（如 `http://127.0.0.1:7890`），不影响其他国内模型；Docker 内请填宿主机内网 IP 或 `host.docker.internal`。 |
-| **开启工具 / 识图** | 插件 `enable_tools` / `enable_images`<br />+ 宿主模型勾选 `tool_use` / `image` | **双重安全门禁，两处均需开启**并重载；可按实例通过 `agy_tools_mode`（`chat` / `tools` / `inherit`）分流。 |
+| **开启工具 / 识图** | 插件 `enable_tools` / `enable_images`<br />+ 宿主模型勾选 `tool_use` / `image` | **两处均需开启**，然后重载插件；可按实例通过 `agy_tools_mode`（`chat` / `tools` / `inherit`）分流。 |
 | **本地附图授权目录** | 插件 `media_roots` | 使用自动附图插件或工具回看本地图时，将宿主落盘目录（Docker 默认 `/AstrBot/data/temp`）加入后重载。 |
 
 ---
@@ -133,7 +133,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 ## 🛟 常见问题与排障
 
 - **使用本插件会封号吗？触发 429 等于被封了吗？**<br />
-  **存在封号风险，建议用小号自用。** 虽然本插件只调用官方 `agy acp`，但接入聊天机器人并非官方典型 IDE 场景，高频调用或多人群聊共享仍可能触发上游风控导致限流、收回权益甚至封号；账号限制记录与反馈见 [Issue #62](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/62)。出现 `429` 通常是额度耗尽或规则/频率限流，不等同于封号，可对照下方排查；若遇到明确的账号禁用或违规提示请立即停用。
+  有账号限制风险，具体见上方风险提示和 [Issue #62](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/62)。`429` 通常与额度或频率限制有关，不等于封号；若出现明确的账号禁用或违规提示，请停止使用。
 - **哪些操作不耗额度？**<br />
   面板内的「环境检测」「官方登录」「刷新目录」「`/agy doctor`」及「单会话受控重建」均**不发起模型生成、零消耗**；但 AstrBot 原生提供商列表里的「连通测试」会发一条真实问候消息并消耗少量额度。
 - **账号额度数据从哪来？**<br />
@@ -147,7 +147,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 - **带图消息报 `IMAGE_PATH 图片不在已授权媒体目录内`**：宿主落盘图片默认在 `data/temp`（Docker 为 `/AstrBot/data/temp`），加入 `media_roots` 后重载插件即可；QQ 直传 HTTP 图片不受此限（[#50](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/50)）。
 - **工具耗时久后报 `TOOL_STALE` / `TOOL_TIMEOUT`**：确认版本 ≥ `v0.8.6`。满足同运行与历史前缀校验的迟到结果将重建一次无工具总结，禁止重复执行工具。详见[宿主工具执行超时后的回填](docs/troubleshooting.md#宿主工具执行超时后的回填)。
 - **同一会话连续出现 `history_rewrite`**：确认版本 ≥ `v0.8.2` 并检查续聊轮是否 `reused=true`；真实历史编辑仍会触发重建。详见[会话复用与历史重写](docs/troubleshooting.md#会话复用与历史重写)。
-- **工具回看图片后回复与图片无关（`TOOL_HISTORY`）**：升级至 `v0.9.0+`，已支持 `assistant / tool / user(图片)` 三段续轮校验与 MCP 图片回传。
+- **工具回看图片报 `TOOL_HISTORY`，或模型无法识别工具返回的图片**：`v0.9.0+` 已支持 `assistant / tool / user(图片)` 三段续轮校验与 MCP 图片回传，但 AGY CLI 1.5.22 仍有工具返图无法进入模型视觉上下文的反馈，正在排查（[#78](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/78)）。这与用户直接发送图片是不同的链路。
 - **回复被 `/learn`、`/plan` 等指令块劫持或死循环**：升级至 `v0.9.3+`，已对历史 JSON 包装体转义 `/` 并隔离纯文本命中的注册命令（已知边界见 [`CHANGELOG 0.9.3`](CHANGELOG.md#0932026-11-30)）。
 - **QQ 私聊发送 `/agy cost` 被当成普通聊天**：请在该会话实际使用的 AstrBot 配置「可用插件」中勾选 `astrbot_plugin_antigravity_acp` 并保存后再试。
 
@@ -160,7 +160,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 
 ## 📚 相关文档与协议
 
-- **开发者与排障文档**：[`AGENTS.md`](AGENTS.md) · [`更新日志 (v0.10.0)`](CHANGELOG.md#01002026-12-02) · [`架构说明`](docs/architecture.md) · [`WebUI 接口`](docs/api.md) · [`排障索引`](docs/troubleshooting.md#故障定位索引) · [`兼容登记`](docs/compatibility.md)
+- **开发者与排障文档**：[`AGENTS.md`](AGENTS.md) · [`更新日志`](CHANGELOG.md) · [`架构说明`](docs/architecture.md) · [`WebUI 接口`](docs/api.md) · [`排障索引`](docs/troubleshooting.md#故障定位索引) · [`兼容登记`](docs/compatibility.md)
 - **灵感来源**：感谢 L 站大佬的 `dsh-antigravity-acp` 插件提供的思路。
 - **开源协议**：MIT License，详见 [`LICENSE`](LICENSE) 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
-- **免责声明**：本插件仅作为本地官方 `agy` 客户端与 AstrBot 之间的协议适配器，与 Google 官方无关。请遵守 Google Antigravity 官方服务条款使用；因使用本插件或接入聊天平台触发上游风控导致的限流、权益取消或账号封禁等一切风险与后果，均由使用者自行承担。
+- **免责声明**：本项目是独立开发的协议适配插件，与 Google 官方无关。使用时请遵守 Google Antigravity 官方服务条款。
