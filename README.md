@@ -6,7 +6,7 @@
 
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Docker-blue)
 ![Python](https://img.shields.io/badge/Python-3.11+-blue)
-![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.29.4%2C%3C4.30-orange)
+![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.29.4%2C%3C4.31-orange)
 [![主分支版本](https://img.shields.io/badge/main-%E7%89%88%E6%9C%AC-brightgreen)](metadata.yaml)
 
 通过 Google 官方 `agy` 客户端内置的 ACP（Agent Client Protocol）协议，把 Antigravity 模型接入 AstrBot，作为日常对话主力。
@@ -103,7 +103,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 - **关于连通测试与额度**：
   插件「首次设置」里的环境检测、登录与拉取模型列表完全免费、不消耗模型额度；但 AstrBot 模型列表自带的「连通测试」会实际发送一条打招呼测试消息，消耗少量额度。另外，保存成功只代表协议握手通过，不等于实际对话一定可用。
 - **触发 429 限流问题**：
-  0.7.1 起已自动过滤 AstrBot 4.29.4 与 4.30 已知的失实本地能力声明，但这不等于完整支持 4.30（当前支持 `>=4.29.4,<4.30`）。若开启「使用电脑能力 → 本机环境」后仍出现 429，可暂在模型配置中改回「不允许任何环境」；这是针对该现象的临时对照，不是所有 429 的通用修复。
+  0.7.1 起已自动过滤 AstrBot 4.29.4 与 4.30 已知的失实本地能力声明，但这不等于完整支持 4.30（当前支持 `>=4.29.4,<4.31`；4.30 已通过 staging 冒烟，生产实机证据补记中）。若开启「使用电脑能力 → 本机环境」后仍出现 429，可暂在模型配置中改回「不允许任何环境」；这是针对该现象的临时对照，不是所有 429 的通用修复。
   0.7.2 另对 [#19](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/19) 的 Safe Mode 第 4 条规则实施结构锚定的等义改写，保留安全约束（实机已验收：不再出现该伪 429）；详见 [CHANGELOG](CHANGELOG.md)。
 - **只读诊断与统计指令**：
   - `/agy doctor`：进行无损连通性与会话自检。
