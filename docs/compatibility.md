@@ -1,6 +1,6 @@
 # 兼容补丁登记与退役条件
 
-> 插件版本和宿主范围见 [metadata.yaml](../metadata.yaml)。AstrBot 4.30.0-beta.2 已完成官方 runner/manager 源码契约核对与阶段性适配（混合 fallback schema、两参数路由、steering、`conversation.cid`），但宿主范围仍为 `>=4.29.4,<4.30`，不代表完整兼容或实机验收。退役前固定宿主、CLI、模型、复现和基线 SHA，按[测试规范](testing.md)核验。
+> 插件版本和宿主范围见 [metadata.yaml](../metadata.yaml)。AstrBot 4.30.0 已完成官方 runner/manager 源码契约核对、阶段性适配与 staging 实机冒烟（2026-12-02：官方 4.30.0 镜像 + 生产数据副本，插件加载、host_compat、CLI 检测、WebUI 与消息发送通过），宿主范围已放宽到 `>=4.29.4,<4.31`；4.30 生产部署与完整实机验收由维护者执行，证据补记后按[测试规范](testing.md)核验。退役前固定宿主、CLI、模型、复现和基线 SHA。
 
 ## 宿主/上游定点兼容
 
@@ -30,7 +30,7 @@
 ## 仍需关注的验证边界
 
 - **历史图片预算（#32）**：v0.8.0 历史媒体仅占位并保留指纹，当前附件执行媒体校验及预算；不能以跳过当前图片校验或损坏会话复用指纹作为后续修复。实机证据范围见[状态索引](plan-status.md)。
-- **4.30 完整宿主仍待验证**。正式版 `b6dfe22` 与 beta.2 `6ee16ac` 的 manager 文件相同；正式版 runner `step()` 优先读取 `LLMResponse.context_token_usage`，工具图片回填增加 `tool_result_index` 和 `_turn_continuation`。源码契约仍需补足这些场景的端到端证据以及真实 iframe，范围仍为 `>=4.29.4,<4.30`。macOS、长期认证刷新、生产高并发和 QQ 工具链也尚待对应实机证据。
+- **4.30 完整宿主仍待实机证据**。正式版 `b6dfe22` 与 beta.2 `6ee16ac` 的 manager 文件相同；正式版 runner `step()` 优先读取 `LLMResponse.context_token_usage`，工具图片回填增加 `tool_result_index` 和 `_turn_continuation`。2026-12-02 staging 冒烟已覆盖 4.30.0 官方镜像的插件加载、host_compat、CLI 检测与消息发送，宿主范围放宽到 `>=4.29.4,<4.31`；真实 iframe 完整交互矩阵、QQ 端到端、Windows/macOS 实机、生产部署和高并发长工具链仍待对应实机证据。
 - 新版可能让旧补丁不再触发；应先用诊断或测试记录命中率与真实模板，再逐项退役，不要一次性全删。
 
 见[无工具收尾与超时恢复](architecture.md#无工具收尾与超时恢复)和[故障定位索引](troubleshooting.md#故障定位索引)。

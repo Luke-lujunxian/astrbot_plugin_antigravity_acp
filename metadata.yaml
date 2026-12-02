@@ -5,7 +5,7 @@ desc: 免反代、免 API Key：通过官方 AGY CLI（ACP）接入 Gemini，支
 version: 0.10.0
 author: sl251
 repo: https://github.com/sl251/astrbot_plugin_antigravity_acp
-astrbot_version: ">=4.29.4,<4.30"
+astrbot_version: ">=4.29.4,<4.31"
 tags:
   - Gemini
   - Provider
