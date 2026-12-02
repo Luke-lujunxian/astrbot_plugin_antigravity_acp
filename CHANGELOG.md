@@ -1,5 +1,10 @@
 # 变更记录
 
+## 0.10.1（2026-12-02）
+
+- 修复工具模式下大型工具集在生成前被拒绝的问题。可注册工具集的上限提高到 256 个、UTF-8 序列化声明 2 MiB。超预算时明确报告超限维度和实际数值，监控与持久失败记录归为 `tools`。尚无正文或工具交接的预检失败保留 fallback 资格。[Issue #74](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/74) · [PR #76](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/76)
+- 离线回归覆盖精确预算边界、脱敏报告、权限、会话复用和防重放。本地 stdio 桥完整返回接近 2 MiB 的 256 个工具声明，并验证末位工具调用与回填。Linux 官方 AGY CLI 1.5.22 无生成实测完整注册了 129 个、256 个及 256 个共 2,096,128 字节的合成工具集。Gemini 4 Hydrogen 在每组的同一个 ACP prompt 内调用首尾工具并回显宿主回执。Issue 中的 Gemini 4 Neon 和实际工具集尚未实测。
+
 ## 0.10.0（2026-12-02）
 
 本版为「AstrBot Antigravity ACP 全仓深度审计与工程质量提升专项」成果，关联 [#63](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/63)，由五个独立 PR 组成；版本号与宿主范围此前冻结在 `0.9.6`，本版统一收口。宿主范围从 `>=4.29.4,<4.30` 放宽到 `>=4.29.4,<4.31`：2026-12-02 已在 `shanghai` 以官方 AstrBot 4.30.0 镜像 + 生产数据副本完成 staging 冒烟（插件加载、host_compat、CLI 检测、WebUI 与消息发送），生产环境升级由维护者在发布后执行；完整实机证据范围见下。
