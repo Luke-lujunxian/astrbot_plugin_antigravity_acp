@@ -209,12 +209,13 @@ class QuotaService:
         data = self.snapshot()
         generation = self.generation
         identity = self.cli_identity
+        cli_revision = self.cli_revision
         if self.task is None or self.task.done():
             if not force and ((data["fetched_at"] and not data["stale"])
                               or time.monotonic() < self.retry_after):
                 return data
             self.task_generation = generation
-            self.task = asyncio.create_task(self._refresh(generation, identity))
+            self.task = asyncio.create_task(self._refresh(generation, identity, cli_revision))
             self.task.add_done_callback(self._finished)
         same_environment = generation == self.task_generation
         try:
@@ -228,7 +229,7 @@ class QuotaService:
         if not same_environment:
             return await self.refresh(force=force)
         self._sync()
-        if identity != self.cli_identity:
+        if cli_revision != self.cli_revision or identity != self.cli_identity:
             return self._changed("CLI_CHANGED")
         if result_generation != self.generation:
             return self._changed("ENV_CHANGED")
@@ -253,7 +254,7 @@ class QuotaService:
             self.version_cache = (key, version)
         return version
 
-    async def _refresh(self, generation, identity):
+    async def _refresh(self, generation, identity, start_cli_revision):
         version = code = None
         started = time.monotonic()
         version_ms = usage_ms = None
@@ -310,7 +311,11 @@ class QuotaService:
             )
         observable = self._sync()
         if generation != self.generation:
-            code = "CLI_CHANGED" if identity != self.cli_identity else "ENV_CHANGED"
+            code = (
+                "CLI_CHANGED"
+                if start_cli_revision != self.cli_revision or identity != self.cli_identity
+                else "ENV_CHANGED"
+            )
             return self._changed(code), self.generation
         if code == "AUTH":
             self.invalidate()

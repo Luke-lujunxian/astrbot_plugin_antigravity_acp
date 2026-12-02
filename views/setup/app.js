@@ -3261,7 +3261,8 @@ function render(data, diagRequest = ++quotaDiagRequest) {
     providers: Array.isArray(data.providers) ? data.providers : null};
   data = {...state, providers: state.providers ?? []};
   const r = data.report, login = data.login;
-  const cliChanged = previousCliRevision !== undefined && previousCliRevision !== data.cli_revision;
+  const reloaded = Boolean(prevCsrf && prevCsrf !== state.csrf);
+  const cliChanged = (previousCliRevision !== undefined && previousCliRevision !== data.cli_revision) || reloaded;
   if (cliChanged && formModalOpen) closeFormModal();
   renderRouting(panelRouting());
   renderAlerts(data);
@@ -3281,10 +3282,12 @@ function render(data, diagRequest = ++quotaDiagRequest) {
   const busy = pending || data.busy || activeLogin(login);
   const passed = r.status === "passed";
 
-  if (r.error_code === "CLI_CHANGED") {
+  if (r.error_code === "CLI_CHANGED" || reloaded) {
     cachedModels = [];
     cachedEffortsByModel = {};
-  } else {
+    modelSignature = "";
+  }
+  if (r.error_code !== "CLI_CHANGED") {
     if (Array.isArray(r.models) && r.models.length) cachedModels = r.models;
     else if (Array.isArray(data.cached_models)) cachedModels = data.cached_models;
     else if (!busy && r.status === "blocked" && ["NOT_INSTALLED", "COMMAND_NOT_FOUND", "AUTH", "NO_MODELS"].includes(r.error_code)) {

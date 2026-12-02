@@ -184,6 +184,26 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["groups"], [])
         self.assertEqual(self.service.snapshot()["capability"], "unknown")
 
+    async def test_aba_replacement_during_usage_reports_cli_changed(self):
+        current = ("cli-a",)
+
+        async def aba_usage(*args):
+            nonlocal current
+            current = ("cli-b",)
+            self.service.snapshot()
+            current = ("cli-a",)
+            self.service.snapshot()
+            return self.groups
+
+        with (
+            patch.object(quota, "configured_binary_identity", side_effect=lambda _s: current),
+            patch.object(quota, "resolve_binary", return_value="cli-a"),
+        ):
+            self.query.side_effect = aba_usage
+            data = await self.service.refresh(force=True)
+        self.assertEqual(data["error"]["code"], "CLI_CHANGED")
+        self.assertEqual(data["groups"], [])
+
     def test_failed_usage_payload_preserves_specific_diagnostics(self):
         for reason, code in (
             ("credential refresh: UNEXPECTED_EOF_WHILE_READING", "TLS"),

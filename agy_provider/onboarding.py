@@ -149,7 +149,7 @@ def _provider_defaults():
     return DEFAULT_CONFIG, PROVIDER_TYPE
 
 
-async def ensure_provider_source(manager):
+async def ensure_provider_source(manager, *, before_write=None):
     """Persist the source relationship and per-instance history identities.
 
     ProviderManager has no source-creation method. Use its configuration and
@@ -172,12 +172,16 @@ async def ensure_provider_source(manager):
         or not hasattr(config, "__getitem__")
         or not callable(getattr(config, "save_config", None))
     ):
+        if before_write is not None:
+            before_write()
         logger.warning(
             "当前 AstrBot 宿主缺少 provider_sources 或 resource_lock 接口，已跳过模型来源绑定。"
         )
         return None
 
     async with lock:
+        if before_write is not None:
+            before_write()
         providers = config.get("provider")
         sources = config.get("provider_sources")
         if not isinstance(providers, list) or not isinstance(sources, list):
@@ -344,6 +348,13 @@ class Onboarding:
         self.efforts_by_model.clear()
         self.report = {"status": "blocked", "stage": "discovery", "error_code": "CLI_CHANGED"}
 
+    def _require_cli_identity(self, cli_identity):
+        if cli_identity is None:
+            return
+        if configured_binary_identity(self.settings) != cli_identity:
+            self._clear_cli_report()
+            raise cli_changed()
+
     def policy(self):
         config = self.config or {}
         return tool_policy(
@@ -423,29 +434,57 @@ class Onboarding:
     async def _check(self, model="", effort="default"):
         self._invalidate_changed_cli()
         self.report = {"status": "checking", "stage": "discovery"}
+        check_identity = None
+        check_revision = None
+        invalidated = False
+
+        def is_stale():
+            nonlocal invalidated
+            if invalidated:
+                return True
+            if check_identity is None:
+                return False
+            if (
+                self.cli_revision != check_revision
+                or self.report_identity != check_identity
+                or configured_binary_identity(self.settings) != check_identity
+            ):
+                invalidated = True
+                return True
+            return False
 
         def discovered(identity):
+            nonlocal check_identity, check_revision, invalidated
             if self.report_identity != identity:
                 self.cli_revision += 1
                 self.cached_models = []
                 self.efforts_by_model.clear()
             self.report_identity = identity
+            check_identity = identity
+            check_revision = self.cli_revision
+            invalidated = False
             self.report = {"status": "checking", "stage": "discovery"}
 
         def progress(report):
+            if is_stale():
+                self._clear_cli_report()
+                return
             self._invalidate_changed_cli()
-            if self.report.get("error_code") == "CLI_CHANGED":
+            if self.report.get("error_code") == "CLI_CHANGED" or is_stale():
+                self._clear_cli_report()
                 return
             report["status"] = "checking"
             self.report = report
 
         report = await probe(self.settings, details=True, model=model, effort=effort,
                              progress=progress, on_discovery=discovered)
-        if report.get("error_code") == "CLI_CHANGED":
+        if report.get("error_code") == "CLI_CHANGED" or is_stale():
             self._clear_cli_report()
             return self.report
         self.report = report
         self._invalidate_changed_cli()
+        if self.report.get("error_code") == "CLI_CHANGED":
+            return self.report
         models = self.report.get("models")
         if isinstance(models, list) and models:
             self.cached_models = deepcopy(models)
@@ -530,9 +569,14 @@ class Onboarding:
         target_mode = "chat" if tools_mode is None else tools_mode
         match_any_mode = tools_mode is None
         manager = self.context.provider_manager
-        source_id = await ensure_provider_source(manager)
-        if cli_identity is not None and configured_binary_identity(self.settings) != cli_identity:
-            raise cli_changed()
+        check_cli = (
+            (lambda: self._require_cli_identity(cli_identity))
+            if cli_identity is not None
+            else None
+        )
+        source_id = await ensure_provider_source(manager, before_write=check_cli)
+        if check_cli is not None:
+            check_cli()
         existing = None
         existing_mode = "inherit"
         for candidate in list(manager.providers_config):
@@ -561,6 +605,7 @@ class Onboarding:
                 expected=deepcopy(existing),
                 use_default=use_default,
                 modalities=compute_acp_modalities(self.settings, effective_mode),
+                before_write=check_cli,
             )
         else:
             suffix_seed = (
@@ -584,6 +629,8 @@ class Onboarding:
             config["custom_extra_body"]["agy_thought_level"] = effort
             config["custom_extra_body"]["agy_tools_mode"] = target_mode
             config["modalities"] = compute_acp_modalities(self.settings, target_mode)
+            if check_cli is not None:
+                check_cli()
             await manager.create_provider(config)
             effective_mode = target_mode
         # 由宿主持久化实例与全局默认，不维护第二套易漂移的插件状态文件。
@@ -623,7 +670,12 @@ class Onboarding:
             if report.get("status") != "passed":
                 raise AgyError(report.get("error_code", "LOCAL"), "配置前检查未通过。")
         cli_identity = self.report_identity if model_changed or effort_changed else None
-        source_id = await ensure_provider_source(manager)
+        check_cli = (
+            (lambda: self._require_cli_identity(cli_identity))
+            if cli_identity is not None
+            else None
+        )
+        source_id = await ensure_provider_source(manager, before_write=check_cli)
         changed_model = await self._run_shielded(
             update_acp_provider(
                 manager,

@@ -2382,3 +2382,50 @@ test("diagnostic quota ignores an older setup reply and clears an unavailable sn
   await flushRequests();
   assert.match(ui.api.buildDiagnosticReport(), /额度诊断: 未知/);
 });
+
+test("plugin reload with same cli_revision closes open model modal and resets cached catalog", async () => {
+  let status = {
+    ...base(),
+    csrf: "csrf-old",
+    cli_revision: 1,
+    report: {
+      status: "passed",
+      stage: "done",
+      cli_version: "1.5.21",
+      models: [{id: "old-model", name: "Old Model"}],
+      selected_model: "old-model",
+      efforts: ["high"],
+    },
+    cached_models: [{id: "old-model", name: "Old Model"}],
+    efforts_by_model: {"old-model": ["high"]},
+  };
+  const ui = await boot(status, {
+    apiGet: async endpoint => {
+      if (endpoint === "setup/status") return status;
+      throw new Error("unavailable");
+    },
+  });
+  ui.get("open-add-model").onclick();
+  assert.equal(ui.get("modal-form").hidden, false);
+  assert.equal(ui.get("model").value, "old-model");
+
+  status = {
+    ...base(),
+    csrf: "csrf-new",
+    cli_revision: 1,
+    report: {
+      status: "passed",
+      stage: "done",
+      cli_version: "1.5.22",
+      models: [{id: "new-model", name: "New Model"}],
+      selected_model: "new-model",
+      efforts: ["low"],
+    },
+    cached_models: [{id: "new-model", name: "New Model"}],
+    efforts_by_model: {"new-model": ["low"]},
+  };
+  await ui.api.poll();
+  assert.equal(ui.get("modal-form").hidden, true);
+  assert.equal(ui.get("model").value, "new-model");
+  assert.equal(ui.get("effort").value, "default");
+});

@@ -978,8 +978,8 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.service.report_identity = ("old",)
         self.service.efforts_by_model["gemini-test"] = ["high"]
 
-        async def prepare_source(manager):
-            await ensure_provider_source(manager)
+        async def prepare_source(manager, **kwargs):
+            await ensure_provider_source(manager, **kwargs)
             identities.return_value = ("new",)
 
         with (
@@ -1021,6 +1021,132 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(diagnostic["fetched_at"])
         self.assertIsNone(diagnostic["groups_count"])
         self.assertIsNone(diagnostic["error_code"])
+
+    async def test_check_aba_replacement_never_publishes_stale_passed_report(self):
+        service = self.service
+        service.report_identity = None
+        service.cached_models = []
+        service.efforts_by_model.clear()
+        current_identity = ("cli-a",)
+
+        async def detect(settings, **kwargs):
+            nonlocal current_identity
+            kwargs["on_discovery"](("cli-a",))
+            # 探测期间外部观测到切换为 B，随后又切回 A（A→B→A）
+            current_identity = ("cli-b",)
+            snap = service.snapshot("admin")
+            self.assertEqual(snap["report"]["error_code"], "CLI_CHANGED")
+            current_identity = ("cli-a",)
+            kwargs["progress"]({"stage": "models", "models": [{"id": "stale-a", "name": "Stale A"}]})
+            self.assertEqual(service.report["error_code"], "CLI_CHANGED")
+            return {
+                "status": "passed",
+                "stage": "done",
+                "models": [{"id": "stale-a", "name": "Stale A"}],
+                "selected_model": "stale-a",
+                "efforts": ["high"],
+            }
+
+        with (
+            patch(
+                "agy_provider.onboarding.configured_binary_identity",
+                side_effect=lambda _settings: current_identity,
+            ),
+            patch("agy_provider.onboarding.probe", side_effect=detect),
+        ):
+            report = await Onboarding._check(service)
+
+        self.assertEqual(report["status"], "blocked")
+        self.assertEqual(report["error_code"], "CLI_CHANGED")
+        self.assertIsNone(service.report_identity)
+        self.assertEqual(service._known_models(), [])
+        self.assertEqual(service.efforts_by_model, {})
+
+    async def test_save_provider_checks_cli_inside_source_and_enable_locks(self):
+        # 场景 1：等待 ensure_provider_source 锁期间 CLI 变化，不得落盘 provider_sources
+        self.manager.acm.default_conf["provider_sources"] = []
+        self.manager.provider_sources_config = []
+        self.manager.providers_config = []
+        self.manager.acm.default_conf["provider"] = []
+        self.manager.persisted = []
+        current_identity = ("cli-a",)
+        self.service.report_identity = current_identity
+
+        save_calls = 0
+        original_save = self.manager.acm.default_conf.save_config
+
+        def counted_save():
+            nonlocal save_calls
+            save_calls += 1
+            return original_save()
+
+        self.manager.acm.default_conf.save_config = counted_save
+
+        with patch(
+            "agy_provider.onboarding.configured_binary_identity",
+            side_effect=lambda _settings: current_identity,
+        ):
+            async with self.manager.resource_lock:
+                task = asyncio.create_task(
+                    self.service._save_provider(
+                        "gemini-test", "low", False, "chat", cli_identity=("cli-a",)
+                    )
+                )
+                await asyncio.sleep(0)
+                current_identity = ("cli-b",)
+            with self.assertRaises(AgyError) as caught:
+                await task
+            self.assertEqual(caught.exception.code, "CLI_CHANGED")
+        self.assertEqual(save_calls, 0)
+        self.assertEqual(self.manager.acm.default_conf["provider_sources"], [])
+
+        # 场景 2：等待 enable_provider 锁期间 CLI 变化，不得启用旧实例或触发 reload
+        disabled_row = {
+            "id": "agy_disabled",
+            "type": "agy_acp",
+            "provider_source_id": "agy_acp",
+            "model": "gemini-test",
+            "enable": False,
+            "custom_extra_body": {"agy_thought_level": "low", "agy_tools_mode": "chat"},
+            "modalities": ["text", "image"],
+        }
+        self.manager.acm.default_conf["provider_sources"] = [
+            {"id": "agy_acp", "type": "agy_acp", "provider_type": "chat_completion", "enable": True}
+        ]
+        self.manager.provider_sources_config = self.manager.acm.default_conf["provider_sources"]
+        self.manager.acm.default_conf["provider"] = [disabled_row]
+        self.manager.providers_config = self.manager.acm.default_conf["provider"]
+        current_identity = ("cli-a",)
+        self.service.report_identity = current_identity
+        reload_mock = AsyncMock(side_effect=self.manager.reload)
+        self.manager.reload = reload_mock
+
+        from agy_provider.routing import enable_provider as real_enable
+
+        with patch(
+            "agy_provider.onboarding.configured_binary_identity",
+            side_effect=lambda _settings: current_identity,
+        ):
+            # 确认 enable_provider 在等待 resource_lock 期间遇到 CLI 变更时，锁内首写前即拒绝落盘与 reload
+            await ensure_provider_source(self.manager)
+            save_calls_before = save_calls
+            async with self.manager.resource_lock:
+                enable_task = asyncio.create_task(
+                    real_enable(
+                        self.manager,
+                        "agy_disabled",
+                        expected=disabled_row.copy(),
+                        before_write=lambda: self.service._require_cli_identity(("cli-a",)),
+                    )
+                )
+                await asyncio.sleep(0)
+                current_identity = ("cli-b",)
+            with self.assertRaises(AgyError) as caught:
+                await enable_task
+            self.assertEqual(caught.exception.code, "CLI_CHANGED")
+        self.assertEqual(save_calls, save_calls_before)
+        self.assertFalse(disabled_row["enable"])
+        reload_mock.assert_not_awaited()
 
 
 if __name__ == "__main__":

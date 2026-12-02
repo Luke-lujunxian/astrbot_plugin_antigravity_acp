@@ -429,10 +429,20 @@ def provider_impact(manager, provider_id, observations):
     }
 
 
-async def enable_provider(manager, provider_id, *, expected=None, use_default=False, modalities=None):
+async def enable_provider(
+    manager,
+    provider_id,
+    *,
+    expected=None,
+    use_default=False,
+    modalities=None,
+    before_write=None,
+):
     """在单把宿主锁内完成 ACP 实例启用与可选的默认路由切换。"""
     try:
         async with manager.resource_lock:
+            if before_write is not None:
+                before_write()
             config = manager.acm.default_conf
             row = _acp_row(manager, provider_id)
             if expected is not None and row != expected:
