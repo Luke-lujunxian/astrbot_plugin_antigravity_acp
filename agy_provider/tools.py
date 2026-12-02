@@ -32,6 +32,9 @@ from .paths import remove_tree_robust
 
 SERVER_NAME = "astrbot"
 FRAME_LIMIT = 1048576
+MAX_TOOL_COUNT = 256
+# The catalog is a tools/list response. FRAME_LIMIT bounds incoming requests.
+MAX_TOOL_SCHEMA_BYTES = 2 * 1024 * 1024
 MAX_SESSION_CALLS = 4096
 
 
@@ -359,9 +362,22 @@ class ToolSnapshot:
             )
         self.tools.sort(key=lambda item: item["name"])
         encoded_tools = json.dumps(self.tools, ensure_ascii=False).encode()
-        if len(self.tools) > 128 or len(encoded_tools) > FRAME_LIMIT // 2:
-            raise AgyError("TOOL_SCHEMA", "工具集超过预算。")
-        self.schema_bytes = len(encoded_tools) if self.tools else 0
+        tool_count = len(self.tools)
+        schema_bytes = len(encoded_tools) if self.tools else 0
+        exceeded = []
+        if tool_count > MAX_TOOL_COUNT:
+            exceeded.append(f"工具数量 {tool_count} 超过上限 {MAX_TOOL_COUNT}")
+        if schema_bytes > MAX_TOOL_SCHEMA_BYTES:
+            exceeded.append(
+                f"工具声明体积 {schema_bytes} B（约 {schema_bytes / 1024:.1f} KiB）"
+                f"超过上限 {MAX_TOOL_SCHEMA_BYTES} B（{MAX_TOOL_SCHEMA_BYTES // 1024} KiB）"
+            )
+        if exceeded:
+            raise AgyError(
+                "TOOL_SCHEMA",
+                "工具集超过预算：" + "；".join(exceeded) + "。请禁用部分不常用的工具或 MCP 服务后重试。",
+            )
+        self.schema_bytes = schema_bytes
         # Distinct host contracts can have identical Gemini schemas (e.g. a
         # missing items vs explicit string items). Both must invalidate reuse
         # and host tool continuation when the contract changes.

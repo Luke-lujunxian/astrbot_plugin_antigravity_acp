@@ -62,6 +62,8 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 
 用合成工具对比 `to_host_schema` 和模型 `inputSchema`，定位错误发生在模型、桥校验还是宿主执行。验证缺失 `items`、显式 string、空/嵌套数组以及源对象不变。两份 schema 变化均应更新指纹。参见[权限与 schema](architecture.md#mcp-的两层权限与两份-schema)。
 
+若报 `TOOL_SCHEMA 工具集超过预算`，按报错中的脱敏计数与字节数核对可注册的活跃工具是否超过 256 个，或其 UTF-8 序列化声明是否超过 2 MiB。AstrBot 4.30 下 ACP 候选会请求完整 `full` 工具集，装有大量 MCP 工具时更易触顶，可精简未用工具或 MCP 服务。注册预算与工具调用次数、参数和结果预算各自生效。CLI 与模型对大工具集的实际承载仍须以实机为准。
+
 ## 启动、登录与模型设置
 
 - 核对同用户原生 CLI 入口、退出码、挂载、文件元数据和隔离目录。已有不安全认证文件须修复元数据。保留数据根、CLI HOME 与登录态。通过 WebUI 或官方 `agy acp --login`，不支持时按 CLI 提示交互登录。WebUI 只收 1–4096 字符的单行授权码，属于当前登录发起者；完整回调 URL 不能提交。登录后重做 ACP 目录检查。
