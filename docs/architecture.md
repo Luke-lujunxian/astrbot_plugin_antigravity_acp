@@ -20,7 +20,7 @@ flowchart LR
 
 ## 会话、历史与防重放
 
-- [sessions.py](../agy_provider/sessions.py) 用 Provider、宿主会话和 conversation 确定身份。活跃工具轮等待回填时，同会话新请求按 `queue_timeout` 等待。`compare_history()` 用 `host_expected` 核验宿主历史，`sent_window` 单独记录实际发送窗口。相同尾部不足以证明可复用。
+- [sessions.py](../agy_provider/sessions.py) 用 Provider、宿主会话和 conversation 确定身份。工具轮交接后，入口按所有者令牌释放，并以事件唤醒等待者。活跃工具轮等待回填时，同会话新请求按 `queue_timeout` 等待。`compare_history()` 用 `host_expected` 核验宿主历史，`sent_window` 单独记录实际发送窗口。相同尾部不足以证明可复用。
 - [messages.py](../agy_provider/messages.py) 将当前输入与有界历史分开。确认的 `_no_save` 临时文本照常发送，只从预期回放排除。宿主序列化丢标记时，仅在原始附加内容全为文本且位置、顺序和内容吻合时恢复。默认 `strict`，`structured` 只接受验证过的 `agy_context_parts`。模型、档位、稳定 system、工具指纹或历史变化均可能重建。历史图片经 `media.py` 轻量元数据或语法检查后保留哈希占位，不占当前附件预算。当前用户轮图片及工具续轮附图均须通过完整媒体校验。
 - [context_usage.py](../agy_provider/context_usage.py) 用同一窗口的有效 `used/size` 判断疑似压缩，配置阈值命中后在本轮及工具回填完成后退休。上下文占用与计费 usage 各有独立来源。
 - Provider 在可见正文、内置工具已记为使用、工具交接或工具结果续轮后失败时标记 `no_retry` 和 `no_fallback`。[host_compat.py](../agy_provider/host_compat.py) 包装受支持的 runner，阻止后续 fallback Provider 被调用。仅思考/进度且未交接、未执行工具的失败可保留宿主显式 fallback 资格。
@@ -29,7 +29,7 @@ flowchart LR
 
 普通 MCP 续轮通过 `ToolTurn.accept()` 审计调用和结果，然后继续同一个 ACP prompt。隔离的两条无工具路径由 `chat_events()` 分派。
 
-AstrBot 4.29.4 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。标注须匹配本次工具名及文本结果中同序的缓存路径，每张图片须为 data URL。完整交换计入会话基线，跨轮图片以哈希对齐。CLI 声明图片能力时，MCP 结果附带标注与已验证的 PNG/JPEG，否则仅附标注。文本和标注计入 `tool_result_bytes`，图片使用媒体预算，桥响应上限为 15 MiB。
+AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。标注须匹配本次工具名及文本结果中同序的缓存路径，每张图片须为 data URL。[messages.py](../agy_provider/messages.py) 对 4.30.0 的 `image_url.tool_result_index` 接受整数 `0`，兼容缺省或 `null`。完整交换计入会话基线，跨轮图片以哈希对齐。CLI 声明图片能力时，MCP 结果附带标注与已验证的 PNG/JPEG，否则仅附标注。文本和标注计入 `tool_result_bytes`，图片使用媒体预算，桥响应上限为 15 MiB。
 
 | 触发 | 执行与边界 |
 | --- | --- |
@@ -53,14 +53,22 @@ AstrBot 4.29.4 可在一条 `role=tool` 结果后附一条图片 `role=user` 消
 ## 用量、认证与 WebUI
 
 - [auth.py](../agy_provider/auth.py) 只核验认证源元数据并链接单文件。源缺失可尝试原生认证，已有不安全文件报 `AUTH_BRIDGE`。[login.py](../agy_provider/login.py) 按发起者返回临时授权信息，将单行 code 交给官方 CLI。登录退出成功后仍需 [probe.py](../agy_provider/probe.py) 验证握手、会话与目录。
-- [views/setup/](../views/setup/) 直接分发原生 HTML/CSS/JS，由 `AstrBotPluginView` 提供相对接口。设置页不访问父页面 DOM 或 Dashboard token，本地存储仅用于非敏感主题偏好。默认页为运行监控，其余为模型管理、环境与认证、工具权限。受限 iframe 的复制降级见[排障](troubleshooting.md#工具图片与监控)。[onboarding.py](../agy_provider/onboarding.py) 管理检测、缓存和宿主模型保存，[routing.py](../agy_provider/routing.py) 读取及修复路由。端点见[模型管理](api.md#模型管理与路由)。
+- [onboarding.py](../agy_provider/onboarding.py) 管理检测、缓存和宿主模型保存，[routing.py](../agy_provider/routing.py) 读取及修复路由。端点见[模型管理](api.md#模型管理与路由)。
 - [telemetry.py](../agy_provider/telemetry.py) 区分 `reported`（取得 usage）、`not_sent`（未发模型 prompt，可记零）、`unavailable`（已发出，缺失量保持 `null`）。[monitoring.py](../agy_provider/monitoring.py) 只读本地快照，[quota.py](../agy_provider/quota.py) 是独立的官方 CLI 查询服务。
+
+### 设置页前端模块
+
+[views/setup/](../views/setup/) 直接分发原生 HTML/CSS/JS，无需构建工具。[index.html](../views/setup/index.html) 以 `type="module"` 加载 [app.js](../views/setup/app.js)，由 `mountSetupPage()` 装配模块、协调切页、轮询与页面生命周期。[modules/](../views/setup/modules/) 中的 `state.js`、`dom.js`、`theme.js`、`api.js`、`clipboard.js` 和 `formatters.js` 提供共享状态、DOM、主题、bridge 请求、复制和格式化。功能模块为 `providers.js`、`tool-policy.js`、`environment.js`、`quota.js`、`monitor.js`、`sessions.js`、`turn-history.js`、`daily-usage.js` 和 `diagnostics.js`。语法与交互检查见[定向回归](testing.md#定向回归)。
+
+设置页通过 `AstrBotPluginView` 调用相对接口，不访问父页面 DOM 或 Dashboard token，本地存储仅用于非敏感主题偏好。默认页为运行监控，其余为模型管理、环境与认证、工具权限。受限 iframe 的复制降级见[排障](troubleshooting.md#工具图片与监控)。
 
 ### 单会话受控退役
 
+当前会话诊断由 [modules/sessions.js](../views/setup/modules/sessions.js) 按需读取，[monitoring.py](../agy_provider/monitoring.py) 提供只读入口，[session_admin.py](../agy_provider/session_admin.py) 生成脱敏投影、签发和验证句柄，并处理 [onboarding.py](../agy_provider/onboarding.py) 分派的重建请求。[sessions.py](../agy_provider/sessions.py) 管理代次、退役槽和清理任务，[telemetry.py](../agy_provider/telemetry.py) 生成本代最近一轮结算投影。
+
 每个 runtime 独立生成 32 字节管理密钥。稳定会话创建及原地重开之初生成随机 128 位代次，只在内存保存本代最近结算的安全投影。管理句柄以 HMAC 绑定用途、插件加载、实例 ID、代次和单调时钟的 60 秒截止值。匿名聊天与目录探测租约在整个退役期间均保持临时标记。面板收起、离开监控页、隐藏或插件重载即丢弃句柄。历史库、失败摘要和复制报告各自沿用原有投影。[接口契约](api.md#当前会话与受控重建)
 
-写请求取得池锁后复核服务、唯一启用配置、当前实例和会话代次。在同一事件循环内检查租约、工具轮、入口、退役、预留以及回填和收尾保护，然后同步调用 `_retire(key, session, "manual_rebuild")`。锁外屏蔽 HTTP 取消，runtime 持有清理任务。退役槽在成功清理前继续计入容量，同 key 新请求按原排队期限等待，其他现有会话仍可获租约。清理失败由 sweeper 或 shutdown 汇合重试。下一次正常消息按宿主历史冷启动，在退役原因的保留期内记录 `manual_rebuild`。管理操作只回收目标 ACP 资源，宿主聊天历史、配置、工具账本和防重放守卫沿用原状态。[管理路径](../agy_provider/session_admin.py)
+写请求取得池锁后复核服务、唯一启用配置、当前实例和会话代次。在同一临界区内检查租约、工具轮、入口、退役、预留以及回填和收尾保护，然后同步调用 `_retire(key, session, "manual_rebuild")`。runtime 持有清理任务，HTTP 请求在锁外以 `asyncio.shield()` 等待，取消请求不会取消清理。退役槽在成功清理前继续计入容量，同 key 新请求按原排队期限等待，其他现有会话仍可获租约。清理失败由 sweeper 或 shutdown 汇合重试。下一次正常消息按宿主历史冷启动，在退役原因的保留期内记录 `manual_rebuild`。管理操作只回收目标 ACP 资源，宿主聊天历史、配置、工具账本和防重放守卫沿用原状态。
 
 ### 监控明细存储
 

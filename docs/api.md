@@ -1,10 +1,10 @@
 # WebUI 后端接口
 
-路径相对 AstrBot 插件视图 bridge。下文是 `apiGet/apiPost` 解包后的 `data`。[Onboarding.handle()](../agy_provider/onboarding.py) 和 [Monitoring.handle()](../agy_provider/monitoring.py) 二次校验 Dashboard 管理员，拒绝 API key。响应 `Cache-Control: no-store`。`setup/*` POST 需要 `application/json`、至多 16 KiB 及本次加载的 `setup/status.csrf`。聊天指令使用独立的宿主管理员判定。
+路径相对 AstrBot 插件视图 bridge。下文返回值指面板解包后的 `data`。[Onboarding.handle()](../agy_provider/onboarding.py) 和 [Monitoring.handle()](../agy_provider/monitoring.py) 二次校验 Dashboard 管理员，拒绝 API key。响应使用 `Cache-Control: no-store` 和 `Referrer-Policy: no-referrer`。`setup/*` POST 需要 `application/json`、至多 16 KiB 及本次加载的 `setup/status.csrf`。聊天指令使用独立的宿主管理员判定。
 
 ## 面板错误
 
-处理器错误保留 HTTP 状态，JSON 形如 `{"status":"error","message":"[AGY:CODE] 说明","data":{"code":"CODE"}}`。AstrBot 4.29.4 iframe bridge 仅转发 `message`，按前缀 `^\[AGY:([A-Z][A-Z0-9_]*)\] ` 取稳定码。宿主提前拒绝时可能仅有宿主文案。
+处理器错误保留 HTTP 状态，JSON 形如 `{"status":"error","message":"[AGY:CODE] 说明","data":{"code":"CODE"}}`。仅收到 `message` 时，面板按前缀 `^\[AGY:([A-Z][A-Z0-9_]*)\] ` 取稳定码。宿主提前拒绝时可能仅有宿主文案。
 
 | HTTP | 稳定码 |
 | --- | --- |
@@ -22,6 +22,8 @@ GET `setup/status` 返回 `cached_models`、`efforts_by_model`、`providers`、`
 
 检测和缓存随 CLI 路径及文件元数据变化失效。顶层 `cli_revision` 是本次插件加载期间供面板判断目录和档位是否失效的计数。`report.cli_flags` 来自 CLI 帮助，`advertised_capabilities` 来自 ACP 握手，`verified_checks` 仅记录已通过的 `initialize`、`session_new` 及明确确认模型时的 `model_selection`。缺项为未知或未验证；`verified_read` 表示命中已有验证门槛，检测自身不调用工具、不发送模型 prompt。`minimal` 能完成握手和会话创建也不证明工具已实际精简。检测期间替换 CLI 时可返回 `CLI_CHANGED`，不保留旧版证据。
 
+保存依赖检测证据时，写入前复核 CLI 文件身份。来源写入、复用实例启用及携带检测证据的实例编辑在宿主资源锁内复核，检测后发生替换可使操作以 `CLI_CHANGED` 结束。
+
 `quota_diagnostic` 是现有额度缓存的摘要。服务端核对登录环境和 CLI 文件元数据；不读取令牌内容、不启动 CLI、不刷新额度。面板复制报告只使用已收到的快照，不发起请求。
 
 | POST（均带 `csrf`） | 参数与行为 |
@@ -35,6 +37,16 @@ GET `setup/status` 返回 `cached_models`、`efforts_by_model`、`providers`、`
 | `setup/provider-toggle` / `setup/provider-delete` | `provider_id`、`confirm: true`；toggle 另需布尔 `enabled`。停用/删除按影响要求选择可解析的 `migrate_default_to`，或用空串加 `force_confirm: true` 显式清空全局主项；有其他可见引用或需确认的情形还需 `force_confirm`。 |
 
 [routing.py](../agy_provider/routing.py) 以宿主合并配置计算有效档位、工具模式、`expected_modalities` 与 `config_errors`。`runtime_active` 只表示实例已加载。`routing` 分别给出 `configured_primary_id`、`resolved_primary_id`、`resolution_reason`、显式/失效 fallback、非默认 profile 覆盖数及最近服务观测。下线时在宿主锁内处理全局路由和实例变更；只清理显式确认下的全局 fallback 引用，其他 profile、辅助项和会话偏好需另行核对。切换或清空后重新读取实际解析，宿主仍可能隐式选首个实例。
+
+## 官方 CLI 登录
+
+下列操作成功时返回与 `setup/status` 相同的快照。`login` 状态中，活跃登录的 `ticket` 和等待授权时的 `url` 仅向发起者返回。授权码只交给官方 CLI。[login.py](../agy_provider/login.py)
+
+| POST（均带 `csrf`） | 参数与行为 |
+| --- | --- |
+| `setup/login` | 发起官方登录，无需额外参数。 |
+| `setup/login-code` | `ticket`、`code`。仅当前发起者可提交，授权码须为 1–4096 字符的非空白、可打印单行字符串。 |
+| `setup/login-cancel` | `ticket`。取消当前发起者的活跃登录。 |
 
 ## 工具策略
 
@@ -69,24 +81,24 @@ GET `monitor/turns` 使用 schema v1，仅由前端折叠明细面板按需读�
 
 ## 当前会话与受控重建
 
-GET `monitor/sessions?instance=...` 只接受一个由 `monitor/status.instances[].instance_id` 下发的加载期 32 位十六进制不透明实例标识（避免原始实例 ID 进入 GET URL 及访问日志）；重复、缺失或格式非法参数返回 `400 CONFIG`。返回 `200 {schema_version: 1, instance, sampled_at, sessions: [...]}`，时间为 UTC。仅枚举该实例内有稳定身份的会话及其退役项。标识不存在、配置缺失/重复或类型不符返回 `404 PROVIDER_NOT_FOUND`，实例未启用或未加载返回 `409 PROVIDER_INACTIVE`。
+GET `monitor/sessions?instance=...` 只接受一个 `instance` 参数，值取自 `monitor/status.instances[].instance_id`，为加载期生成的 32 字符小写十六进制不透明标识。缺失、重复、额外参数或标识格式非法返回 `400 CONFIG`。返回 `200 {schema_version: 1, instance, sampled_at, sessions: [...]}`，采样时间为 UTC。只读枚举该实例内有稳定身份的会话及其退役项。找不到唯一匹配的加载实例、配置缺失/重复或类型不符返回 `404 PROVIDER_NOT_FOUND`，配置未启用返回 `409 PROVIDER_INACTIVE`，服务或 runtime 已关闭返回 `503 CLOSED`。[实例核验](../agy_provider/provider.py)
 
 | 每行字段 | 语义 |
 | --- | --- |
-| `session_tag`、`session_handle` | 当前代次的短标签和 60 秒有效的操作句柄。只显示短标签，完整句柄仅用于 POST 正文。 |
-| `state`、`client_alive` | 状态为 `idle/busy/retiring/cleanup_failed`，`client_alive` 按子进程退出状态观测，连接可用性单独约束上下文采样。 |
+| `session_tag`、`session_handle` | 当前代次的 10 字符短标签和 60 秒有效的操作句柄。面板只显示短标签，完整句柄仅留内存用于 POST 正文。 |
+| `state`、`client_alive` | 状态为 `idle/busy/retiring/cleanup_failed`。已有子进程时按退出状态判断存活，无进程对象时用客户端状态，原地重开清理旧客户端期间为 `false`。上下文采样另需可用连接。 |
 | `busy`、`active_tool_turn`、`entry_locked`、`reserved` | 分别表示持有租约、已登记工具轮、入口占用、已有槽位预留。 |
 | `timed_out_tool_pending`、`finalization_pending` | 原工具结果或同一宿主运行的收尾仍受保护。 |
 | `selected_model`、`negotiated_model`、`context` | 本地选择与仍可归属的协商模型，未知为 `null`。上下文含 `context_used/context_window_size/observed_at`。 |
-| `completed_turns`、`reuse_count`、`idle_seconds` | 本代已完成轮数、首轮后的复用次数、距释放租约的空闲秒数。仅 `idle` 返回时长。单独的待回填或收尾标记仍允许统计空闲，但禁止退役。 |
+| `completed_turns`、`reuse_count`、`idle_seconds` | 本代成功完成轮数、`max(0, completed_turns - 1)`、距释放租约的空闲秒数。仅 `idle` 返回时长。单独的待回填或收尾标记仍允许统计空闲，但禁止退役。 |
 | `last_turn` | 本代最后一次结算的 `reused/primary_reason/rebuild_reasons/history_relation/tool_handed_off/tool_result_supplied/fallback_allowed/fallback_reason`。尚无结算时为 `null`。fallback 字段只说明结算时的资格。 |
 | `can_rebuild`、`block_code` | 采样时可否退役及阻止码，写入时重新检查。 |
 
-POST `setup/session-rebuild` 仅接受 JSON 对象 `{csrf, instance, session_handle, confirm: true}`，要求严格布尔确认。管理员、CSRF、16 KiB 上限和 `no-store` 契约同上。清理成功返回 `200 {state: "retired", next_open: "on_request"}`。目标占用或退役中返回 `409 BUSY`。工具结果待回填和收尾待认领分别返回 `409 TOOL_RESULT_PENDING`、`409 FINALIZATION_PENDING`。过期、验签失败、代次更替或实例替换统一返回 `404 SESSION_NOT_FOUND`。关闭期间返回 `503 CLOSED`，清理失败返回 `503 CLEANUP_PENDING`，槽位保留待后台或停机有界重试。面板在冲突或失效时重新取样，写请求由管理员单次确认触发。
+POST `setup/session-rebuild` 仅接受 JSON 对象 `{csrf, instance, session_handle, confirm: true}`，拒绝缺失、额外或重复键，要求严格布尔确认和 1–256 字符的字符串句柄。请求体或实例标识格式不合规返回 `400 CONFIG`，CSRF 不匹配返回 `403 CSRF_EXPIRED`。清理成功返回 `200 {state: "retired", next_open: "on_request"}`，下一次正常消息才建立新会话。目标占用或退役中返回 `409 BUSY`，工具结果待回填和收尾待认领分别返回 `409 TOOL_RESULT_PENDING`、`409 FINALIZATION_PENDING`，配置未启用返回 `409 PROVIDER_INACTIVE`。句柄未通过格式（112 字符小写十六进制）、验签、有效期或代次校验，或实例失效时，返回 `404 SESSION_NOT_FOUND`。服务或 runtime 已关闭返回 `503 CLOSED`，本次清理失败返回 `503 CLEANUP_PENDING`，槽位保留待后台或停机重试。面板在冲突或失效时重新取样，写请求由管理员单次确认触发。[退役机制](architecture.md#单会话受控退役)
 
 ## 每日用量
 
-GET `monitor/daily/30`、`monitor/daily/90`、`monitor/daily/365` 返回 schema v1，`timezone="host_local"`。`range` 含 `days/start/end`，`end` 是宿主今天。`models` 为区间模型列表，`days` 仅含有终结轮的日期，含 `date` 及 `by_model`，同一组数值列在日级、模型级均有。
+GET `monitor/daily/30`、`monitor/daily/90`、`monitor/daily/365` 返回 schema v1，`timezone="host_local"`。`range` 含 `days/start/end`，`end` 是宿主今天。`models` 为区间模型列表，`days` 仅含已入账的日期，含 `date` 及 `by_model`，同一组数值列在日级、模型级均有。`partial_days` 列出区间内曾遇到入账失败、数据可能不完整的日期，有此类日期时 `partial_data=true`。
 
 - `requests` 含失败、取消及本地短路，`success` 只计 `ok`，其余计 `failed`。
 - `input_tokens` 含 `cached_tokens`，`total_tokens` 是已知输入与输出（`output_tokens`）之和。全未知列为 `null`，已知零和无记录分别显示。

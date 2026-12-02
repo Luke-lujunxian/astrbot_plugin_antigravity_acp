@@ -26,7 +26,7 @@
 | 额度为空、过期或登录中 `LOGIN_BUSY` | [quota.py](../agy_provider/quota.py)、[onboarding.py](../agy_provider/onboarding.py)、[app.js](../views/setup/app.js) | [缓存与环境](../tests/test_issue38_quota.py)、[端点与 CSRF](../tests/test_onboarding.py)、[页面刷新](../tests/setup.test.mjs) | [额度与统计](#额度与统计) |
 | `STORAGE_UNAVAILABLE`、「仅内存统计」、监控 401/403 | [monitoring.py](../agy_provider/monitoring.py)、[daily_usage.py](../agy_provider/daily_usage.py)、[turn_history.py](../agy_provider/turn_history.py)、[telemetry.py](../agy_provider/telemetry.py) | [监控](../tests/test_monitoring.py)、[每日](../tests/test_issue38_daily.py)、[明细](../tests/test_turn_history.py)、[失败记录](../tests/test_failure_events.py) | [额度与统计](#额度与统计) |
 | 私聊 `/agy` 落入 LLM | [main.py](../main.py)、[onboarding.py](../agy_provider/onboarding.py) `command_scope_warning` | [命令路由](../tests/test_commands.py) | [可用插件](#私聊中-agy-cost-被当成对话) |
-| 历史或注入文本中的 `/learn`、`/plan` 等被当成真命令（`<LEARN>`/`<PLAN>` 劫持、复述死循环） | [messages.py](../agy_provider/messages.py) `_dump_quoted_json`、[transport.py](../agy_provider/transport.py) `neutralize_slash_commands`、[sessions.py](../agy_provider/sessions.py) `Runtime.stream` | [斜杠命令](../tests/test_slash_commands.py)、[会话](../tests/test_sessions.py) | 升级至 v0.9.3；已知边界见 [CHANGELOG](../CHANGELOG.md#0932026-11-30) |
+| 历史或注入文本中的 `/learn`、`/plan` 等被当成真命令（`<LEARN>`/`<PLAN>` 劫持、复述死循环） | [messages.py](../agy_provider/messages.py) `_dump_quoted_json`、[transport.py](../agy_provider/transport.py) `neutralize_slash_commands`、[sessions.py](../agy_provider/sessions.py) `Runtime.stream` | [斜杠命令](../tests/test_slash_commands.py)、[会话](../tests/test_sessions.py) | 升级至包含该修复且兼容当前宿主的版本，AstrBot 4.30.0 用 v0.10.0。修复见 [v0.9.3 发行记录](../CHANGELOG.md#0932026-11-30) |
 
 ## 无生成检测与实际服务对照
 

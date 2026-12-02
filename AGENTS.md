@@ -1,6 +1,6 @@
 # Agent 工作入口
 
-官方 `agy acp` 通过 stdio 接入 AstrBot `agy_acp` Provider。插件版本与宿主范围见 [metadata.yaml](metadata.yaml)，Python 3.11+。4.30 已有部分 runner/manager 源码契约证据，完整宿主尚未验收，见[兼容登记](docs/compatibility.md)。以任务基线的实际源码确定契约，测试用于核对，历史 Issue、PR 和交接报告用于追溯。
+官方 `agy acp` 通过 stdio 接入 AstrBot `agy_acp` Provider。当前 v0.10.0，宿主范围 `>=4.29.4,<4.31`，Python 3.11+，见 [metadata.yaml](metadata.yaml)。AstrBot 4.30.0 已于 2026-12-02 在 `shanghai` 完成生产实机验收，覆盖插件加载、兼容层安装、CLI 检测、WebUI 和消息发送。真实 iframe 完整交互矩阵、QQ 端到端工具链、Windows/macOS 实机、长期高并发与生产延迟仍未验证。见[兼容登记](docs/compatibility.md)和[发布验收](docs/testing.md#v0100-发布证据)。以任务基线的实际源码确定契约，测试用于核对，历史 Issue、PR 和交接报告用于追溯。
 
 ## 必须保持的边界
 
@@ -28,6 +28,8 @@
 | 安装、配置、用户操作 | [README](README.md) |
 | 会话、工具桥、认证、存储 | [架构](docs/architecture.md) |
 | 模型管理、工具权限、额度、用量 API | [接口](docs/api.md) |
+| WebUI 入口与前端模块 | [设置页前端模块](docs/architecture.md#设置页前端模块) |
+| 单会话诊断与受控重建 | [管理接口](docs/api.md#当前会话与受控重建)、[退役机制](docs/architecture.md#单会话受控退役) |
 | 从症状或错误码定位源码、测试和操作 | [排障索引](docs/troubleshooting.md#故障定位索引) |
 | 找测试命令或验收口径 | [测试与交付](docs/testing.md) |
 | 调整宿主兼容补丁 | [兼容登记](docs/compatibility.md) |
