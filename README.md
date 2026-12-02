@@ -42,15 +42,7 @@
 
 折腾过反代、抓包提取 OAuth Token 或野生号池的朋友都懂：**账号风控是玄学，哪天睡醒号就没了**。本插件只调用本机官方 `agy` 客户端，走标准 stdio 管道与 ACP 协议通信——零中转、凭据全留官方客户端保管，并对本机高危内置工具默认熔断；**但请注意，走官方 ACP 接入 AstrBot 仍可能触发上游风控，并不等于零封号风险。**
 
-```mermaid
-flowchart LR
-    U["用户 / QQ / WebChat"] --> H["AstrBot 宿主"]
-    H <--> P["Antigravity ACP 插件（会话池 · 防重放 · 权限闸口）"]
-    P <-->|"stdio · ACP"| CLI["官方 agy CLI（凭证自持）"]
-    CLI <--> G["Google Antigravity"]
-    P -.->|"宿主管控审批"| MCP["AstrBot MCP 技能"]
-    CLI -.-x|"默认锁定拒绝"| X["终端 / 写文件 / 浏览器"]
-```
+![ACP 架构图：用户经 AstrBot 和 ACP 插件连接官方 agy CLI，MCP 工具由宿主审批，CLI 高危工具默认拒绝](docs/assets/acp-architecture.svg)
 
 | ✅ 支持的功能 (Do) | ❌ 坚决不做的事 (Don't) |
 | :--- | :--- |
