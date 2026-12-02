@@ -4,9 +4,9 @@
   <h1>AstrBot Antigravity ACP</h1>
 
   <p>
-    <strong>免反代 · 免 API Key · 官方直连</strong><br />
-    通过 Google 官方 <code>agy</code> CLI 和 ACP（Agent Client Protocol），将 Antigravity / Gemini 接入 AstrBot，作为原生模型提供商。<br />
-    支持思考强度调节、图片输入、MCP 工具调用，以及可视化额度和会话管理。
+    <strong>免反代 · 免 API Key · 官方 CLI 接入</strong><br />
+    通过 ACP 协议，让 AstrBot 直接使用 Google Antigravity 中的 Gemini 模型。<br />
+    支持深度思考、图片识别、MCP 工具调用，内置可视化管理面板，轻松管理模型、会话和账号额度。
   </p>
 
   <p>
