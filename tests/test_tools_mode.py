@@ -504,6 +504,68 @@ class ToolsModeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(caught.exception.code, "UNSUPPORTED")
             self.assertEqual(provider.runtime.telemetry.history[-1]["mode"], "chat")
 
+    async def test_skipped_tool_schema_logs_tool_name_and_reason_without_leaking_values(self):
+        warnings = []
+        modules = _load_provider_module(self.root)
+        modules["astrbot.api"].logger = types.SimpleNamespace(
+            warning=lambda msg, *a, **kw: warnings.append(msg % a if a else str(msg)),
+            info=lambda *a, **kw: None,
+        )
+        with (
+            patch.dict(sys.modules, modules),
+            patch(
+                "agy_provider.sessions.discover",
+                AsyncMock(return_value=LaunchInfo("fake", "agy 1.5.9", False)),
+            ),
+            patch(
+                "agy_provider.sessions.launch_args",
+                return_value=[sys.executable, str(FIXTURE), "ok"],
+            ),
+        ):
+            sys.modules.pop("agy_provider.provider", None)
+            self.addCleanup(sys.modules.pop, "agy_provider.provider", None)
+            mod = importlib.import_module("agy_provider.provider")
+            mod.configure(Settings(enable_tools=True, auth_bridge=False))
+            self.addCleanup(mod.configure, Settings())
+            provider = mod.AgyProvider(
+                {
+                    "id": "agy_skip_diag",
+                    "model": "gemini-test",
+                    "custom_extra_body": {"agy_tools_mode": "tools"},
+                },
+                {},
+            )
+            self.addAsyncCleanup(provider.terminate)
+
+            bad_tool = SimpleNamespace(
+                active=True,
+                name="mcp__demo__broken_tool",
+                description="SECRET_DESC_TOKEN",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "param1": {"$ref": "#/defs/Foo", "default": "SECRET_DEFAULT_VAL"},
+                    },
+                },
+            )
+            good_tool = _tool("mcp__demo__ok_tool")
+            signal = asyncio.Event()
+            response = await provider.text_chat(
+                prompt="hello",
+                session_id="skip-diag-s1",
+                func_tool=SimpleNamespace(tools=[bad_tool, good_tool]),
+                abort_signal=signal,
+            )
+            self.assertTrue(response.completion_text)
+            skip_logs = [w for w in warnings if "AGY 工具桥跳过" in w]
+            self.assertEqual(len(skip_logs), 1)
+            self.assertIn("mcp__demo__broken_tool", skip_logs[0])
+            self.assertIn("TOOL_SCHEMA", skip_logs[0])
+            self.assertIn("unsupported_keyword=$ref", skip_logs[0])
+            self.assertIn("properties.param1", skip_logs[0])
+            self.assertNotIn("SECRET_DESC_TOKEN", skip_logs[0])
+            self.assertNotIn("SECRET_DEFAULT_VAL", skip_logs[0])
+
 
 if __name__ == "__main__":
     unittest.main()
