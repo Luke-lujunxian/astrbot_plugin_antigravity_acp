@@ -40,7 +40,7 @@
 <a id="why-acp"></a>
 ## 为什么走官方 CLI + ACP，而不做反代？
 
-折腾过反代、抓包提取 OAuth Token 或野生号池的朋友都懂：**账号风控是玄学，哪天睡醒号就没了**。本插件只调用本机官方 `agy` 客户端，走标准 stdio 管道与 ACP 协议通信——零中转、凭据全留官方客户端保管，并对本机高危内置工具默认熔断。
+折腾过反代、抓包提取 OAuth Token 或野生号池的朋友都懂：**账号风控是玄学，哪天睡醒号就没了**。本插件只调用本机官方 `agy` 客户端，走标准 stdio 管道与 ACP 协议通信——零中转、凭据全留官方客户端保管，并对本机高危内置工具默认熔断；**但请注意，走官方 ACP 接入 AstrBot 仍可能触发上游风控，并不等于零封号风险。**
 
 ```mermaid
 flowchart LR
@@ -59,7 +59,10 @@ flowchart LR
 | 提供零构建原生 WebUI 向导、监控、额度与受控管理 | **不提取、复制或存储 OAuth Token**（登录凭证留存官方运行时） |
 | 独立会话隔离沙箱、进程树清理与交付后防重放保护 | **不开放未受控的本机终端、文件写入或浏览器操作** |
 
-<sub>合规边界：<a href="https://antigravity.google/terms">Google 附加服务条款</a>与<a href="https://antigravity.google/docs/faq/">官方 FAQ</a>允许经受支持的接口（含第三方 ACP 界面与 headless）运行未修改的官方 Antigravity；凭据须留在官方运行时内，条款禁止绕过限制、将其改作外部推理代理及共享/池化/转售个人权益。ACP 接入不等于群聊中转、共享账号或任何第三方 Provider 场景均获许可。</sub>
+> [!WARNING]
+> **账号风控与封号风险提示**
+> - **官方 ACP ≠ 绝对安全**：[Google 附加服务条款](https://antigravity.google/terms) 与 [官方 FAQ](https://antigravity.google/docs/faq/) 允许经受支持的接口（含第三方 ACP 界面与 headless）运行未修改的官方 Antigravity，凭据须留在官方运行时内，条款禁止绕过限制、将其改作外部推理代理及共享 / 池化 / 转售个人权益。把个人客户端接入 AstrBot / 聊天平台并非典型 IDE 使用场景，**仍存在触发限流、权益收回甚至封号（含连带 Google 账号）的风险**。
+> - **使用建议**：**强烈建议仅单人低频自用，避免用于多人公开群聊共享或高频并发，并尽量使用非主力（小号）Google 账号**；相关账号风险由使用者自行承担。账号限制与封号情况反馈可参考或补充至 [Issue #62](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/62)。
 
 ---
 
@@ -135,6 +138,8 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 <a id="faq"></a>
 ## 🛟 常见问题与排障
 
+- **使用本插件会封号吗？触发 429 等于被封了吗？**<br />
+  **存在封号风险，建议用小号自用。** 虽然本插件只调用官方 `agy acp`，但接入聊天机器人并非官方典型 IDE 场景，高频调用或多人群聊共享仍可能触发上游风控导致限流、收回权益甚至封号；账号限制记录与反馈见 [Issue #62](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/62)。出现 `429` 通常是额度耗尽或规则/频率限流，不等同于封号，可对照下方排查；若遇到明确的账号禁用或违规提示请立即停用。
 - **哪些操作不耗额度？**<br />
   面板内的「环境检测」「官方登录」「刷新目录」「`/agy doctor`」及「单会话受控重建」均**不发起模型生成、零消耗**；但 AstrBot 原生提供商列表里的「连通测试」会发一条真实问候消息并消耗少量额度。
 - **账号额度数据从哪来？**<br />
@@ -164,4 +169,4 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 - **开发者与排障文档**：[`AGENTS.md`](AGENTS.md) · [`更新日志 (v0.10.0)`](CHANGELOG.md#01002026-12-02) · [`架构说明`](docs/architecture.md) · [`WebUI 接口`](docs/api.md) · [`排障索引`](docs/troubleshooting.md#故障定位索引) · [`兼容登记`](docs/compatibility.md)
 - **灵感来源**：感谢 L 站大佬的 `dsh-antigravity-acp` 插件提供的思路。
 - **开源协议**：MIT License，详见 [`LICENSE`](LICENSE) 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
-- **免责声明**：本插件仅作为本地官方 `agy` 客户端与 AstrBot 之间的协议适配器，与 Google 官方无关。请遵守 Google Antigravity 官方服务条款使用。
+- **免责声明**：本插件仅作为本地官方 `agy` 客户端与 AstrBot 之间的协议适配器，与 Google 官方无关。请遵守 Google Antigravity 官方服务条款使用；因使用本插件或接入聊天平台触发上游风控导致的限流、权益取消或账号封禁等一切风险与后果，均由使用者自行承担。
