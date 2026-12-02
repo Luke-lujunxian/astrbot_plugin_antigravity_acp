@@ -2097,6 +2097,20 @@ test("copy diagnostic report reuses sanitized state without extra requests, mark
     failure_retention: {storage_state: "available"},
     failure_events: [
       {
+        recorded_at: "2026-12-01T10:03:00+00:00",
+        provider_tag: "abcdef0123456789abcdef0123456789",
+        status: "error",
+        error_code: "TOOL_SCHEMA",
+        mode: "tools",
+        elapsed_ms: 0,
+        fallback_allowed: true,
+        fallback_reason: "no_visible_prefix",
+        tool_handed_off: false,
+        message: "private_tool_description",
+        tool_name: "private_tool_name",
+        inputSchema: {properties: {private_argument_name: {type: "string"}}},
+      },
+      {
         recorded_at: "2026-12-01T09:50:00+00:00",
         provider_tag: "abcdef0123456789abcdef0123456789",
         turn_id: "0123456789abcdef",
@@ -2209,12 +2223,14 @@ test("copy diagnostic report reuses sanitized state without extra requests, mark
   assert.match(copiedBuffer, /复用率=80\.0%/);
   assert.match(copiedBuffer, /会话重建原因: cold_start×1, history_host_trim×1/);
   assert.match(copiedBuffer, /code=RATE_LIMIT \| elapsed=1450ms .*fallback=禁止\(visible_prefix\)/);
+  assert.match(copiedBuffer, /实例 #1 \| status=error \| code=TOOL_SCHEMA \| mode=tools .*fallback=允许\(no_visible_prefix\)/);
   assert.match(copiedBuffer, /实例 #1 \| status=error \| code=TIMEOUT \| mode=tools \| elapsed=30120ms .*fallback=禁止\(tool_handoff\)/);
   assert.match(copiedBuffer, /\[额度查询诊断（已加载快照）\][\s\S]*错误码: TIMEOUT/);
   assert.match(copiedBuffer, /\[已脱敏\]/);
   for (const forbidden of [
     secretToken, secretProxy, secretEmail, "secret-login-env-fingerprint", "agy_setup_ok", "backup-1",
     "RAW_STDERR_", "abcdef0123456789abcdef0123456789", "0123456789abcdef", "fedcba9876543210", "a1b2c3d4",
+    "private_tool_description", "private_tool_name", "private_argument_name",
   ]) {
     assert.equal(copiedBuffer.includes(forbidden), false, `Diagnostic report leaked ${forbidden}`);
   }

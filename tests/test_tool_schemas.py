@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
-from agy_provider.tools import FRAME_LIMIT, ToolBroker, ToolSnapshot
+from agy_provider.tools import FRAME_LIMIT, MAX_TOOL_SCHEMA_BYTES, ToolBroker, ToolSnapshot
 
 
 def snapshot_for(array_schema):
@@ -213,9 +213,12 @@ class ToolSchemaTests(unittest.IsolatedAsyncioTestCase):
         inactive = SimpleNamespace(
             name="inactive_extra", active=False, description="unused", parameters=None,
         )
-        ok_256 = ToolSnapshot(SimpleNamespace(tools=[*(make_tool(i) for i in range(256)), inactive]))
-        self.assertEqual(len(ok_256.tools), 256)
-        self.assertGreater(ok_256.schema_bytes, 0)
+        for count in (129, 256):
+            with self.subTest(count=count):
+                tools = SimpleNamespace(tools=[*(make_tool(i) for i in range(count)), inactive])
+                snapshot = ToolSnapshot(tools)
+                self.assertEqual(len(snapshot.tools), count)
+                self.assertGreater(snapshot.schema_bytes, 0)
 
         # 超过 256 个工具应报明确数量超限且不泄露工具名或描述
         with self.assertRaises(AgyError) as over_count:
@@ -256,6 +259,21 @@ class ToolSchemaTests(unittest.IsolatedAsyncioTestCase):
         both_msg = str(over_both.exception)
         self.assertIn("工具数量 257", both_msg)
         self.assertIn("工具声明体积", both_msg)
+
+    def test_exact_utf8_schema_budget_and_one_byte_over(self):
+        tool = SimpleNamespace(name="utf8", active=True, description="", parameters=None)
+        toolset = SimpleNamespace(tools=[tool])
+        remaining = MAX_TOOL_SCHEMA_BYTES - ToolSnapshot(toolset).schema_bytes
+        multibyte_chars, tail = divmod(remaining, len("测".encode("utf-8")))
+        tool.description = "测" * multibyte_chars + "x" * tail
+
+        self.assertEqual(ToolSnapshot(toolset).schema_bytes, MAX_TOOL_SCHEMA_BYTES)
+        tool.description += "x"
+        with self.assertRaises(AgyError) as caught:
+            ToolSnapshot(toolset)
+        self.assertEqual(caught.exception.code, "TOOL_SCHEMA")
+        self.assertIn(f"{MAX_TOOL_SCHEMA_BYTES + 1} B", caught.exception.public_message)
+        self.assertNotIn("测", caught.exception.public_message)
 
 
 if __name__ == "__main__":

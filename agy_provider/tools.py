@@ -33,7 +33,8 @@ from .paths import remove_tree_robust
 SERVER_NAME = "astrbot"
 FRAME_LIMIT = 1048576
 MAX_TOOL_COUNT = 256
-MAX_TOOL_SCHEMA_BYTES = 2 * FRAME_LIMIT
+# The catalog is a tools/list response. FRAME_LIMIT bounds incoming requests.
+MAX_TOOL_SCHEMA_BYTES = 2 * 1024 * 1024
 MAX_SESSION_CALLS = 4096
 
 
