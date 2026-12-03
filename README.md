@@ -63,7 +63,7 @@
 <a id="features"></a>
 ## ✨ 核心特性
 
-- **官方 CLI 接入**：原生 stdio 直连 `agy acp`，支持思考强度调节（`default` / `low` / `medium` / `high`）、多模态识图（Vision）与 MCP 工具调用；纯聊天走官方默认 Agent，保持常规额度倍率。
+- **官方 CLI 接入**：原生 stdio 直连 `agy acp`，支持思考强度调节（`default` / `low` / `medium` / `high`）、用户直接发送图片的识别（Vision）与 MCP 工具调用；纯聊天走官方默认 Agent，保持常规额度倍率。 MCP 工具返回的图片走另一条链路，见下方[工具返图限制](#mcp-image-output)。
 - **WebUI 管理面板**：对齐 AstrBot 4.x 设计风格、部署无需 Node.js；内置实时监控（会话池、复用率、缓存占比、Token 构成与耗时分布）、单会话脱敏诊断与受控重建（0 消耗且不删聊天历史）、官方额度窗口、30/90/365 天本地用量热力图、模型原位编辑与一键复制脱敏诊断报告。
 - **工具权限与会话隔离**：内置工具默认全部拒绝，外部工具经 MCP 交由 AstrBot 宿主审批；开启总闸后仅在 Linux CLI `1.5.17` / `1.5.18` 支持按需单次授权读取隔离工作区顶层 `.txt`（或独立开启实验性 `search_web`），终端、写文件与浏览器永久锁定拒绝。
 - **稳定性与宿主兼容**：支持 `AstrBot >=4.29.4, <4.31`（含 4.30.0 生产实机验收），具备 429 熔断与候选归因、交付正文/工具后防重放拦截、超时迟到工具结果无工具收尾、上下文防误压缩与斜杠命令防劫持。
@@ -147,7 +147,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 - **带图消息报 `IMAGE_PATH 图片不在已授权媒体目录内`**：宿主落盘图片默认在 `data/temp`（Docker 为 `/AstrBot/data/temp`），加入 `media_roots` 后重载插件即可；QQ 直传 HTTP 图片不受此限（[#50](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/50)）。
 - **工具耗时久后报 `TOOL_STALE` / `TOOL_TIMEOUT`**：确认版本 ≥ `v0.8.6`。满足同运行与历史前缀校验的迟到结果将重建一次无工具总结，禁止重复执行工具。详见[宿主工具执行超时后的回填](docs/troubleshooting.md#宿主工具执行超时后的回填)。
 - **同一会话连续出现 `history_rewrite`**：确认版本 ≥ `v0.8.2` 并检查续聊轮是否 `reused=true`；真实历史编辑仍会触发重建。详见[会话复用与历史重写](docs/troubleshooting.md#会话复用与历史重写)。
-- **工具回看图片报 `TOOL_HISTORY`，或模型无法识别工具返回的图片**：`v0.9.0+` 已支持 `assistant / tool / user(图片)` 三段续轮校验与 MCP 图片回传，但 AGY CLI 1.5.22 仍有工具返图无法进入模型视觉上下文的反馈，正在排查（[#78](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/78)）。这与用户直接发送图片是不同的链路。
+- <a id="mcp-image-output"></a>**工具回看图片报 `TOOL_HISTORY`，或模型看不到 MCP 工具返回的图片**：从 `v0.9.0` 起，插件支持 `assistant / tool / user(图片)` 续轮校验及 MCP 图片回传。但在 AGY CLI `1.5.22` 上，已有工具返回的图片被 CLI 转成文件路径、模型看不到图的反馈（[#78](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/78)）。这是工具返图链路的已知限制，不影响用户直接发图；插件侧暂不做绕行适配。
 - **回复被 `/learn`、`/plan` 等指令块劫持或死循环**：升级至 `v0.9.3+`，已对历史 JSON 包装体转义 `/` 并隔离纯文本命中的注册命令（已知边界见 [`CHANGELOG 0.9.3`](CHANGELOG.md#0932026-11-30)）。
 - **QQ 私聊发送 `/agy cost` 被当成普通聊天**：请在该会话实际使用的 AstrBot 配置「可用插件」中勾选 `astrbot_plugin_antigravity_acp` 并保存后再试。
 
