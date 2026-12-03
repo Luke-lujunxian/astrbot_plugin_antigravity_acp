@@ -455,6 +455,72 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fallback.calls, 0)
         self.assertEqual(launches.call_count, 1)
 
+    async def test_self_removed_tool_result_resumes_and_blocks_queued_and_fresh_calls(self):
+        with self.tool_cli(), patch.dict(os.environ, {"AGY_TEST_REPEAT_REMOVED_TOOL": "1"}):
+            runner, provider, fallback, launches, _ = await self.tool_runner(tool_max_concurrent=2)
+            turn = next(iter(provider.runtime.turns.values()))
+            broker = turn.waiting["broker"]
+            queued = asyncio.Event()
+            dispatch = asyncio.create_task(broker.dispatch({
+                "id": "queued", "method": "tools/call",
+                "params": {"name": "echo", "arguments": {"value": "queued"}, "_meta": {
+                    "antigravity.google/conversation_id": broker.session_id,
+                    "antigravity.google/root_conversation_id": broker.session_id,
+                }},
+            }, registered=lambda call: queued.set()))
+            try:
+                async with asyncio.timeout(5):
+                    await queued.wait()
+                    runner.req.func_tool.tools.clear()
+                    final = (await self.run_step(runner))[-1]
+                    rejected = await dispatch
+            finally:
+                dispatch.cancel()
+                await asyncio.gather(dispatch, return_exceptions=True)
+        self.assertEqual(final.completion_text, "completed tool result")
+        self.assertEqual(rejected, {
+            "content": [{"type": "text", "text": "TOOL_UNKNOWN"}], "isError": True,
+        })
+        self.assertEqual(list(broker.audit.values()).count("completed"), 1)
+        self.assertEqual(launches.call_count, 1)
+        self.assertEqual(fallback.calls, 0)
+
+    async def test_continuation_rejects_added_tools_and_changed_contracts(self):
+        for mutation in ("addition", "description", "raw_schema"):
+            with self.subTest(mutation=mutation):
+                runner, _, fallback, launches, _ = await self.prepare_tool_runner()
+                tools = runner.req.func_tool.tools
+                properties = tools[0].parameters["properties"]
+                properties["tags"] = {"type": "array"}
+                await self.append_text_result(runner)
+                if mutation == "addition":
+                    new_tool = copy.deepcopy(tools[0])
+                    new_tool.name = "added"
+                    tools.append(new_tool)
+                elif mutation == "description":
+                    tools[0].description = "changed"
+                else:
+                    # Gemini already sees these items, so only the host schema changes.
+                    properties["tags"]["items"] = {"type": "string"}
+                await self.assert_direct_error(runner, "TOOL_CONTEXT")
+                self.assertEqual(launches.call_count, 1)
+                self.assertEqual(fallback.calls, 0)
+
+    async def test_continuation_rejects_reintroduced_tool(self):
+        with self.tool_cli(2):
+            runner, _, fallback, launches, _ = await self.prepare_tool_runner()
+            tools = runner.req.func_tool.tools
+            extra = copy.deepcopy(tools[0])
+            extra.name = "other"
+            tools.append(extra)
+            await self.append_text_result(runner)
+            tools.remove(extra)
+            await self.append_text_result(runner)
+            tools.append(extra)
+            await self.assert_direct_error(runner, "TOOL_CONTEXT")
+        self.assertEqual(launches.call_count, 1)
+        self.assertEqual(fallback.calls, 0)
+
     async def test_tool_image_without_cli_capability_submits_only_text_labels(self):
         for capability in (None, False):
             with self.subTest(capability=capability), self.tool_cli(image=capability):

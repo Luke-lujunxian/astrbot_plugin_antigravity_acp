@@ -1095,6 +1095,7 @@ class Runtime:
                     local_meter.observe_client(client)
                     local_meter.auto_builtin_possible |= getattr(client, "auto_builtin_possible", False)
                     if broker:
+                        broker.active_snapshot = broker.snapshot
                         broker.on_builtin_call = None
                         broker.read_calls.clear()
                         broker.read_args.clear()

@@ -40,6 +40,10 @@ def call_tool(relay, index):
         "outcome": "selected", "optionId": "allow-this-call"
     }:
         raise SystemExit(10)
+    return relay_call(relay, request)
+
+
+def relay_call(relay, request):
     relay.stdin.write((json.dumps(request) + "\n").encode())
     relay.stdin.flush()
     return json.loads(relay.stdout.readline())
@@ -104,6 +108,16 @@ try:
                         }) + "\n")
                 answer = content[0]["text"]
             else:
+                if os.environ.get("AGY_TEST_REPEAT_REMOVED_TOOL"):
+                    repeat = relay_call(relay, {
+                        "jsonrpc": "2.0", "id": rounds + 1, "method": "tools/call",
+                        "params": {"name": "echo", "arguments": {"value": "again"}, "_meta": {
+                            "antigravity.google/conversation_id": "tool-session",
+                            "antigravity.google/root_conversation_id": "tool-session",
+                        }},
+                    })
+                    if repeat.get("error", {}).get("message") != "TOOL_UNKNOWN":
+                        raise SystemExit(11)
                 update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}})
                 result = {"stopReason": "end_turn", "usage": {"inputTokens": 100, "outputTokens": 5}}
         else:

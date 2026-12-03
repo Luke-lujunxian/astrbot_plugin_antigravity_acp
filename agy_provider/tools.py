@@ -795,10 +795,25 @@ class ToolSnapshot:
         # Distinct host contracts can have identical Gemini schemas (e.g. a
         # missing items vs explicit string items). Both must invalidate reuse
         # and host tool continuation when the contract changes.
-        self.fingerprint = (
-            digest({"tools": self.tools, "host_schemas": self.to_host_schema})
-            if self.tools else ""
-        )
+        self.fingerprint = self._fingerprint(self.tools, self.to_host_schema)
+
+    @staticmethod
+    def _fingerprint(tools, host_schemas):
+        return digest({"tools": tools, "host_schemas": host_schemas}) if tools else ""
+
+    def check_continuation(self, previous):
+        """Prove the current active catalog is a subset of the last accepted one."""
+        if self.fingerprint == previous.fingerprint:
+            return
+        if self.skipped or previous.skipped:
+            raise AgyError("TOOL_CONTEXT", "工具续轮包含无法比对的工具声明。")
+        if any(previous.to_host.get(wire) != name for wire, name in self.to_host.items()):
+            raise AgyError("TOOL_CONTEXT", "工具续轮新增或重新启用了工具。")
+        if self.fingerprint != previous.fingerprint:
+            tools = [tool for tool in previous.tools if tool["name"] in self.to_host]
+            schemas = {wire: previous.to_host_schema[wire] for wire in self.to_host}
+            if self.fingerprint != self._fingerprint(tools, schemas):
+                raise AgyError("TOOL_CONTEXT", "工具续轮保留的工具定义或参数契约发生变化。")
 
     def skip_summary(self, max_items: int = 16) -> str:
         """生成用于本地告警日志的安全脱敏诊断摘要，不含参数值或完整描述。"""
@@ -849,6 +864,7 @@ class PendingCall:
 class ToolBroker:
     def __init__(self, snapshot: ToolSnapshot, settings: Settings):
         self.snapshot, self.settings = snapshot, settings
+        self.active_snapshot = snapshot
         self.session_id = None
         self.turn_active = False
         self.pending: dict[str, PendingCall] = {}
@@ -987,7 +1003,7 @@ class ToolBroker:
         if not isinstance(request, dict):
             raise AgyError("TOOL_PROTOCOL", "无效工具请求。")
         if request.get("method") == "tools/list":
-            return {"tools": self.snapshot.tools}
+            return {"tools": self.active_snapshot.tools}
         if request.get("method") != "tools/call":
             raise AgyError("TOOL_PROTOCOL", "未知工具请求。")
         if not self.turn_active:
@@ -1023,7 +1039,7 @@ class ToolBroker:
         self.seen.add(identity)
         self.count += 1
         name = params.get("name")
-        if not isinstance(name, str) or name not in self.snapshot.to_host:
+        if not isinstance(name, str) or name not in self.active_snapshot.to_host:
             raise AgyError("TOOL_UNKNOWN", "工具不在当前宿主许可集合。")
         arguments = params.get("arguments", {})
         if not isinstance(arguments, dict):
@@ -1032,16 +1048,24 @@ class ToolBroker:
         raw_arg_bytes = len(json.dumps(arguments, allow_nan=False).encode())
         if raw_arg_bytes > FRAME_LIMIT // 2:
             raise AgyError("TOOL_ARGUMENTS", "工具参数超过预算。")
-        target_schema = self.snapshot.to_host_schema[name]
+        host_name = self.active_snapshot.to_host[name]
+        target_schema = self.active_snapshot.to_host_schema[name]
         if raw_arg_bytes > 16384:
+            prompt_id = getattr(self.client, "prompt_request_id", None)
             await asyncio.to_thread(validate, arguments, target_schema)
+            if not self.turn_active or (
+                getattr(self.client, "prompt_request_id", None) != prompt_id
+            ):
+                raise AgyError("TOOL_STALE", "工具参数校验期间原 ACP prompt 已结束。")
+            if name not in self.active_snapshot.to_host:
+                raise AgyError("TOOL_UNKNOWN", "工具不在当前宿主许可集合。")
         else:
             validate(arguments, target_schema)
         if len(self.pending) >= self.settings.tool_max_concurrent:
             raise AgyError("TOOL_CONCURRENCY", "待处理工具数超过并发预算。")
         call = PendingCall(
             "agy_" + uuid.uuid4().hex,
-            self.snapshot.to_host[name],
+            host_name,
             copy.deepcopy(arguments),
             asyncio.get_running_loop().create_future(),
         )
@@ -1090,6 +1114,13 @@ class ToolBroker:
             for queued in retained:
                 self.ready.put_nowait(queued)
 
+    def narrow(self, snapshot):
+        """Apply a verified subset and answer removed calls still in the queue."""
+        self.active_snapshot = snapshot
+        for call in self.pending.values():
+            if not call.delivered and call.name not in snapshot.to_wire:
+                self.reject(call, "TOOL_UNKNOWN")
+
     def handoff(self, call, client=None):
         if self.delivery_uncertain:
             raise self.delivery_error()
@@ -1104,6 +1135,7 @@ class ToolBroker:
             or self.pending.get(call.id) is not call
             or call.future.done()
             or call.delivered
+            or call.name not in self.active_snapshot.to_wire
         ):
             raise AgyError("TOOL_STALE", "工具交接已失效。")
         call.delivered = True

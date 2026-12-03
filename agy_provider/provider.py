@@ -676,6 +676,8 @@ class AgyProvider(Provider):
                 # The retained prompt owns its original meter until it closes.
                 prior_delivery |= meter is not None and meter.replay_blocked
                 meter = None
+            elif owns_existing_turn and not tools_for_prompt:
+                raise AgyError("TOOL_CONTEXT", "工具续轮的工具权限模式发生变化。")
             # Normalize validates any trusted split first; filtering its stable
             # system cannot promote a previously invalid split into trusted data.
             request.system = filter_host_capabilities(request.system)

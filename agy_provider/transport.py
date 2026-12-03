@@ -495,7 +495,7 @@ class AcpClient:
                     or broker.count >= broker.settings.tool_max_calls):
                 return None
         else:
-            name = broker.snapshot.notification_name(call.get("name"))
+            name = broker.active_snapshot.notification_name(call.get("name"))
             observed = broker.notifications.get(ident)
             if (name is None or not observed or observed[0] != name
                     or observed[1] not in ("pending", "in_progress")
