@@ -74,6 +74,13 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 
 同会话、同模型/档位、人格和工具连续发送两条短文本，核对 `reused`、`history_relation`、`primary_reason`。反复 `history_rewrite` 时检查真实历史编辑、摘要替换和 `_no_save` 临时文本匹配；`no_identity` 先查宿主会话身份。上游缓存率和 ACP 复用率各有独立口径。见[复用机制](architecture.md#会话历史与防重放)。
 
+<a id="tool_context-after-tool"></a>
+## 工具成功后报 TOOL_CONTEXT
+
+如果日志中工具先返回成功，随后出现 `TOOL_CONTEXT`，先看是否有扩展为了限制每轮调用次数，从当前请求移除了该工具。已知示例是 `meme_manager` 的 `search_memes`（[#80](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/80)）。
+
+从 v0.10.3 起，已校验的结果可在同轮工具清单仅收窄、且其余工具定义及上下文一致时继续回填。待交接或随后发起的已移除工具调用不会执行。报错仍可能由身份、模型、权限、人格、上下文或保留工具定义发生变化触发；不要据此放开权限或重放已经执行的工具。若升级后仍出现，保留工具成功和错误先后顺序、宿主/CLI 版本及脱敏诊断报告。
+
 ## 步数耗尽后的收尾
 
 核对告警属于主 runner 还是子 Agent，再检查是否到达宿主强制收尾、`func_tool` 是否已清空、是否还有属于该运行的保留 prompt。受支持的收尾使用闭合文本历史生成，MCP 与原生工具均关闭。只有同运行、活会话且匹配已完成收尾的一个闭合交换可以随后纳入，旧 `TOOL_STALE` 或一般 `TOOL_CONTEXT` 不能靠放行所有空工具集请求解决。见[收尾契约](architecture.md#无工具收尾与超时恢复)。

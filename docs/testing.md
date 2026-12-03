@@ -85,6 +85,12 @@ git diff --check
 
 真实生成、工具和部署仅在授权范围内执行。无生成检查不得发送模型 prompt。使用 [计划状态](plan-status.md) 查既有证据范围。
 
+### v0.10.3 工具续轮验收（#80）
+
+- **离线**：Windows / Python 3.12 全量发现 532 项，499 通过、33 跳过。模拟 CLI 覆盖结果正常续接、已移除工具的排队与后续调用被拒，以及工具新增、重新加入和契约变化被拒。
+- **CI**：[PR #81 回归](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/47123197439) 的 Ubuntu、Windows × Python 3.11、3.12 和 AstrBot 4.29.4 runner 契约检查通过。
+- **真实 CLI 与宿主环境**：2026-12-03，Linux AstrBot 4.29.4 容器、Python 3.12.13、官方 AGY CLI 1.5.23。以 `e53f3d3` 的 Provider 与真实 AstrBot `ToolSet` 做隔离测试：模型调用无副作用的 echo 工具；回填前从同一轮移除该工具；模型在续轮正确返回只存在于工具结果中的校验值。未替换生产插件，未测试 `meme_manager` 与 QQ 端到端流程；撤掉后不能再调用的负向用例由离线测试覆盖。
+
 ## 交付报告
 
 按改动范围写基线/交付 SHA、源码和测试依据、命令/退出码及各环境结果，列出仍未知的事项和回滚路径。文档提交可直接 revert。行为回滚保留宿主配置、登录态及统计文件。

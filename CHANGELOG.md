@@ -1,5 +1,16 @@
 # 变更记录
 
+## 0.10.3（2026-12-03）
+
+### 修复
+
+- 修复 [#80](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/80)：某些 AstrBot 插件（例如 `meme_manager`）执行一次工具后会把它从当前列表移除。现在同轮工具列表仅收窄、其余工具定义和权限上下文均不变时，已完成的结果可以交回模型，不再因这类变化报 `TOOL_CONTEXT`。
+- 已移除的工具不会继续执行，包括待交接的调用；同轮新增、重新加入或更改保留工具的契约仍会被拒绝。原有权限、过期结果和防重放检查继续生效。
+
+### 验证
+
+- [PR #81](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/81) 通过本地回归、GitHub CI 和 Linux AstrBot 容器内的官方 AGY CLI 1.5.23 隔离测试。实机使用无副作用的测试工具验证结果回填和续答，未覆盖 `meme_manager` 或 QQ 端到端链路。
+
 ## 0.10.2（2026-12-02）
 
 ### 修复与改进
