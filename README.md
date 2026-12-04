@@ -3,6 +3,8 @@
 
   <h1>AstrBot Antigravity ACP</h1>
 
+  <p>简体中文 · <a href="README_EN.md">English</a></p>
+
   <p>
     <strong>免反代 · 免 API Key · 官方 CLI 接入</strong><br />
     通过 ACP 协议，让 AstrBot 直接使用 Google Antigravity 中的 Gemini 模型。<br />

@@ -1,3 +1,4 @@
+import {getLanguage, t} from "./i18n.js";
 export const activeLogin = (login) => Boolean(login?.busy);
 export const stages = {
   discovery: "查找 CLI", isolation: "检查隔离目录", authentication: "检查认证",
@@ -127,29 +128,29 @@ export const toolSourceSections = {
 // 契约注册的聊天管理员指令清单
 
 export function formatFaultBrief(code) {
-  if (!code) return "请求异常";
-  return faultLabels[code] || "请求异常";
+  if (!code) return t("请求异常");
+  return t(faultLabels[code]) || t("请求异常");
 }
 
 export function formatQuotaError(error) {
   if (!error || typeof error !== "object") return "";
-  return quotaErrorMessages[error.code] || "额度查询暂不可用，请稍后重试。";
+  return t(quotaErrorMessages[error.code]) || t("额度查询暂不可用，请稍后重试。");
 }
 
 export function formatQuotaWindow(win) {
   if (typeof win !== "string" || !win.trim()) return "";
-  return quotaWindowLabels[win] || win;
+  return t(quotaWindowLabels[win]) || win;
 }
 
 export function globalEffortText(globalEffort = "default") {
   return globalEffort === "default"
-    ? "跟随全局（CLI默认）"
-    : `跟随全局（${effortLabels[globalEffort] || globalEffort}）`;
+    ? t("跟随全局（CLI默认）")
+    : t("跟随全局（{0}）", [t(effortLabels[globalEffort]) || globalEffort]);
 }
 
 export function formatEffortBadge(effort, globalEffort) {
   if (effort === "default") return globalEffortText(globalEffort);
-  return `思考：${effortLabels[effort] || effort}`;
+  return t("思考：{0}", [t(effortLabels[effort]) || effort]);
 }
 
 export const monitorCount = value => Number.isFinite(value) ? value.toLocaleString() : "未知";
@@ -166,7 +167,7 @@ export function monitorTime(value) {
   const date = new Date(value);
   if (!value || !Number.isFinite(date.getTime())) return "未报告";
   try {
-    return date.toLocaleString("zh-CN", {
+    return date.toLocaleString(getLanguage(), {
       year: "numeric", month: "2-digit", day: "2-digit",
       hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
     });
@@ -177,7 +178,7 @@ export function monitorTime(value) {
 
 export function formatLocalShortDateTime(date) {
   try {
-    return date.toLocaleString("zh-CN", {
+    return date.toLocaleString(getLanguage(), {
       month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
     });
   } catch {
@@ -197,11 +198,11 @@ export function monitorShortTime(value) {
 
 export function monitorAgo(value) {
   const timestamp = value ? Date.parse(value) : NaN;
-  if (!Number.isFinite(timestamp)) return "时间未报告";
+  if (!Number.isFinite(timestamp)) return t("时间未报告");
   const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
-  if (seconds < 60) return "刚刚";
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
-  return `${Math.floor(seconds / 3600)} 小时前`;
+  if (seconds < 60) return t("刚刚");
+  if (seconds < 3600) return t("{0} 分钟前", [Math.floor(seconds / 60)]);
+  return t("{0} 小时前", [Math.floor(seconds / 3600)]);
 }
 
 export function formatDuration(ms) {
@@ -242,21 +243,21 @@ export function formatQuotaFraction(fraction) {
 }
 
 export function formatQuotaReset(resetTime, nowMs = Date.now()) {
-  if (resetTime === null) return {text: "重置时间：不适用", applicable: false};
+  if (resetTime === null) return {text: t("重置时间：不适用"), applicable: false};
   const ts = Date.parse(resetTime);
-  if (typeof resetTime !== "string" || !Number.isFinite(ts)) return {text: "重置时间：未知", applicable: false};
-  if (ts <= 86_400_000) return {text: "重置时间：不适用", applicable: false};
+  if (typeof resetTime !== "string" || !Number.isFinite(ts)) return {text: t("重置时间：未知"), applicable: false};
+  if (ts <= 86_400_000) return {text: t("重置时间：不适用"), applicable: false};
   const localStr = formatLocalShortDateTime(new Date(ts));
   const diffMs = ts - nowMs;
-  if (diffMs <= 0) return {text: `已到重置时间（${localStr}）`, applicable: true};
+  if (diffMs <= 0) return {text: t("已到重置时间（{0}）", [localStr]), applicable: true};
   const totalMinutes = Math.max(1, Math.round(diffMs / 60_000));
   const days = Math.floor(totalMinutes / 1440);
   const hours = Math.floor((totalMinutes % 1440) / 60);
   const minutes = totalMinutes % 60;
   let countdown;
-  if (days > 0) countdown = hours > 0 ? `${days} 天 ${hours} 小时后重置` : `${days} 天后重置`;
-  else if (hours > 0) countdown = minutes > 0 ? `${hours} 小时 ${minutes} 分钟后重置` : `${hours} 小时后重置`;
-  else countdown = `${minutes} 分钟后重置`;
+  if (days > 0) countdown = hours > 0 ? t("{0} 天 {1} 小时后重置", [days, hours]) : t("{0} 天后重置", [days]);
+  else if (hours > 0) countdown = minutes > 0 ? t("{0} 小时 {1} 分钟后重置", [hours, minutes]) : t("{0} 小时后重置", [hours]);
+  else countdown = t("{0} 分钟后重置", [minutes]);
   return {text: `${countdown} · ${localStr}`, applicable: true};
 }
 export function panelRouting(config, monitor) {
@@ -296,6 +297,6 @@ export function formatDiagCapabilities(caps) {
   return `MCP(http=${format(mcp?.http)}, sse=${format(mcp?.sse)}) · 模态(img=${format(prompt?.image)}, audio=${format(prompt?.audio)})`;
 }
 export function formatVerifiedChecks(checks) {
-  return [["initialize", "握手"], ["session_new", "新建会话"], ["model_selection", "选模"]]
+  return [["initialize", "握手"], ["session_new", t("新建会话")], ["model_selection", "选模"]]
     .map(([key, label]) => `${label}=${checks?.[key] === true ? "通过" : diagUnknown}`).join(" · ");
 }

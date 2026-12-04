@@ -1,0 +1,36 @@
+name: Bug report (English)
+description: Report a reproducible problem with Antigravity ACP
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before submitting, search existing issues. Do not include API keys, OAuth codes, tokens, personal identifiers, or raw private logs.
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: What happened?
+      description: Describe what you expected, what actually happened, and the smallest steps to reproduce it.
+      placeholder: |
+        1. …
+        2. …
+        Expected …
+        Actual …
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions and platform
+      description: Include the plugin, AstrBot and AGY CLI versions, OS, and whether this runs in Docker.
+      placeholder: "Plugin v…, AstrBot v…, AGY v…, Linux / Docker"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostic report
+      description: In the dashboard, open Environment & sign-in → Advanced diagnostics → Copy redacted diagnostic report. Review it before posting. If the dashboard cannot load, describe the error instead.
+      render: text
+    validations:
+      required: false

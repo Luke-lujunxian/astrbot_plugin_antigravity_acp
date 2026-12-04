@@ -1,3 +1,4 @@
+import {t} from "./i18n.js";
 import {isAuthDeniedError, parseBridgeError} from "./api.js";
 import {activeLogin, diagChoice, diagCount, diagError, diagTimestamp, diagUnknown, diagVersion, formatDiagBool,
   formatLocalShortDateTime, formatQuotaError, formatQuotaFraction, formatQuotaReset,
@@ -115,7 +116,7 @@ export function mountQuota({dom: {$, badge, el}, store, api, setTimeout, clearTi
     const refreshBtn = $("quota-refresh");
 
     refreshBtn.disabled = Boolean(quotaPost) || !canReadQuota();
-    refreshBtn.textContent = quotaLoading ? "查询中…" : "刷新额度";
+    refreshBtn.textContent = quotaLoading ? t("查询中…") : t("刷新额度");
 
     const snap = quotaSnapshot;
     const groups = Array.isArray(snap?.groups) ? snap.groups : [];
@@ -129,26 +130,26 @@ export function mountQuota({dom: {$, badge, el}, store, api, setTimeout, clearTi
 
     card.dataset.stale = String(isStale);
     updatedEl.textContent = fetchedDate
-      ? `更新于 ${formatLocalShortDateTime(fetchedDate)}`
+      ? t("更新于 {0}", [formatLocalShortDateTime(fetchedDate)])
       : "";
 
     // 状态徽标
     if (quotaLoading) {
-      badge("quota-badge", hasGroups ? "更新中" : "查询中", "");
+      badge("quota-badge", hasGroups ? t("更新中") : t("查询中"), "");
     } else if (quotaRequestError) {
-      badge("quota-badge", hasGroups ? "数据过期" : "查询失败", hasGroups ? "warn" : "error");
+      badge("quota-badge", hasGroups ? t("数据过期") : t("查询失败"), hasGroups ? "warn" : "error");
     } else if (isUnsupported) {
-      badge("quota-badge", "暂不支持", "warn");
+      badge("quota-badge", t("暂不支持"), "warn");
     } else if (snapError) {
-      badge("quota-badge", hasGroups ? "数据过期" : "查询失败", hasGroups ? "warn" : "error");
+      badge("quota-badge", hasGroups ? t("数据过期") : t("查询失败"), hasGroups ? "warn" : "error");
     } else if (isUnqueried) {
-      badge("quota-badge", "未查询", "");
+      badge("quota-badge", t("未查询"), "");
     } else if (isStale) {
-      badge("quota-badge", "数据过期", "warn");
+      badge("quota-badge", t("数据过期"), "warn");
     } else if (!statusKnown) {
-      badge("quota-badge", "状态未知");
+      badge("quota-badge", t("状态未知"));
     } else {
-      badge("quota-badge", "已更新", "ready");
+      badge("quota-badge", t("已更新"), "ready");
     }
 
     const errorText = quotaLoading ? "" : quotaRequestError || formatQuotaError(snapError);
@@ -156,11 +157,11 @@ export function mountQuota({dom: {$, badge, el}, store, api, setTimeout, clearTi
     alertEl.textContent = errorText;
     alertEl.hidden = !errorText;
 
-    metaEl.textContent = hasGroups ? "同组模型共享额度" : "";
-    const emptyText = quotaLoading ? "正在查询额度…"
-      : isUnsupported || snapError || quotaRequestError ? "暂无额度数据"
-      : isUnqueried ? "尚未查询账号额度"
-      : statusKnown ? "本次查询未返回可用额度组。" : "额度数据未知";
+    metaEl.textContent = hasGroups ? t("同组模型共享额度") : "";
+    const emptyText = quotaLoading ? t("正在查询额度…")
+      : isUnsupported || snapError || quotaRequestError ? t("暂无额度数据")
+      : isUnqueried ? t("尚未查询账号额度")
+      : statusKnown ? t("本次查询未返回可用额度组。") : t("额度数据未知");
     const nextBodyKey = hasGroups ? snap : emptyText;
     if (nextBodyKey === bodyKey) return true;
     bodyKey = nextBodyKey;
@@ -172,11 +173,11 @@ export function mountQuota({dom: {$, badge, el}, store, api, setTimeout, clearTi
       groups.forEach((group) => {
         const box = el("article", "quota-group");
         const head = el("div", "quota-group-head");
-        head.append(el("h3", "quota-group-title", group.name || "未命名额度池"));
+        head.append(el("h3", "quota-group-title", group.name || t("未命名额度池")));
         const shared = Array.isArray(group.models_shared) ? group.models_shared.filter(Boolean) : [];
         if (shared.length > 3) {
           const drawer = el("details", "quota-models-drawer");
-          drawer.append(el("summary", "small", `适用 ${shared.length} 个模型`));
+          drawer.append(el("summary", "small", t("适用 {0} 个模型", [shared.length])));
           const chips = el("div", "quota-models");
           shared.forEach(modelName => chips.append(el("span", "quota-model-chip", modelName)));
           drawer.append(chips);
@@ -186,14 +187,14 @@ export function mountQuota({dom: {$, badge, el}, store, api, setTimeout, clearTi
           shared.forEach(modelName => chips.append(el("span", "quota-model-chip", modelName)));
           head.append(chips);
         } else {
-          head.append(el("p", "small", "同组模型共享以下额度窗口"));
+          head.append(el("p", "small", t("同组模型共享以下额度窗口")));
         }
         box.append(head);
 
         const bucketsWrap = el("div", "quota-buckets");
         const buckets = Array.isArray(group.buckets) ? group.buckets : [];
         if (!buckets.length) {
-          bucketsWrap.append(el("p", "small", "未返回可用额度窗口"));
+          bucketsWrap.append(el("p", "small", t("未返回可用额度窗口")));
         } else {
           buckets.forEach((bucket) => {
             const item = el("div", "quota-bucket");
@@ -202,8 +203,8 @@ export function mountQuota({dom: {$, badge, el}, store, api, setTimeout, clearTi
 
             const bHead = el("div", "quota-bucket-head");
             const titleWrap = el("div", "quota-bucket-title");
-            const rawBucketName = bucket.name || bucket.id || "额度窗口";
-            titleWrap.append(el("span", "", quotaBucketNameLabels[rawBucketName] || rawBucketName));
+            const rawBucketName = bucket.name || bucket.id || t("额度窗口");
+            titleWrap.append(el("span", "", t(quotaBucketNameLabels[rawBucketName]) || rawBucketName));
             if (winLabel) titleWrap.append(el("span", "badge", winLabel));
             const pctEl = el("span", "quota-pct", frac.text);
             pctEl.dataset.level = frac.level;
@@ -215,12 +216,12 @@ export function mountQuota({dom: {$, badge, el}, store, api, setTimeout, clearTi
               progress.max = 100;
               progress.value = Number(frac.pct.toFixed(1));
               progress.dataset.level = frac.level;
-              progress.setAttribute("aria-label", `${group.name || "额度池"} ${bucket.name || ""} 剩余 ${frac.text}`);
+              progress.setAttribute("aria-label", t("{0} {1} 剩余 {2}", [group.name || t("额度池"), bucket.name || "", frac.text]));
               item.append(progress);
             } else {
               const placeholder = el("div", "quota-progress-unknown");
               placeholder.setAttribute("role", "img");
-              placeholder.setAttribute("aria-label", "剩余额度未知");
+              placeholder.setAttribute("aria-label", t("剩余额度未知"));
               item.append(placeholder);
             }
 
@@ -270,7 +271,7 @@ export function mountQuota({dom: {$, badge, el}, store, api, setTimeout, clearTi
     } catch (error) {
       if (!current() || read.request <= quotaAccepted) return;
       if (error?.message === "quota schema") {
-        quotaRequestError = "额度缓存格式异常，请点击「刷新额度」重试。";
+        quotaRequestError = t("额度缓存格式异常，请点击「刷新额度」重试。");
         renderQuota();
         return;
       }
@@ -279,27 +280,27 @@ export function mountQuota({dom: {$, badge, el}, store, api, setTimeout, clearTi
       const parsed = parseBridgeError(error);
       if (isAuthDeniedError(error)) {
         quotaRequestError = parsed.code === "UNAUTHENTICATED"
-          ? "无权读取账号额度或登录已过期，请重新登录后重试。"
-          : "无权读取账号额度，请使用 AstrBot 管理员账号登录后重试。";
+          ? t("无权读取账号额度或登录已过期，请重新登录后重试。")
+          : t("无权读取账号额度，请使用 AstrBot 管理员账号登录后重试。");
       } else if (parsed.code === "CLOSED") {
-        quotaRequestError = "插件已停用，请确认插件已启用后重试。";
+        quotaRequestError = t("插件已停用，请确认插件已启用后重试。");
       } else if (parsed.code === "QUOTA_UNAVAILABLE") {
-        quotaRequestError = "额度服务暂不可用，请稍后再试。";
+        quotaRequestError = t("额度服务暂不可用，请稍后再试。");
       } else if (parsed.code === "STORAGE_UNAVAILABLE") {
-        quotaRequestError = "本地统计暂不可用，请稍后再试。";
+        quotaRequestError = t("本地统计暂不可用，请稍后再试。");
       } else if (parsed.code === "CSRF_EXPIRED") {
-        quotaRequestError = "页面已过期，请刷新页面后重试。";
+        quotaRequestError = t("页面已过期，请刷新页面后重试。");
         recover(error);
       } else if (parsed.code === "LOGIN_BUSY") {
-        quotaRequestError = "官方登录正在进行中，请等待登录完成后再刷新额度。";
+        quotaRequestError = t("官方登录正在进行中，请等待登录完成后再刷新额度。");
       } else if (parsed.code === "BUSY") {
-        quotaRequestError = "其他操作正在进行中，请稍后再试。";
+        quotaRequestError = t("其他操作正在进行中，请稍后再试。");
       } else if (!parsed.code && parsed.status === 503) {
-        quotaRequestError = "插件当前已停用或服务不可用（503），请确认插件已启用后重试。";
+        quotaRequestError = t("插件当前已停用或服务不可用（503），请确认插件已启用后重试。");
       } else if (!parsed.code && parsed.status === 409) {
-        quotaRequestError = "官方登录正在进行中，请等待登录完成后再刷新额度。";
+        quotaRequestError = t("官方登录正在进行中，请等待登录完成后再刷新额度。");
       } else {
-        quotaRequestError = "暂时无法读取额度缓存，请点击「刷新额度」重试。";
+        quotaRequestError = t("暂时无法读取额度缓存，请点击「刷新额度」重试。");
       }
       renderQuota();
     } finally {
@@ -328,35 +329,35 @@ export function mountQuota({dom: {$, badge, el}, store, api, setTimeout, clearTi
     } catch (error) {
       if (!current() || post.request <= quotaAccepted) return;
       if (error?.message === "quota schema") {
-        quotaRequestError = "额度刷新返回格式异常，请稍后重试。";
+        quotaRequestError = t("额度刷新返回格式异常，请稍后重试。");
         return;
       }
       acceptQuota(null, post.request);
       quotaSnapshot = null;
       const parsed = parseBridgeError(error);
       if (isAuthDeniedError(error)) {
-        quotaRequestError = "无权刷新账号额度或登录已过期，请重新登录后重试。";
+        quotaRequestError = t("无权刷新账号额度或登录已过期，请重新登录后重试。");
       } else if (parsed.code === "CSRF_EXPIRED") {
-        quotaRequestError = "页面已过期，请刷新页面后再试。";
+        quotaRequestError = t("页面已过期，请刷新页面后再试。");
         recover(error);
       } else if (parsed.code === "LOGIN_BUSY") {
-        quotaRequestError = "官方登录正在进行中，请等待登录完成后再刷新额度。";
+        quotaRequestError = t("官方登录正在进行中，请等待登录完成后再刷新额度。");
       } else if (parsed.code === "BUSY") {
-        quotaRequestError = "其他操作正在进行中，请稍后再试。";
+        quotaRequestError = t("其他操作正在进行中，请稍后再试。");
       } else if (parsed.code === "CLOSED") {
-        quotaRequestError = "插件已停用，请启用插件后再刷新额度。";
+        quotaRequestError = t("插件已停用，请启用插件后再刷新额度。");
       } else if (parsed.code === "QUOTA_UNAVAILABLE") {
-        quotaRequestError = "额度服务暂不可用，请稍后再试。";
+        quotaRequestError = t("额度服务暂不可用，请稍后再试。");
       } else if (parsed.code === "STORAGE_UNAVAILABLE") {
-        quotaRequestError = "本地统计暂不可用，请稍后再试。";
+        quotaRequestError = t("本地统计暂不可用，请稍后再试。");
       } else if (parsed.code === "CONFIG" || parsed.code === "UNSUPPORTED") {
-        quotaRequestError = "当前操作不被允许，请刷新页面后重试。";
+        quotaRequestError = t("当前操作不被允许，请刷新页面后重试。");
       } else if (!parsed.code && parsed.status === 409) {
-        quotaRequestError = "官方登录正在进行中，请等待登录完成后再刷新额度。";
+        quotaRequestError = t("官方登录正在进行中，请等待登录完成后再刷新额度。");
       } else if (!parsed.code && parsed.status === 503) {
-        quotaRequestError = "插件当前已停用（503），请启用插件后再刷新额度。";
+        quotaRequestError = t("插件当前已停用（503），请启用插件后再刷新额度。");
       } else {
-        quotaRequestError = "额度刷新请求失败，请稍后重试。";
+        quotaRequestError = t("额度刷新请求失败，请稍后重试。");
       }
     } finally {
       if (quotaPost === post) {

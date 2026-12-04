@@ -1,3 +1,4 @@
+import {getLanguage, t} from "./i18n.js";
 import {formatPanelError} from "./api.js";
 import {effortLabels, formatEffortBadge, globalEffortText, monitorCount, toolsModeLabels} from "./formatters.js";
 
@@ -13,13 +14,13 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
     if (["low", "medium", "high"].includes(configuredEffort) && !validEfforts.includes(configuredEffort)) {
       validEfforts.push(configuredEffort);
     }
-    const effortKey = JSON.stringify([selectedModel, validEfforts, store.setup?.global_effort]);
+    const effortKey = JSON.stringify([getLanguage(), selectedModel, validEfforts, store.setup?.global_effort]);
     const allowed = ["default", ...validEfforts];
     const previous = preferredValue ?? $("effort").value;
     if (effortSignature !== effortKey) {
       $("effort").replaceChildren(
         new Option(globalEffortText(store.setup?.global_effort), "default"),
-        ...validEfforts.map(e => new Option(effortLabels[e] || e, e)),
+        ...validEfforts.map(e => new Option(t(effortLabels[e]) || e, e)),
       );
       effortSignature = effortKey;
     }
@@ -56,7 +57,7 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
     editingProviderId = null;
     fillModelOptions();
     formModalOpen = true;
-    $("modal-form-title").textContent = "添加模型";
+    $("modal-form-title").textContent = t("添加模型");
     $("form-id-row").hidden = true;
     $("use-default-row").hidden = false;
     $("use-default").checked = false;
@@ -78,7 +79,7 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
       tools_mode: row.tools_mode || "inherit",
     };
     formModalOpen = true;
-    $("modal-form-title").textContent = "编辑模型";
+    $("modal-form-title").textContent = t("编辑模型");
     $("form-id-row").hidden = false;
     $("form-id-val").textContent = providerId;
     $("use-default-row").hidden = true;
@@ -130,6 +131,42 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
       && store.setup?.providers?.some(p => p.id === ticket.providerId && p.model === ticket.model && p.enabled === ticket.enabled);
   }
 
+  function renderImpact(impact, {op, model}) {
+    $("impact-title").textContent = op === "delete" ? t("删除 {0}", [model]) : t("停用 {0}", [model]);
+    const refs = impact.references || {};
+    $("impact-kv").replaceChildren(...[
+      [t("全局默认引用"), impact.requires_migration ? t("是") : t("否")],
+      [t("Fallback 引用"), t("{0} 处", [monitorCount(refs.fallback)])],
+      [t("辅助配置引用"), t("{0} 处", [monitorCount(refs.auxiliary)])],
+      [t("已观测会话绑定"), t("{0} 个", [monitorCount(refs.observed_session_overrides)])],
+    ].map(([k, v]) => {
+      const line = el("div", "impact-row");
+      line.append(el("span", "small", k), el("strong", "", v));
+      return line;
+    }));
+    const migWrap = $("impact-mig-wrap");
+    const migSelect = $("impact-mig-select");
+    if (impact.requires_migration) {
+      const previousChoice = migSelect.value;
+      const candidates = Array.isArray(impact.replacement_candidates) ? impact.replacement_candidates : [];
+      migSelect.replaceChildren(
+        ...candidates.map(c => new Option(
+          c.is_acp ? `${c.model} (${t(effortLabels[c.thought_level]) || c.thought_level} · ${c.id})` : `${c.model} (${c.id})`,
+          c.id,
+        )),
+        new Option(t("置空默认（可能触发隐式回退）"), "__NONE__"),
+      );
+      if (previousChoice === "__NONE__" || candidates.some(c => c.id === previousChoice)) migSelect.value = previousChoice;
+      migWrap.hidden = false;
+    } else {
+      migSelect.replaceChildren();
+      migWrap.hidden = true;
+    }
+    const btn = $("impact-confirm");
+    btn.className = `btn ${op === "delete" ? "btn-danger-soft" : "btn-warn-soft"}`;
+    btn.textContent = op === "delete" ? t("确认删除") : t("确认停用");
+  }
+
   async function openImpactModal(providerId, op, trigger) {
     if (!store.isLive() || store.resyncing || document.hidden || !store.setup?.csrf || store.actionPending
       || !["delete", "disable"].includes(op)) return;
@@ -147,57 +184,25 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
       const impact = resp?.impact;
       if (typeof impact?.requires_migration !== "boolean") throw new Error("impact schema");
 
-      $("impact-title").textContent = op === "delete" ? `删除 ${row.model}` : `停用 ${row.model}`;
-      const refs = impact.references || {};
-      $("impact-kv").replaceChildren(...[
-        ["全局默认引用", impact.requires_migration ? "是" : "否"],
-        ["Fallback 引用", `${monitorCount(refs.fallback)} 处`],
-        ["辅助配置引用", `${monitorCount(refs.auxiliary)} 处`],
-        ["已观测会话绑定", `${monitorCount(refs.observed_session_overrides)} 个`],
-      ].map(([k, v]) => {
-        const line = el("div", "impact-row");
-        line.append(el("span", "small", k), el("strong", "", v));
-        return line;
-      }));
-
-      const migWrap = $("impact-mig-wrap");
-      const migSelect = $("impact-mig-select");
-      if (impact.requires_migration) {
-        const candidates = Array.isArray(impact.replacement_candidates) ? impact.replacement_candidates : [];
-        migSelect.replaceChildren(
-          ...candidates.map(c => new Option(
-            c.is_acp ? `${c.model} (${effortLabels[c.thought_level] || c.thought_level} · ${c.id})` : `${c.model} (${c.id})`,
-            c.id,
-          )),
-          new Option("置空默认（可能触发隐式回退）", "__NONE__"),
-        );
-        migWrap.hidden = false;
-      } else {
-        migSelect.replaceChildren();
-        migWrap.hidden = true;
-      }
-
-      const btn = $("impact-confirm");
-      btn.className = `btn ${op === "delete" ? "btn-danger-soft" : "btn-warn-soft"}`;
-      btn.textContent = op === "delete" ? "确认删除" : "确认停用";
+      renderImpact(impact, ticket);
       impactContext = {ticket, impact};
       dialogs.open("modal-impact", "impact-cancel", trigger);
     } catch (error) {
       if (!currentImpact(ticket)) return;
-      showError(formatPanelError(error, "读取影响范围失败。"));
+      showError(formatPanelError(error, t("读取影响范围失败。")));
       recover(error);
     }
   }
 
   function fillModelOptions(retained = null) {
-    const signature = JSON.stringify([cachedModels, retained?.model]);
+    const signature = JSON.stringify([getLanguage(), cachedModels, retained?.model]);
     if (modelSignature !== signature) {
       const previous = $("model").value;
       const options = cachedModels.map(m => new Option(m.name, m.id));
       if (retained?.model && !cachedModels.some(m => m.id === retained.model)) {
-        options.unshift(new Option(`${retained.model}（当前配置，未在缓存目录中）`, retained.model));
+        options.unshift(new Option(t("{0}（当前配置，未在缓存目录中）", [retained.model]), retained.model));
       }
-      $("model").replaceChildren(new Option(options.length ? "请选择模型" : "先完成环境检测", ""), ...options);
+      $("model").replaceChildren(new Option(options.length ? t("请选择模型") : t("先完成环境检测"), ""), ...options);
       const preferred = [previous, store.setup?.report.selected_model, store.setup?.providers?.[0]?.model]
         .find(id => cachedModels.some(m => m.id === id));
       if (preferred) $("model").value = preferred;
@@ -211,7 +216,7 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
     if (cliChanged && formModalOpen) closeFormModal(false);
     if (impactContext && !currentImpact(impactContext.ticket)) {
       closeImpactModal(false);
-      showError("路由或实例状态已变化，请重新查看影响后再确认。");
+      showError(t("路由或实例状态已变化，请重新查看影响后再确认。"));
     }
     if (editingProviderId) {
       const liveRow = data.providers.find(row => row.id === editingProviderId);
@@ -221,7 +226,7 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
         || (liveRow.tools_mode || "inherit") !== editingOrigin.tools_mode;
       if (changed) {
         closeFormModal();
-        showError("实例配置已更新，请重新打开编辑。");
+        showError(t("实例配置已更新，请重新打开编辑。"));
       }
     }
     if (r.error_code === "CLI_CHANGED" || cliChanged) {
@@ -261,19 +266,19 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
     $("open-add-model").disabled = busy || !passed || !models.length;
     syncFormValidation();
 
-    badge("model-badge", models.length ? `${models.length} 个可用` : "等待登录", passed ? "ready" : "");
+    badge("model-badge", models.length ? t("{0} 个可用", [models.length]) : t("等待登录"), passed ? "ready" : "");
     const configured = data.providers;
-    badge("finish-badge", data.result?.applied || data.result?.provider_id ? "已保存" : configured.length ? `${configured.length} 项` : "等待配置", configured.length ? "ready" : "");
+    badge("finish-badge", data.result?.applied || data.result?.provider_id ? t("已保存") : configured.length ? t("{0} 项", [configured.length]) : t("等待配置"), configured.length ? "ready" : "");
     $("finish-hint").textContent = data.result?.default_selected
-      ? "已同步设为全局默认模型。"
-      : data.result?.provider_id && data.action_error ? "实例已保存；全局默认切换未确认，请核对路由。"
-      : data.result?.model_changed ? "已更新底层模型，将在下轮对话重建会话。"
+      ? t("已同步设为全局默认模型。")
+      : data.result?.provider_id && data.action_error ? t("实例已保存；全局默认切换未确认，请核对路由。")
+      : data.result?.model_changed ? t("已更新底层模型，将在下轮对话重建会话。")
       : "";
 
-    const providerKey = JSON.stringify([configured, data.global_effort, busy]);
+    const providerKey = JSON.stringify([getLanguage(), configured, data.global_effort, busy]);
     if (providerSignature !== providerKey) {
       if (!configured.length) {
-        $("configured").replaceChildren(el("p", "small", passed ? "尚未添加模型，点击右上角「添加模型」。" : "请先在「环境与认证」完成登录。"));
+        $("configured").replaceChildren(el("p", "small", passed ? t("尚未添加模型，点击右上角「添加模型」。") : t("请先在「环境与认证」完成登录。")));
       } else {
         $("configured").replaceChildren(...configured.map(row => {
           const wrapper = el("div", "provider");
@@ -281,41 +286,41 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
           const titleGroup = el("div", "provider-title-group");
           titleGroup.append(el("strong", "", row.model || row.id));
           if (row.is_default) {
-            const defBadge = el("span", "badge", "默认");
+            const defBadge = el("span", "badge", t("默认"));
             defBadge.dataset.state = "primary";
             titleGroup.append(defBadge);
           }
-          const statusBadge = el("span", "badge", row.enabled === true ? "已启用" : row.enabled === false ? "已停用" : "状态未知");
+          const statusBadge = el("span", "badge", row.enabled === true ? t("已启用") : row.enabled === false ? t("已停用") : t("状态未知"));
           if (row.enabled) statusBadge.dataset.state = "ready";
           titleGroup.append(statusBadge);
           if (row.config_drifted) {
-            const driftBadge = el("span", "badge", "需同步");
+            const driftBadge = el("span", "badge", t("需同步"));
             driftBadge.dataset.state = "warn";
             titleGroup.append(driftBadge);
           }
 
           const actions = el("div", "provider-actions");
           if (row.config_drifted) {
-            const repairBtn = el("button", "btn btn-warn-soft btn-sm", "修复");
+            const repairBtn = el("button", "btn btn-warn-soft btn-sm", t("修复"));
             repairBtn.type = "button";
             repairBtn.disabled = busy;
             repairBtn.addEventListener("click", () => action("provider-repair", {provider_id: row.id}));
             actions.append(repairBtn);
           }
           if (!row.is_default) {
-            const defBtn = el("button", "btn btn-sm", "设为默认");
+            const defBtn = el("button", "btn btn-sm", t("设为默认"));
             defBtn.type = "button";
             defBtn.disabled = busy || !row.enabled;
             defBtn.addEventListener("click", () => action("provider-default", {provider_id: row.id, confirm: true}));
             actions.append(defBtn);
           }
-          const editBtn = el("button", "btn btn-ghost btn-sm", "编辑");
+          const editBtn = el("button", "btn btn-ghost btn-sm", t("编辑"));
           editBtn.type = "button";
           editBtn.disabled = busy;
           editBtn.addEventListener("click", () => openEditModal(row.id, editBtn));
           actions.append(editBtn);
 
-          const toggleBtn = el("button", "btn btn-ghost btn-sm", row.enabled ? "停用" : "启用");
+          const toggleBtn = el("button", "btn btn-ghost btn-sm", row.enabled ? t("停用") : t("启用"));
           toggleBtn.type = "button";
           toggleBtn.disabled = busy;
           toggleBtn.addEventListener("click", () => {
@@ -324,7 +329,7 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
           });
           actions.append(toggleBtn);
 
-          const delBtn = el("button", "btn btn-danger-soft btn-sm", "删除");
+          const delBtn = el("button", "btn btn-danger-soft btn-sm", t("删除"));
           delBtn.type = "button";
           delBtn.disabled = busy;
           delBtn.addEventListener("click", () => openImpactModal(row.id, "delete", delBtn));
@@ -335,10 +340,10 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
           const meta = el("div", "provider-meta");
           const metaLeft = el("span", "");
           metaLeft.append(
-            `${formatEffortBadge(row.thought_level || "default", data.global_effort)} · ${toolsModeLabels[row.tools_mode] || "跟随总闸"} · `,
+            `${formatEffortBadge(row.thought_level || "default", data.global_effort)} · ${t(toolsModeLabels[row.tools_mode]) || t("跟随总闸")} · `,
             el("code", "", row.id),
           );
-          const copyBtn = el("button", "btn btn-ghost btn-sm", "复制 /agy use");
+          const copyBtn = el("button", "btn btn-ghost btn-sm", t("复制 /agy use"));
           copyBtn.type = "button";
           copyBtn.addEventListener("click", () => copyText(`/agy use ${row.id}`, copyBtn));
           meta.append(metaLeft, copyBtn);
@@ -399,5 +404,11 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
     else action("provider-toggle", {...payload, enabled: false});
   };
 
-  return {renderProviders, invalidateCatalog, closeFormModal, closeImpactModal, openImpactModal, openEditModal};
+  function refreshLocale() {
+    if (impactContext) renderImpact(impactContext.impact, impactContext.ticket);
+    if (!formModalOpen) return;
+    $("modal-form-title").textContent = editingProviderId ? t("\u7f16\u8f91\u6a21\u578b") : t("\u6dfb\u52a0\u6a21\u578b");
+  }
+
+  return {refreshLocale, renderProviders, invalidateCatalog, closeFormModal, closeImpactModal, openImpactModal, openEditModal};
 }

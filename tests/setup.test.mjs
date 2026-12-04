@@ -1,6 +1,8 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync, readdirSync} from "node:fs";
+import {detectLanguage, t, languageKey} from "../views/setup/modules/i18n.js";
+import {zh, en, reportMessages} from "../views/setup/modules/locales.js";
 import {mountSetupPage} from "../views/setup/app.js";
 
 const setupDir = new URL("../views/setup/", import.meta.url);
@@ -149,7 +151,7 @@ async function boot(initial = base(), hooks = {}) {
     hidden: false,
     addEventListener: page.addEventListener.bind(page), removeEventListener: page.removeEventListener.bind(page)},
     Option: class {constructor(name, value) {this.text = name; this.value = value;}},
-    navigator: {clipboard: hooks.clipboard ?? {writeText: async () => {throw new Error("iframe clipboard unavailable");}}},
+    navigator: {language: hooks.language, clipboard: hooks.clipboard ?? {writeText: async () => {throw new Error("iframe clipboard unavailable");}}},
     setTimeout: hooks.setTimeout ?? (() => 1), clearTimeout: hooks.clearTimeout ?? (() => {}),
   };
   for (const el of elements.values()) el.ownerDocument = env.document;
@@ -2935,7 +2937,7 @@ test("模块入口遍历所有原生模块、无循环依赖且全视图禁用 H
   }
   visit(new URL("app.js", setupDir));
   assert.deepEqual(seen, supported);
-  assert.equal(moduleNames.length, 15);
+  assert.ok(moduleNames.includes("locales.js") && moduleNames.includes("i18n.js"));
   assert.doesNotMatch(source, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/);
 });
 
@@ -3356,4 +3358,98 @@ test("收起、切页、隐藏、重载和失权使旧确认及迟到 GET 失效
     assert.ok(!sessionButton(ui, "重建"));
     ui.api.dispose();
   }
+});
+
+test("dashboard language tables cover all marked labels and preserve template slots", () => {
+  assert.deepEqual(Object.keys(zh), Object.keys(en));
+  for (const [, key] of html.matchAll(/data-i18n(?:-aria-label|-title|-placeholder)?="(ui\d+)"/g)) {
+    assert.ok(zh[key] && en[key], key);
+  }
+  assert.equal(detectLanguage("zh-Hant-TW"), "zh-CN");
+  assert.equal(detectLanguage("fr-FR"), "en-US");
+});
+
+test("English renders the setup flow, changes live, and persists without a request", async () => {
+  const store = new Map();
+  const localStorage = {getItem: k => store.get(k), setItem: (k,v) => store.set(k,v)};
+  const status = base();
+  status.report = {...status.report, status: "blocked", error_code: "NOT_INSTALLED"};
+  let ui = await boot(status, {language: "en-GB", localStorage});
+  assert.equal(ui.doc.documentElement.lang, "en-US");
+  assert.equal(ui.get("check-badge").textContent, "CLI not found");
+  assert.equal(ui.get("theme-toggle").textContent, "Theme: Auto");
+  assert.equal(t("untranslated-raw-string"), "untranslated-raw-string");
+  assert.equal(t("constructor"), "constructor");
+  const count = ui.getRequests.length;
+  ui.get("language-select").value = "zh-CN";
+  ui.get("language-select").onchange();
+  assert.equal(ui.getRequests.length, count);
+  assert.equal(ui.requests.length, 0);
+  assert.equal(store.get(languageKey), "zh-CN");
+  assert.equal(ui.get("check-badge").textContent, "\u672a\u627e\u5230 CLI");
+  ui.api.dispose();
+  ui = await boot(status, {language: "en-GB", localStorage});
+  assert.equal(ui.doc.documentElement.lang, "zh-CN");
+});
+
+test("language toggling keeps the current tab and model identifiers", async () => {
+  const data = base();
+  data.report.models = [{id: "gemini-id", name: "\u542f\u7528"}];
+  const ui = await boot(data, {language: "en-US"});
+  ui.api.switchTab("models");
+  ui.get("open-add-model").onclick();
+  assert.equal(ui.get("modal-form-title").textContent, "Add model");
+  ui.get("model").value = "gemini-id";
+  assert.equal(ui.get("model").value, "gemini-id");
+  assert.equal(ui.get("model").children[1].text, "\u542f\u7528");
+  ui.get("language-select").value = "zh-CN";
+  ui.get("language-select").onchange();
+  assert.equal(ui.get("tab-models").hidden, false);
+  assert.equal(ui.get("modal-form").hidden, false);
+  assert.equal(ui.get("model").value, "gemini-id");
+  assert.equal(ui.get("modal-form-title").textContent, "\u6dfb\u52a0\u6a21\u578b");
+});
+
+test("native host locale covers the schema without changing configuration values", () => {
+  const schema = JSON.parse(readFileSync(new URL("../_conf_schema.json", import.meta.url), "utf8"));
+  const locale = JSON.parse(readFileSync(new URL("../.astrbot-plugin/i18n/en-US.json", import.meta.url), "utf8"));
+  assert.deepEqual(Object.keys(locale.config).sort(), Object.keys(schema).sort());
+  for (const [key, fields] of Object.entries(locale.config)) {
+    assert.ok(fields.description, key);
+    if (schema[key].hint) assert.ok(fields.hint, key);
+    assert.ok(Object.keys(fields).every(field => ["description", "hint"].includes(field)), key);
+  }
+  for (const [zhText, enText] of Object.entries(reportMessages)) {
+    const slots = text => [...text.matchAll(/\{(\d+)\}/g)].map(x => x[1]).sort();
+    assert.deepEqual(slots(zhText), slots(enText), enText);
+  }
+});
+
+test("English diagnostics translate headings but keep technical records and redaction", async () => {
+  const data = base();
+  data.providers = [
+    {id: "test-private-provider-01", model: "gemini-3.8-flash-low", enabled: true, tools_mode: "chat"},
+    {id: "test-private-provider-02", model: "test-private-model-alias", enabled: false},
+  ];
+  data.report.status = "blocked";
+  data.report.error_code = "AUTH";
+  data.report.exit_code = 17;
+  const ui = await boot(data, {language: "en-US"});
+  const english = ui.api.buildDiagnosticReport();
+  assert.match(english, /Antigravity ACP redacted diagnostic report/);
+  assert.match(english, /\[Environment check\]/);
+  assert.match(english, /Error code: AUTH .*exit_code=17/);
+  const readCount = ui.getRequests.length;
+  ui.get("language-select").value = "zh-CN";
+  ui.get("language-select").onchange();
+  const chinese = ui.api.buildDiagnosticReport();
+  assert.match(chinese, /\u8131\u654f\u8bca\u65ad\u62a5\u544a/);
+  const records = text => text.split("\n").filter(line => line.includes(" | model="));
+  assert.equal(records(chinese).length, 2);
+  assert.deepEqual(records(english), records(chinese));
+  assert.match(english, /model=gemini-3\.8-flash-low/);
+  assert.doesNotMatch(english, /test-private-/);
+  assert.doesNotMatch(chinese, /test-private-/);
+  assert.equal(ui.getRequests.length, readCount);
+  assert.equal(ui.requests.length, 0);
 });

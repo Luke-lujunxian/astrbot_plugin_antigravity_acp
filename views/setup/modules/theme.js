@@ -1,3 +1,4 @@
+import {t} from "./i18n.js";
 export function mountTheme({window, document, $}) {
   let themeMode = "auto", nextManualTheme = "dark";
   const themeKey = "agy-acp.setup.theme";
@@ -11,7 +12,7 @@ export function mountTheme({window, document, $}) {
     if (themeMode === "light" || themeMode === "dark") {
       nextManualTheme = themeMode === "dark" ? "light" : "dark";
     }
-    const labels = {auto: "主题：自动", light: "主题：浅色", dark: "主题：深色"};
+    const labels = {auto: t("主题：自动"), light: t("主题：浅色"), dark: t("主题：深色")};
     const btn = $("theme-toggle");
     if (btn) btn.textContent = labels[themeMode];
   }
