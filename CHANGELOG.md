@@ -1,5 +1,13 @@
 # 变更记录
 
+## 0.11.0（2026-12-04）
+
+- ACP 面板新增中英文切换，首次跟随浏览器，手动选择后会记住。模型、会话、额度、监控及工具策略页面均提供英文界面。
+- AstrBot 原生插件设置跟随宿主语言；脱敏诊断报告的页面文案跟随面板语言，脱敏规则、技术字段和错误码不变。
+- 新增英文 README 和英文 Bug Report 表单。无需迁移配置，不改变 ACP/MCP 协议或模型路由。
+
+English: The ACP dashboard now supports English and Chinese, with a persistent language selector. This release also adds English AstrBot settings, sanitized diagnostic summaries, documentation, and a bug report form. No configuration migration is required.
+
 ## 0.10.3（2026-12-03）
 
 ### 修复
