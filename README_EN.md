@@ -7,11 +7,10 @@ Connect AstrBot to the official Google Antigravity CLI (`agy`) over ACP. The plu
 [Latest release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/latest) · [Changelog (Chinese)](CHANGELOG.md) · [Troubleshooting (Chinese)](docs/troubleshooting.md)
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/demo-dark.webp" />
-    <img src="docs/assets/demo-light.webp" width="100%" alt="AstrBot Antigravity ACP dashboard demonstration" />
-  </picture>
+  <img src="docs/assets/dashboard-en.png" width="100%" alt="Antigravity ACP dashboard in English, showing the environment and sign-in tab" />
 </p>
+
+<sub>English dashboard preview with sample data.</sub>
 
 ## What it does
 
