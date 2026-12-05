@@ -314,7 +314,6 @@ class Onboarding:
     def __init__(self, context, settings, config=None):
         self.context, self.settings = context, settings
         self.config = config
-        self.quota = QuotaService(settings, logger=logger)
         self.root = plugin_data_root()
         self.csrf = secrets.token_urlsafe(32)
         self.closed = False
@@ -328,6 +327,7 @@ class Onboarding:
         self.auth_epoch = 0
         self.owner_key = secrets.token_bytes(32)
         self.login = LoginFlow(settings, self.root, self._check, self._auth_changed)
+        self.quota = QuotaService(settings, logger=logger, is_login_busy=lambda: self.login.busy)
         self.routes = []
         self.overrides = OverrideObservations()
         self.override_hook = self.overrides.changed
@@ -359,7 +359,7 @@ class Onboarding:
         self.cached_models.clear()
         self.efforts_by_model.clear()
         self.report = {"status": "pending", "stage": "authentication"}
-        self.quota.invalidate()
+        self.quota.invalidate(cancel_task=True)
         try:
             from .provider import active_instances
         except ImportError:
@@ -484,8 +484,12 @@ class Onboarding:
         groups = snap.get("groups")
         return {
             "cli_revision": snap.get("cli_revision"),
+            "env_revision": snap.get("env_revision"),
             "capability": snap.get("capability"),
             "cli_version": snap.get("cli_version"),
+            "query_method": snap.get("query_method"),
+            "auto_refresh_supported": snap.get("auto_refresh_supported"),
+            "retry_mode": snap.get("retry_mode"),
             "fetched_at": fetched_at,
             "stale": snap.get("stale"),
             "groups_count": len(groups) if fetched_at and isinstance(groups, list) else None,

@@ -141,6 +141,12 @@ def quota_text(data, *, now=None):
         header = "AGY 账号额度"
 
     lines = [header]
+    source = {
+        "usage_subcommand": "官方 agy usage",
+        "legacy_slash_usage": "旧版 /usage",
+    }.get(data.get("query_method"))
+    if source:
+        lines.append(f"来源：{source}")
     if data.get("error"):
         lines.append(f"提示：{data['error']['message']}")
     groups = data.get("groups") or []

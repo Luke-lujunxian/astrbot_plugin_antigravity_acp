@@ -952,8 +952,9 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.service.quota.refresh = AsyncMock(side_effect=AssertionError("snapshot must not refresh quota"))
         self.service.quota._sync()
         self.service.quota.data = {
-            "cli_version": "1.5.18",
+            "cli_version": "1.5.25",
             "capability": "supported",
+            "query_method": "usage_subcommand",
             "groups": [{"name": "Gemini", "models_shared": [], "buckets": []}],
             "fetched_at": "2026-12-01T10:00:00+00:00",
         }
@@ -968,8 +969,12 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
             snap["quota_diagnostic"],
             {
                 "cli_revision": self.service.quota.cli_revision,
+                "env_revision": self.service.quota.env_revision,
                 "capability": "supported",
-                "cli_version": "1.5.18",
+                "cli_version": "1.5.25",
+                "query_method": "usage_subcommand",
+                "auto_refresh_supported": True,
+                "retry_mode": "cooldown",
                 "fetched_at": "2026-12-01T10:00:00+00:00",
                 "stale": True,
                 "groups_count": 1,
@@ -1065,6 +1070,11 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         spawn.assert_not_called()
         self.assertEqual(quota.key, changed)
         self.assertEqual(diagnostic["capability"], "unknown")
+        self.assertEqual(diagnostic["query_method"], "unknown")
+        self.assertFalse(diagnostic["auto_refresh_supported"])
+        self.assertEqual(diagnostic["retry_mode"], "none")
+        self.assertNotIn("login_env", diagnostic)
+        self.assertGreater(diagnostic["env_revision"], 0)
         self.assertIsNone(diagnostic["fetched_at"])
         self.assertIsNone(diagnostic["groups_count"])
         self.assertIsNone(diagnostic["error_code"])

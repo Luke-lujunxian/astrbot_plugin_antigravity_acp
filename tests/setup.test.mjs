@@ -3453,3 +3453,618 @@ test("English diagnostics translate headings but keep technical records and reda
   assert.equal(ui.getRequests.length, readCount);
   assert.equal(ui.requests.length, 0);
 });
+
+test("official agy usage enables persistent auto-refresh, syncs across tabs, pauses when hidden, and deduplicates cache", async () => {
+  const store = new Map();
+  const localStorage = {getItem: k => store.get(k), setItem: (k, v) => store.set(k, v)};
+  const timer = timersFixture();
+  const freshNow = () => new Date(Date.now() - 5_000).toISOString();
+  const officialQuota = (name = "官方模型", overrides = {}) => ({
+    schema_version: 1, source: "official_cli", login_env: "env-a", cli_revision: 1,
+    cli_version: "1.5.25", capability: "supported", query_method: "usage_subcommand",
+    auto_refresh_supported: true, cache_ttl_seconds: 60, retry_mode: "none",
+    retry_after_seconds: null, consecutive_failures: 0,
+    fetched_at: freshNow(), stale: false, error: null,
+    groups: [{
+      name,
+      models_shared: ["Gemini 4"],
+      buckets: [{id: "w", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.85, reset_time: null}],
+    }],
+    ...overrides,
+  });
+
+  let currentQuota = officialQuota("第一轮");
+  let postCount = 0;
+  const ui = await boot(base(), {
+    localStorage,
+    ...timer,
+    apiGet: async ep => ep === "monitor/quota" ? currentQuota : ep.startsWith("monitor/daily/") ? dailySample(90, "m") : base(),
+    apiPost: async ep => {
+      if (ep === "setup/quota-refresh") {
+        postCount++;
+        currentQuota = officialQuota("刷新后");
+        return currentQuota;
+      }
+      return base();
+    },
+  });
+  await flushRequests();
+
+  assert.equal(ui.get("quota-source-tag").hidden, false);
+  assert.equal(ui.get("quota-source-tag").textContent, "官方 agy usage");
+  assert.equal(ui.get("quota-auto-switch").checked, true);
+  assert.equal(ui.get("quota-auto-switch").disabled, false);
+  assert.equal(ui.get("quota-interval-60").getAttribute("aria-pressed"), "true");
+  assert.match(ui.get("quota-refresh-status").textContent, /每 60 秒/);
+  assert.equal(postCount, 0);
+
+  // 切换刷新间隔至 120s 与 300s 并持久化，再通过 storage 事件同步另一标签页更改
+  ui.get("quota-interval-120").onclick();
+  assert.equal(store.get("agy-acp.quota.auto_interval"), "120");
+  assert.equal(ui.get("quota-interval-120").getAttribute("aria-pressed"), "true");
+  assert.match(ui.get("quota-refresh-status").textContent, /每 120 秒/);
+
+  store.set("agy-acp.quota.auto_interval", "300");
+  ui.host.dispatch("storage", {key: "agy-acp.quota.auto_interval"});
+  assert.equal(ui.get("quota-interval-300").getAttribute("aria-pressed"), "true");
+  assert.match(ui.get("quota-refresh-status").textContent, /每 300 秒/);
+
+  // 切回 60s；自动轮询先读 monitor/quota，若其他标签页刚刷新过则直接复用缓存且 0 POST
+  ui.get("quota-interval-60").onclick();
+  currentQuota = officialQuota("其他标签已刷新", {fetched_at: new Date().toISOString()});
+  const readsBeforeTick = quotaReads(ui);
+  const autoEntry = [...timer.timers].find(([, t]) => t.delay > 10_000 && t.delay <= 60_000);
+  assert.ok(autoEntry, "Expected active auto-refresh timer");
+  timer.timers.delete(autoEntry[0]);
+  autoEntry[1].callback();
+  await flushRequests();
+  assert.equal(quotaReads(ui), readsBeforeTick + 1);
+  assert.equal(postCount, 0);
+  assert.ok(quotaHasGroup(ui, "其他标签已刷新"));
+
+  // 当缓存已陈旧时，自动轮询发起 force=false 查询
+  currentQuota = officialQuota("陈旧缓存", {stale: true, fetched_at: new Date(Date.now() - 120_000).toISOString()});
+  const nextAuto = [...timer.timers].find(([, t]) => t.delay > 10_000 && t.delay <= 60_000);
+  assert.ok(nextAuto);
+  timer.timers.delete(nextAuto[0]);
+  nextAuto[1].callback();
+  await flushRequests();
+  assert.equal(postCount, 1);
+  assert.ok(quotaHasGroup(ui, "刷新后"));
+
+  // 关闭自动刷新开关持久化并清空自动定时器；隐藏页面/切走 Tab 清空定时器
+  ui.get("quota-auto-switch").checked = false;
+  ui.get("quota-auto-switch").onchange();
+  assert.equal(store.get("agy-acp.quota.auto_refresh"), "false");
+  assert.equal(ui.get("quota-interval-60").disabled, true);
+  assert.match(ui.get("quota-refresh-status").textContent, /自动刷新已关闭/);
+
+  ui.get("quota-auto-switch").checked = true;
+  ui.get("quota-auto-switch").onchange();
+  await flushRequests();
+  ui.doc.hidden = true;
+  ui.handlers.visibilitychange();
+  assert.equal(timer.timers.size, 0);
+
+  // 销毁页面移除 storage 监听并清空所有定时器
+  ui.api.dispose();
+  assert.equal(ui.host.listenerCount("storage"), 0);
+  assert.equal(timer.timers.size, 0);
+});
+
+test("legacy CLI disables auto-refresh, reset boundary fires once without looping, and transient failures keep same-env cache", async () => {
+  const timer = timersFixture();
+  const fetchedMs = Date.now() - 5_000;
+  const resetFuture = new Date(Date.now() + 20_000).toISOString();
+  const baseQuota = (overrides = {}) => ({
+    schema_version: 1, source: "official_cli", login_env: "env-a", cli_revision: 1,
+    cli_version: "1.5.21", capability: "supported", query_method: "legacy_slash_usage",
+    auto_refresh_supported: false, cache_ttl_seconds: 60, retry_mode: "none",
+    retry_after_seconds: null, consecutive_failures: 0,
+    fetched_at: new Date(fetchedMs).toISOString(), stale: false, error: null,
+    groups: [{
+      name: "旧版组",
+      models_shared: ["M1", "M2", "M3", "M4"],
+      buckets: [{id: "b1", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: null, reset_time: "not-a-date"}],
+    }],
+    ...overrides,
+  });
+
+  let snap = baseQuota();
+  let postError = null;
+  let postCalls = 0;
+  let postResponse = null;
+  const ui = await boot(base(), {
+    ...timer,
+    apiGet: async ep => ep === "monitor/quota" ? snap : ep.startsWith("monitor/daily/") ? dailySample(90, "m") : base(),
+    apiPost: async ep => {
+      if (ep === "setup/quota-refresh") {
+        postCalls++;
+        if (postError) throw postError;
+        if (postResponse) snap = postResponse;
+        return snap;
+      }
+      return base();
+    },
+  });
+  await flushRequests();
+
+  // 旧版 CLI 显示来源标签并禁用自动刷新，且未知额度绝不显示 0%
+  assert.equal(ui.get("quota-source-tag").textContent, "旧版 /usage");
+  assert.equal(ui.get("quota-auto-switch").disabled, true);
+  assert.equal(ui.get("quota-interval-60").disabled, true);
+  assert.match(ui.get("quota-refresh-status").textContent, /旧版 \/usage 手动查询/);
+  const bodyTexts = collectNodes(ui.get("quota-body")).map(n => n.textContent).filter(Boolean);
+  assert.ok(bodyTexts.includes("未知"));
+  assert.ok(!bodyTexts.includes("0%"));
+  assert.ok(bodyTexts.includes("重置时间：未知"));
+
+  // 英文切换：未知 -> Unknown、来源标签与诊断报告同步翻译
+  ui.get("language-select").value = "en-US";
+  ui.get("language-select").onchange();
+  assert.equal(ui.get("quota-source-tag").textContent, "Legacy /usage");
+  const enBodyTexts = collectNodes(ui.get("quota-body")).map(n => n.textContent).filter(Boolean);
+  assert.ok(enBodyTexts.includes("Unknown"));
+  assert.match(ui.api.buildDiagnosticReport(), /Query method: legacy_slash_usage · Auto-refresh supported=否/);
+  ui.get("language-select").value = "zh-CN";
+  ui.get("language-select").onchange();
+
+  // 升级至支持自动刷新的版本，并保持刷新中不替换卡片 DOM
+  snap = baseQuota({
+    cli_version: "1.5.25", query_method: "usage_subcommand", auto_refresh_supported: true,
+    groups: [{
+      name: "新版组",
+      models_shared: ["Gemini 4"],
+      buckets: [{id: "b1", name: "5h", window: "5h", remaining_fraction: 0.75, reset_time: resetFuture}],
+    }],
+  });
+  ui.api.renderQuota(snap);
+  const gridBefore = ui.get("quota-body").children[0];
+  const resetTimerEntry = [...timer.timers].find(([, t]) => t.delay >= 18_000 && t.delay <= 25_000);
+  assert.ok(resetTimerEntry, "Expected one-shot reset trigger timer");
+
+  // 触发重置定时器（服务端缓存为旧的 stale/到期快照 -> 触发一次 POST；即使 POST 返回仍含过期 reset_time <= fetched_at，也绝不循环）
+  const expiredReset = new Date(Date.now() - 1_000).toISOString();
+  snap = baseQuota({
+    cli_version: "1.5.25", query_method: "usage_subcommand", auto_refresh_supported: true,
+    stale: true,
+    groups: [{
+      name: "新版组",
+      models_shared: ["Gemini 4"],
+      buckets: [{id: "b1", name: "5h", window: "5h", remaining_fraction: 0.75, reset_time: resetFuture}],
+    }],
+  });
+  postResponse = baseQuota({
+    cli_version: "1.5.25", query_method: "usage_subcommand", auto_refresh_supported: true,
+    fetched_at: new Date().toISOString(),
+    groups: [{
+      name: "新版组",
+      models_shared: ["Gemini 4"],
+      buckets: [{id: "b1", name: "5h", window: "5h", remaining_fraction: 0.75, reset_time: expiredReset}],
+    }],
+  });
+  timer.timers.delete(resetTimerEntry[0]);
+  resetTimerEntry[1].callback();
+  await flushRequests();
+  assert.equal(postCalls, 1);
+  assert.ok(![...timer.timers.values()].some(t => t.delay >= 2000 && t.delay < 5_000), "Expired reset_time must not loop");
+
+  // 刷新进行中及返回相同 groups 时不重建 .quota-groups DOM（零闪烁）
+  const pendingDefer = deferred();
+  const prevApiPost = ui.bridge.apiPost;
+  ui.bridge.apiPost = async ep => ep === "setup/quota-refresh" ? pendingDefer.promise : base();
+  const gridStable = ui.get("quota-body").children[0];
+  const inflight = ui.api.refreshQuotaManual();
+  assert.equal(ui.get("quota-badge").textContent, "更新中");
+  assert.equal(ui.get("quota-body").children[0], gridStable);
+  pendingDefer.resolve(postResponse);
+  await inflight;
+  assert.equal(ui.get("quota-body").children[0], gridStable);
+  ui.bridge.apiPost = prevApiPost;
+
+  // 暂态 HTTP 失败保留同一环境下的最后有效数据并标记数据过期
+  postError = new Error("[AGY:QUOTA_UNAVAILABLE] 额度服务暂不可用");
+  await ui.api.refreshQuotaManual();
+  assert.equal(ui.get("quota-badge").textContent, "数据过期");
+  assert.equal(ui.get("quota-card").dataset.stale, "true");
+  assert.ok(quotaHasGroup(ui, "新版组"));
+  assert.match(ui.get("quota-meta").textContent, /保留上次有效额度/);
+
+  // AUTH 未登录时显示「未登录」、清空旧数据并停止自动刷新定时器
+  postError = null;
+  ui.api.renderQuota({
+    schema_version: 1, source: "official_cli", login_env: "env-a", cli_revision: 1,
+    cli_version: "1.5.25", capability: "supported", query_method: "usage_subcommand",
+    auto_refresh_supported: true, retry_mode: "manual", retry_after_seconds: null,
+    fetched_at: null, stale: true, groups: [], error: {code: "AUTH", message: "auth"},
+  });
+  assert.equal(ui.get("quota-badge").textContent, "未登录");
+  assert.ok(!quotaHasGroup(ui, "新版组"));
+  assert.match(ui.get("quota-refresh-status").textContent, /手动点击/);
+  assert.ok(![...timer.timers.values()].some(t => t.delay >= 60_000));
+  ui.api.dispose();
+  assert.equal(timer.timers.size, 0);
+});
+
+test("account login_env switch invalidates old cache, late responses are dropped, and transient errors back off", async () => {
+  const timer = timersFixture();
+  const makeSnap = (env, name, overrides = {}) => ({
+    schema_version: 1, source: "official_cli", login_env: env, cli_revision: 1, env_revision: 1,
+    cli_version: "1.5.25", capability: "supported", query_method: "usage_subcommand",
+    auto_refresh_supported: true, cache_ttl_seconds: 60, retry_mode: "none",
+    retry_after_seconds: null, consecutive_failures: 0,
+    fetched_at: new Date().toISOString(), stale: false, error: null,
+    groups: [{name, models_shared: ["Gemini 4"], buckets: [{id: "b", name: "5h", window: "5h", remaining_fraction: 0.9, reset_time: null}]}],
+    ...overrides,
+  });
+
+  let status = {
+    ...base(),
+    quota_diagnostic: {
+      cli_revision: 1, env_revision: 1, capability: "supported", cli_version: "1.5.25",
+      query_method: "usage_subcommand", auto_refresh_supported: true, retry_mode: "none",
+      fetched_at: new Date().toISOString(), stale: false, groups_count: 1, error_code: null,
+    },
+  };
+  const ui = await boot(status, {
+    ...timer,
+    apiGet: async ep => ep === "monitor/quota" ? makeSnap("env-a", "账号A额度") : ep.startsWith("monitor/daily/") ? dailySample(90, "m") : status,
+    apiPost: async ep => {
+      if (ep === "setup/quota-refresh") throw new Error("[AGY:QUOTA_UNAVAILABLE] 暂不可用");
+      return status;
+    },
+  });
+  await flushRequests();
+  assert.ok(quotaHasGroup(ui, "账号A额度"));
+
+  // 连续 2 次暂态 HTTP 失败保留同环境旧数据并触发指数退避（60s -> 120s）
+  await ui.api.refreshQuotaManual();
+  assert.ok(quotaHasGroup(ui, "账号A额度"));
+  assert.match(ui.get("quota-refresh-status").textContent, /约 60 秒后自动重试/);
+  await ui.api.refreshQuotaManual();
+  assert.match(ui.get("quota-refresh-status").textContent, /约 120 秒后自动重试/);
+
+  // 切走监控页暂停定时器，切回监控页恢复
+  ui.get("tab-btn-setup").onclick();
+  assert.ok(![...timer.timers.values()].some(t => t.delay >= 60_000));
+  ui.get("tab-btn-monitor").onclick();
+  await flushRequests();
+
+  // env_revision 递增后立即作废旧账号A缓存，并拒绝迟到旧账号A响应
+  const lateDefer = deferred();
+  ui.bridge.apiPost = async ep => ep === "setup/quota-refresh" ? lateDefer.promise : status;
+  const inflightOld = ui.api.refreshQuotaManual();
+  status = {
+    ...status,
+    quota_diagnostic: {...status.quota_diagnostic, env_revision: 2, fetched_at: null, groups_count: null},
+  };
+  await ui.api.poll();
+  assert.ok(!quotaHasGroup(ui, "账号A额度"));
+  lateDefer.resolve(makeSnap("env-a", "迟到账号A", {env_revision: 1}));
+  await inflightOld;
+  assert.ok(!quotaHasGroup(ui, "迟到账号A"));
+
+  // 同环境/同 CLI 下其他标签页或命令刷新使 quota_diagnostic.fetched_at 变化时，不清空卡片到「未查询」，改为只读 GET 同步
+  let syncedSnap = makeSnap("env-b", "账号B初版", {env_revision: 2});
+  ui.bridge.apiGet = async ep => ep === "monitor/quota" ? syncedSnap : ep.startsWith("monitor/daily/") ? dailySample(90, "m") : status;
+  ui.api.renderQuota(syncedSnap);
+  assert.ok(quotaHasGroup(ui, "账号B初版"));
+  syncedSnap = makeSnap("env-b", "账号B后台更新", {env_revision: 2, fetched_at: new Date(Date.now() + 5_000).toISOString()});
+  status = {
+    ...status,
+    quota_diagnostic: {...status.quota_diagnostic, env_revision: 2, fetched_at: syncedSnap.fetched_at, groups_count: 1},
+  };
+  await ui.api.poll();
+  await flushRequests();
+  assert.ok(quotaHasGroup(ui, "账号B后台更新"));
+  ui.api.dispose();
+});
+
+test("review fixes: status polls do not bypass interval/off/legacy, preserve cooldown deadlines, block stale revisions, survive blocked localStorage, keep open drawers, and reject out-of-range fractions", async () => {
+  const timer = timersFixture();
+  const baseMs = Date.now();
+  const makeOfficial = (overrides = {}) => ({
+    schema_version: 1, source: "official_cli", login_env: "env-a", cli_revision: 1, env_revision: 1,
+    cli_version: "1.5.25", capability: "supported", query_method: "usage_subcommand",
+    auto_refresh_supported: true, cache_ttl_seconds: 60, retry_mode: "none",
+    retry_after_seconds: null, consecutive_failures: 0,
+    fetched_at: new Date(baseMs).toISOString(), stale: false, error: null,
+    groups: [{
+      name: "Gemini 组",
+      models_shared: ["M1", "M2", "M3", "M4"],
+      buckets: [
+        {id: "w", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.5, reset_time: null},
+        {id: "neg", name: "Daily Limit Remaining", window: "daily", remaining_fraction: -0.1, reset_time: null},
+        {id: "over", name: "Monthly Limit Remaining", window: "monthly", remaining_fraction: 1.1, reset_time: null},
+      ],
+    }],
+    ...overrides,
+  });
+
+  // P2-2: window.localStorage getter 抛 SecurityError 时仍能挂载运行
+  let currentStatus = {
+    ...base(),
+    quota_diagnostic: {
+      cli_revision: 1, env_revision: 1, capability: "supported", cli_version: "1.5.25",
+      query_method: "usage_subcommand", auto_refresh_supported: true, retry_mode: "none",
+      fetched_at: new Date(baseMs).toISOString(), stale: false, groups_count: 1, error_code: null,
+    },
+  };
+  let currentQuota = makeOfficial();
+  let postCount = 0;
+
+  const elements = new Map([...html.matchAll(/<([\w-]+)([^>]*)\bid="([^"]+)"([^>]*)>/g)]
+    .map(([, tag, pre, id, post]) => {
+      const el = new Element(tag);
+      if (/\bhidden\b/.test(`${pre} ${post}`)) el.hidden = true;
+      return [id, el];
+    }));
+  const page = new Element();
+  const host = new Element();
+  const bridge = {
+    ready: async () => ({}),
+    apiGet: async ep => ep === "monitor/quota" ? currentQuota : ep.startsWith("monitor/daily/") ? dailySample(90, "m") : currentStatus,
+    apiPost: async ep => {
+      if (ep === "setup/quota-refresh") postCount++;
+      return currentQuota;
+    },
+  };
+  const blockedWin = {
+    AstrBotPluginView: bridge,
+    addEventListener: host.addEventListener.bind(host),
+    removeEventListener: host.removeEventListener.bind(host),
+    get localStorage() { throw new Error("SecurityError: blocked"); },
+  };
+  const doc = {
+    body: new Element("body"), execCommand: () => false, documentElement: new Element("html"),
+    getElementById: id => elements.get(id),
+    createElement: tag => Object.assign(new Element(tag), {ownerDocument: doc}),
+    createElementNS: (_ns, tag) => Object.assign(new Element(tag), {ownerDocument: doc}),
+    createTextNode: text => ({tag: "#text", textContent: String(text), children: [], attributes: {}}),
+    hidden: false, addEventListener: page.addEventListener.bind(page), removeEventListener: page.removeEventListener.bind(page),
+  };
+  for (const el of elements.values()) el.ownerDocument = doc;
+  const api = await mountSetupPage({
+    window: blockedWin, document: doc, navigator: {language: "zh-CN"},
+    Option: class {constructor(n, v) {this.text = n; this.value = v;}},
+    setTimeout: timer.setTimeout.bind(timer), clearTimeout: timer.clearTimeout.bind(timer),
+  });
+  await flushRequests();
+
+  // P2-7: -0.1 和 1.1 越界数值渲染为「未知」，绝不显示 0% 或 100%
+  const bodyTexts = collectNodes(elements.get("quota-body")).map(n => n.textContent).filter(Boolean);
+  assert.ok(bodyTexts.includes("50%"));
+  assert.equal(bodyTexts.filter(txt => txt === "未知").length, 2);
+  assert.ok(!bodyTexts.includes("0%"));
+  assert.ok(!bodyTexts.includes("100%"));
+
+  // P2-5: 展开抽屉并聚焦摘要，在剩余额度由 50% 更新为 40% 后仍保持展开和焦点
+  const drawer = collectNodes(elements.get("quota-body")).find(n => n.tag === "details");
+  drawer.open = true;
+  drawer.children[0].focus();
+  api.renderQuota(makeOfficial({
+    groups: [{
+      name: "Gemini 组", models_shared: ["M1", "M2", "M3", "M4"],
+      buckets: [{id: "w", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.4, reset_time: null}],
+    }],
+  }));
+  const updatedDrawer = collectNodes(elements.get("quota-body")).find(n => n.tag === "details");
+  assert.equal(updatedDrawer.open, true);
+  assert.equal(doc.activeElement, updatedDrawer.children[0]);
+
+  // P1-2: 关闭自动刷新或使用 300s 间隔时，setup/status 返回 stale=true 绝不触发 POST
+  elements.get("quota-interval-300").onclick();
+  currentStatus = {
+    ...currentStatus,
+    quota_diagnostic: {...currentStatus.quota_diagnostic, stale: true},
+  };
+  await api.poll();
+  await flushRequests();
+  assert.equal(postCount, 0);
+  assert.equal(elements.get("quota-badge").textContent, "数据过期");
+
+  elements.get("quota-auto-switch").checked = false;
+  elements.get("quota-auto-switch").onchange();
+  await api.poll();
+  await flushRequests();
+  assert.equal(postCount, 0);
+
+  // P1-3: 重新启用 60s 自动刷新且处于冷却期时，连续 5s poll() 不得重置/推迟 autoRefreshTimer
+  elements.get("quota-interval-60").onclick();
+  elements.get("quota-auto-switch").checked = true;
+  elements.get("quota-auto-switch").onchange();
+  await flushRequests();
+  const postCountAfterEnable = postCount;
+  currentQuota = makeOfficial({
+    retry_mode: "cooldown", retry_after_seconds: 60, stale: true, error: {code: "TIMEOUT", message: "t"},
+  });
+  currentStatus = {
+    ...currentStatus,
+    quota_diagnostic: {
+      ...currentStatus.quota_diagnostic,
+      stale: true, retry_mode: "cooldown", error_code: "TIMEOUT",
+    },
+  };
+  api.renderQuota(currentQuota);
+  const cooldownEntry = [...timer.timers].find(([, t]) => t.delay >= 55_000);
+  assert.ok(cooldownEntry, "Expected cooldown autoRefreshTimer");
+  await api.poll();
+  await api.poll();
+  await flushRequests();
+  assert.ok(timer.timers.has(cooldownEntry[0]), "5s status polls must preserve existing cooldown timer");
+
+  // P2-1: 较低 env_revision 的迟到 setup/status 不得清掉已接受的较高 env_revision 额度
+  api.renderQuota(makeOfficial({env_revision: 3, groups: [{name: "最新环境组", buckets: []}]}));
+  api.render({
+    ...currentStatus,
+    quota_diagnostic: {...currentStatus.quota_diagnostic, env_revision: 2, fetched_at: null, groups_count: null},
+  }, 1);
+  assert.ok(collectNodes(elements.get("quota-body")).some(n => n.textContent === "最新环境组"));
+  assert.equal(postCount, postCountAfterEnable);
+
+  api.dispose();
+});
+
+test("quota auto refresh retries once when the server cooldown reaches zero", async (t) => {
+  const timer = timersFixture();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const failed = {
+    schema_version: 1, source: "official_cli", login_env: "env-a", cli_revision: 1, env_revision: 1,
+    cli_version: "1.5.25", capability: "supported", query_method: "usage_subcommand",
+    auto_refresh_supported: true, cache_ttl_seconds: 60, fetched_at: null, groups: [], stale: true,
+    retry_mode: "cooldown", retry_after_seconds: 60, consecutive_failures: 1,
+    error: {code: "TIMEOUT", message: "timed out"},
+  };
+  const status = base();
+  let quota = failed;
+  const ui = await boot(status, {
+    ...timer,
+    apiGet: async endpoint => endpoint === "monitor/quota" ? quota : status,
+    apiPost: async () => ({
+      ...failed, fetched_at: new Date(now).toISOString(), stale: false, retry_mode: "none",
+      error: null, retry_after_seconds: null, consecutive_failures: 0,
+    }),
+  });
+  t.after(() => ui.api.dispose());
+  await flushRequests();
+  const posts = () => ui.requests.filter(({endpoint}) => endpoint === "setup/quota-refresh");
+  assert.equal(posts().length, 0);
+  const tick = [...timer.timers].find(([, task]) => task.delay === 60_000);
+  assert.ok(tick, "Server cooldown schedules a quota check");
+  const [id, {delay, callback}] = tick;
+  now += delay;
+  quota = {...failed, retry_after_seconds: 0};
+  timer.timers.delete(id);
+  callback();
+  await flushRequests();
+  assert.deepEqual(posts(), [{endpoint: "setup/quota-refresh", body: {csrf: status.csrf, force: false}}]);
+});
+
+test("delta review fixes: clock skew avoids 1s loop, POST backoff survives GET cache, mid-GET 300s switch skips POST, late login.busy keeps quota, and account switch resets drawer", async (t) => {
+  const timer = timersFixture();
+  let fakeNow = Date.now();
+  t.mock.method(Date, "now", () => fakeNow);
+  const baseMs = fakeNow;
+  const makeSnap = (overrides = {}) => ({
+    schema_version: 1, source: "official_cli", login_env: "env-a", cli_revision: 1, env_revision: 1,
+    cli_version: "1.5.25", capability: "supported", query_method: "usage_subcommand",
+    auto_refresh_supported: true, cache_ttl_seconds: 60, retry_mode: "none",
+    retry_after_seconds: null, consecutive_failures: 0,
+    fetched_at: new Date(baseMs - 600_000).toISOString(), stale: false, error: null,
+    groups: [{
+      name: "共享同名池", models_shared: ["M1", "M2", "M3", "M4"],
+      buckets: [{id: "w", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.7, reset_time: null}],
+    }],
+    ...overrides,
+  });
+
+  // 1. 浏览器时钟比服务端快 10 分钟且选择 300s：确认只做一次刷新并按 300s 调度，绝不每秒发 POST
+  let currentQuota = makeSnap();
+  let currentStatus = {
+    ...base(),
+    quota_diagnostic: {
+      cli_revision: 1, env_revision: 1, capability: "supported", cli_version: "1.5.25",
+      query_method: "usage_subcommand", auto_refresh_supported: true, retry_mode: "none",
+      fetched_at: currentQuota.fetched_at, stale: false, groups_count: 1, error_code: null,
+    },
+  };
+  let postError = null;
+  let postCount = 0;
+  let getDelay = null;
+  const store = new Map([
+    ["agy-acp.quota.auto_refresh", "true"],
+    ["agy-acp.quota.auto_interval", "300"],
+  ]);
+  const ui = await boot(currentStatus, {
+    localStorage: {getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v)},
+    ...timer,
+    apiGet: async ep => {
+      if (ep === "monitor/quota") {
+        if (getDelay) await getDelay.promise;
+        return currentQuota;
+      }
+      if (ep.startsWith("monitor/daily/")) return dailySample(90, "m");
+      return currentStatus;
+    },
+    apiPost: async ep => {
+      if (ep === "setup/quota-refresh") {
+        postCount++;
+        if (postError) throw postError;
+        return currentQuota;
+      }
+      return currentStatus;
+    },
+  });
+  await flushRequests();
+
+  const firstTick = [...timer.timers].find(([, t]) => t.delay >= 1000 && t.delay < 5000);
+  assert.ok(firstTick, "Clock skew ahead initially triggers one check tick");
+  fakeNow += firstTick[1].delay;
+  timer.timers.delete(firstTick[0]);
+  firstTick[1].callback();
+  await flushRequests();
+  assert.equal(postCount, 1);
+  // 即使服务端后续将 stale 翻转为 true，也不应出现 1s 周期循环，应保持 ~300s 定时器
+  assert.ok(![...timer.timers.values()].some(t => t.delay < 5000), "Must schedule ~300s after fresh POST instead of 1s loop");
+  const skewTimer = [...timer.timers].find(([, t]) => t.delay >= 295_000);
+  assert.ok(skewTimer);
+
+  // 2. P1-3: 连续 HTTP POST 失败时，中间 GET monitor/quota 返回 stale 缓存不得把退避清回 60s
+  ui.get("quota-interval-60").onclick();
+  currentQuota = makeSnap({stale: true, fetched_at: new Date(fakeNow - 120_000).toISOString()});
+  postError = new Error("[AGY:QUOTA_UNAVAILABLE] 503");
+  const failTick1 = [...timer.timers].find(([, t]) => t.delay === 1000 || t.delay >= 55_000);
+  fakeNow += failTick1[1].delay;
+  timer.timers.delete(failTick1[0]);
+  failTick1[1].callback();
+  await flushRequests();
+  assert.equal(postCount, 2);
+  const backoff1 = [...timer.timers].find(([, t]) => t.delay >= 55_000 && t.delay <= 65_000);
+  assert.ok(backoff1, "First HTTP failure uses 60s backoff");
+  fakeNow += backoff1[1].delay;
+  timer.timers.delete(backoff1[0]);
+  backoff1[1].callback();
+  await flushRequests();
+  assert.equal(postCount, 3);
+  const backoff2 = [...timer.timers].find(([, t]) => t.delay >= 115_000 && t.delay <= 125_000);
+  assert.ok(backoff2, "Second consecutive HTTP failure doubles to 120s despite GET cache succeeding");
+  postError = null;
+
+  // 3. P1-2: 自动 GET 等待期间把间隔从 60s 切到 300s，旧 GET 返回后不发 POST
+  currentQuota = makeSnap({stale: true, fetched_at: new Date(fakeNow - 90_000).toISOString()});
+  ui.api.quota.invalidateQuota({clearDiagnostic: true, detachPost: true, repaint: false});
+  ui.api.quota.acceptSetupDiagnostic(currentStatus.quota_diagnostic, ui.api.quota.nextRequest());
+  getDelay = deferred();
+  const postBeforeAuto = postCount;
+  const autoTickDuringSwitch = [...timer.timers].find(([, t]) => t.delay >= 1000 && t.delay <= 65_000);
+  assert.ok(autoTickDuringSwitch);
+  fakeNow += autoTickDuringSwitch[1].delay;
+  timer.timers.delete(autoTickDuringSwitch[0]);
+  autoTickDuringSwitch[1].callback();
+  await flushRequests();
+  ui.get("quota-interval-300").onclick();
+  getDelay.resolve();
+  getDelay = null;
+  await flushRequests();
+  assert.equal(postCount, postBeforeAuto, "Switching 60s -> 300s mid-GET must not send POST");
+
+  // 4. P2-5 & P2-1: 切账号不继承同名折叠抽屉，迟到旧 login.busy=true 不得清掉较新 POST 额度
+  ui.api.renderQuota(makeSnap({env_revision: 4, login_env: "env-a", fetched_at: new Date().toISOString()}));
+  const drawerA = collectNodes(ui.get("quota-body")).find(n => n.tag === "details");
+  drawerA.open = true;
+  // 先到达较高版本新账号 B 的 POST 结果
+  ui.api.renderQuota(makeSnap({env_revision: 5, login_env: "env-b", fetched_at: new Date().toISOString()}));
+  const drawerB = collectNodes(ui.get("quota-body")).find(n => n.tag === "details");
+  assert.equal(drawerB.open, false, "Account switch must not inherit open drawer of same-named group");
+
+  // 再到达旧请求序号的 login.busy=true 状态响应
+  ui.api.render({
+    ...currentStatus,
+    login: {busy: true, state: "waiting", owned: true, owner: "admin", ticket: "old-t"},
+    quota_diagnostic: {...currentStatus.quota_diagnostic, env_revision: 4, fetched_at: null, groups_count: null},
+  }, 1);
+  assert.ok(quotaHasGroup(ui, "共享同名池"), "Late login.busy=true with older env_revision must not wipe newer quota");
+
+  ui.api.dispose();
+});

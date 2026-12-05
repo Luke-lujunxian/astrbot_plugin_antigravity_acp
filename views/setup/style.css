@@ -1285,6 +1285,109 @@ h2 {
   opacity: 0.72;
 }
 
+.quota-controls {
+  gap: 8px;
+}
+
+.quota-auto-controls {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.quota-switch-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 28px;
+  padding: 2px 4px;
+  border-radius: var(--radius-control);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.quota-switch-label:has(.quota-switch-input:checked) {
+  color: var(--text);
+}
+
+.quota-switch-label:has(.quota-switch-input:disabled) {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.quota-switch-input {
+  position: relative;
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 0 0 auto;
+  width: 36px;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--track);
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.quota-switch-input::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  transition: transform 140ms ease, background-color 140ms ease, border-color 140ms ease;
+}
+
+.quota-switch-input:checked {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
+.quota-switch-input:checked::after {
+  transform: translateX(16px);
+  background: var(--on-primary);
+  border-color: transparent;
+}
+
+.quota-switch-input:hover:enabled {
+  border-color: var(--subtle);
+}
+
+.quota-switch-input:focus-visible {
+  outline: 3px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.quota-switch-input:disabled {
+  cursor: not-allowed;
+}
+
+.quota-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.quota-footer:has(> p:empty[hidden], > p:empty):not(:has(> p:not(:empty))) {
+  display: none;
+}
+
+.quota-refresh-status {
+  margin: 0;
+}
+
 .quota-body {
   display: flex;
   flex-direction: column;
@@ -2569,6 +2672,10 @@ body.has-modal {
   .seg-btn {
     min-height: 36px;
   }
+
+  .quota-switch-label {
+    min-height: 36px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2593,6 +2700,8 @@ body.has-modal {
   .tool-row,
   .tool-switch,
   .tool-switch-thumb,
+  .quota-switch-input,
+  .quota-switch-input::after,
   .hm-cell,
   .hm-swatch,
   .diag-fallback {

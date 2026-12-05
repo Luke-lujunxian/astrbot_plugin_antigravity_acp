@@ -209,6 +209,7 @@ export function buildDiagnosticReport({setup, monitor: monitorSnapshot, monitorS
       tr("能力状态: {0} · CLI 版本: {1}", [quotaDiag.capability, quotaDiag.cli_version]),
       tr("额度获取时间: {0} · 快照标记过期={1} · 额度组数={2}", [quotaDiag.fetched_at, quotaDiag.stale, quotaDiag.groups_count]),
       tr("错误码: {0}", [quotaDiag.error_code]),
+      tr("查询方式: {0} · 自动刷新支持={1}", [quotaDiag.query_method ?? diagUnknown, quotaDiag.auto_refresh_supported ?? diagUnknown]),
     );
   }
 
