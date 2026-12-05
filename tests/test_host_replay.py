@@ -14,7 +14,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from agy_provider.errors import AgyError
 from agy_provider.host_compat import install_host_compat, uninstall_host_compat
@@ -306,6 +306,70 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         responses = [item async for item in runner._iter_llm_responses_with_fallback()]
         self.assertEqual(responses[-1].completion_text, "ok")
         self.assertEqual(modes, ["skills_like", "full", "skills_like"])
+
+    async def test_step_and_finish_run_passthrough_and_exact_uninstall(self):
+        class Runner(runner_type()):
+            def step(self):
+                return self.source
+
+            async def _finish_run(self):
+                return self.source
+
+        runner = Runner()
+        runner.source = runner.step_until_done()
+        original = Runner.step
+        original_finish = Runner._finish_run
+        for third_party in (False, True):
+            install_host_compat(Runner, owner="test-owner", logger=Mock())
+            self.addCleanup(uninstall_host_compat, Runner)
+            ours = Runner.step
+            ours_finish = Runner._finish_run
+            self.assertIsNot(ours, original)
+            self.assertIsNot(ours_finish, original_finish)
+            runner.provider = object()
+            self.assertIs(runner.step(), runner.source)
+            self.assertIs(await runner._finish_run(), runner.source)
+            if third_party:
+                def later(self):
+                    return ours(self)
+
+                async def later_finish(self):
+                    return await ours_finish(self)
+
+                Runner.step = later
+                Runner._finish_run = later_finish
+            uninstall_host_compat(Runner)
+            self.assertIs(Runner.step, later if third_party else original)
+            self.assertIs(Runner._finish_run, later_finish if third_party else original_finish)
+            runner.provider = SimpleNamespace(agy_plugin_owner="test-owner")
+            self.assertIs(runner.step(), runner.source)
+            self.assertIs(await runner._finish_run(), runner.source)
+        await runner.source.aclose()
+
+    async def test_nested_steps_close_fallback_turn_once_even_on_nonterminal_exit(self):
+        class Runner(runner_type()):
+            async def step(self):
+                yield "handoff"
+
+            async def step_until_done(self):
+                async for event in self.step():
+                    yield event
+
+        install_host_compat(Runner, owner="test-owner", logger=Mock())
+        self.addCleanup(uninstall_host_compat, Runner)
+        runner = Runner()
+        runner.provider = object()
+        runner._abort_signal = object()
+        turns = {}
+        runner.fallback_providers = [SimpleNamespace(
+            agy_plugin_owner="test-owner", runtime=SimpleNamespace(turns=turns),
+        )]
+        for terminal in (True, False):
+            runner.done = Mock(return_value=terminal)
+            close = AsyncMock(side_effect=lambda: turns.pop("ours"))
+            turns["ours"] = SimpleNamespace(signal=runner._abort_signal, close=close)
+            self.assertEqual([event async for event in runner.step_until_done()], ["handoff"])
+            close.assert_awaited_once()
 
     async def test_uninstall_preserves_third_party_wrappers(self):
         runner = runner_type()

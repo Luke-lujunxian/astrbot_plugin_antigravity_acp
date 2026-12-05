@@ -19,12 +19,16 @@ from .errors import AgyError
 @dataclass
 class _Patch:
     reset: Any
-    step: Any
+    step_until_done: Any
     owner: str
     logger: Any
     enabled: bool = True
     reset_wrapper: Any = None
+    step_until_done_wrapper: Any = None
+    step: Any = None
     step_wrapper: Any = None
+    finish_run: Any = None
+    finish_run_wrapper: Any = None
     responses: Any = None
     fallback: Any = None
     responses_wrapper: Any = None
@@ -349,35 +353,27 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
             self._agy_mixed_run = run
         return result
 
-    @wraps(state.step)
-    def step_wrapper(self, *args, **kwargs):
-        # Capture before yielding: a later reset must not redirect cleanup to
-        # the new runner's signal/runtime. None can never authorize cleanup.
-        providers = [getattr(self, "provider", None), *(getattr(self, "fallback_providers", None) or [])]
-        owned = [provider for provider in providers if _owned(provider, state)]
-        signal = getattr(self, "_abort_signal", None)
-        source = state.step(self, *args, **kwargs)
-        if not owned:
-            # Even generator identity/close semantics remain exactly native
-            # for other providers and disabled third-party wrapper chains.
-            return source
-
-        async def scoped_step():
+    state.reset_wrapper = runner_cls.reset = reset_wrapper
+    state.step_until_done_wrapper = runner_cls.step_until_done = _wrap_steps(
+        state.step_until_done, state, single_step=False
+    )
+    state.step = getattr(runner_cls, "step", None)
+    if callable(state.step):
+        state.step_wrapper = runner_cls.step = _wrap_steps(state.step, state, single_step=True)
+    state.finish_run = getattr(runner_cls, "_finish_run", None)
+    if callable(state.finish_run):
+        @wraps(state.finish_run)
+        async def finish_run_wrapper(self, *args, **kwargs):
+            # AstrBot 4.30 can finalize a run after step() has already returned.
+            owned, signal = _runner_turn_scope(self, state)
             try:
-                async for response in source:
-                    yield response
+                return await state.finish_run(self, *args, **kwargs)
             finally:
-                try:
-                    await source.aclose()
-                finally:
-                    if state.enabled:
-                        await _close_matching_turns(owned, signal, state.logger)
+                if owned and state.enabled:
+                    await _close_matching_turns(owned, signal, state.logger)
 
-        return scoped_step()
-
-    state.reset_wrapper, state.step_wrapper = reset_wrapper, step_wrapper
+        state.finish_run_wrapper = runner_cls._finish_run = finish_run_wrapper
     _patches[runner_cls] = state
-    runner_cls.reset, runner_cls.step_until_done = reset_wrapper, step_wrapper
     _install_replay_guard(runner_cls, state)
     state.follow_up = getattr(runner_cls, "follow_up", None)
     if callable(state.follow_up):
@@ -393,6 +389,44 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
     state.logger.info(
         "AGY ACP 原生 runner 兼容已安装：仅本插件 provider 使用 full、独立 run 身份和结束清理。"
     )
+
+
+def _runner_turn_scope(runner, state):
+    # Capture before any await or yield so reset cannot redirect cleanup.
+    providers = [getattr(runner, "provider", None), *(getattr(runner, "fallback_providers", None) or [])]
+    return [provider for provider in providers if _owned(provider, state)], getattr(runner, "_abort_signal", None)
+
+
+def _wrap_steps(method, state, *, single_step):
+    @wraps(method)
+    def step_wrapper(self, *args, **kwargs):
+        owned, signal = _runner_turn_scope(self, state)
+        source = method(self, *args, **kwargs)
+        if not owned:
+            # Even generator identity/close semantics remain exactly native
+            # for other providers and disabled third-party wrapper chains.
+            return source
+
+        async def scoped_step():
+            exhausted = False
+            try:
+                async for response in source:
+                    yield response
+                exhausted = True
+            finally:
+                try:
+                    await source.aclose()
+                finally:
+                    if state.enabled:
+                        # run_agent drives step() directly. A normal, nonterminal
+                        # handoff must keep its turn for the next provider request.
+                        done = getattr(self, "done", None) if single_step and exhausted else None
+                        if not single_step or not exhausted or (callable(done) and done()):
+                            await _close_matching_turns(owned, signal, state.logger)
+
+        return scoped_step()
+
+    return step_wrapper
 
 
 def uninstall_host_compat(runner_cls=None):
@@ -411,8 +445,12 @@ def uninstall_host_compat(runner_cls=None):
     # object identity (not a marker attribute) is the only safe restore test.
     if runner_cls.reset is state.reset_wrapper:
         runner_cls.reset = state.reset
-    if runner_cls.step_until_done is state.step_wrapper:
-        runner_cls.step_until_done = state.step
+    if runner_cls.step_until_done is state.step_until_done_wrapper:
+        runner_cls.step_until_done = state.step_until_done
+    if state.step_wrapper is not None and getattr(runner_cls, "step", None) is state.step_wrapper:
+        runner_cls.step = state.step
+    if state.finish_run_wrapper is not None and getattr(runner_cls, "_finish_run", None) is state.finish_run_wrapper:
+        runner_cls._finish_run = state.finish_run
     if state.follow_up_wrapper is not None and runner_cls.follow_up is state.follow_up_wrapper:
         runner_cls.follow_up = state.follow_up
     if state.responses_wrapper is not None and runner_cls._iter_llm_responses is state.responses_wrapper:
