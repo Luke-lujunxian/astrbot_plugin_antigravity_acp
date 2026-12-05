@@ -307,29 +307,43 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(responses[-1].completion_text, "ok")
         self.assertEqual(modes, ["skills_like", "full", "skills_like"])
 
-    async def test_step_passthrough_and_exact_uninstall(self):
+    async def test_step_and_finish_run_passthrough_and_exact_uninstall(self):
         class Runner(runner_type()):
             def step(self):
+                return self.source
+
+            async def _finish_run(self):
                 return self.source
 
         runner = Runner()
         runner.source = runner.step_until_done()
         original = Runner.step
+        original_finish = Runner._finish_run
         for third_party in (False, True):
             install_host_compat(Runner, owner="test-owner", logger=Mock())
             self.addCleanup(uninstall_host_compat, Runner)
             ours = Runner.step
+            ours_finish = Runner._finish_run
             self.assertIsNot(ours, original)
+            self.assertIsNot(ours_finish, original_finish)
             runner.provider = object()
             self.assertIs(runner.step(), runner.source)
+            self.assertIs(await runner._finish_run(), runner.source)
             if third_party:
                 def later(self):
                     return ours(self)
+
+                async def later_finish(self):
+                    return await ours_finish(self)
+
                 Runner.step = later
+                Runner._finish_run = later_finish
             uninstall_host_compat(Runner)
             self.assertIs(Runner.step, later if third_party else original)
+            self.assertIs(Runner._finish_run, later_finish if third_party else original_finish)
             runner.provider = SimpleNamespace(agy_plugin_owner="test-owner")
             self.assertIs(runner.step(), runner.source)
+            self.assertIs(await runner._finish_run(), runner.source)
         await runner.source.aclose()
 
     async def test_nested_steps_close_fallback_turn_once_even_on_nonterminal_exit(self):

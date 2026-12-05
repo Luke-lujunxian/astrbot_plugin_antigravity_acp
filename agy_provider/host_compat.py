@@ -27,6 +27,8 @@ class _Patch:
     step_until_done_wrapper: Any = None
     step: Any = None
     step_wrapper: Any = None
+    finish_run: Any = None
+    finish_run_wrapper: Any = None
     responses: Any = None
     fallback: Any = None
     responses_wrapper: Any = None
@@ -358,6 +360,19 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
     state.step = getattr(runner_cls, "step", None)
     if callable(state.step):
         state.step_wrapper = runner_cls.step = _wrap_steps(state.step, state, single_step=True)
+    state.finish_run = getattr(runner_cls, "_finish_run", None)
+    if callable(state.finish_run):
+        @wraps(state.finish_run)
+        async def finish_run_wrapper(self, *args, **kwargs):
+            # AstrBot 4.30 can finalize a run after step() has already returned.
+            owned, signal = _runner_turn_scope(self, state)
+            try:
+                return await state.finish_run(self, *args, **kwargs)
+            finally:
+                if owned and state.enabled:
+                    await _close_matching_turns(owned, signal, state.logger)
+
+        state.finish_run_wrapper = runner_cls._finish_run = finish_run_wrapper
     _patches[runner_cls] = state
     _install_replay_guard(runner_cls, state)
     state.follow_up = getattr(runner_cls, "follow_up", None)
@@ -376,14 +391,16 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
     )
 
 
+def _runner_turn_scope(runner, state):
+    # Capture before any await or yield so reset cannot redirect cleanup.
+    providers = [getattr(runner, "provider", None), *(getattr(runner, "fallback_providers", None) or [])]
+    return [provider for provider in providers if _owned(provider, state)], getattr(runner, "_abort_signal", None)
+
+
 def _wrap_steps(method, state, *, single_step):
     @wraps(method)
     def step_wrapper(self, *args, **kwargs):
-        # Capture before yielding: a later reset must not redirect cleanup to
-        # the new runner's signal/runtime. None can never authorize cleanup.
-        providers = [getattr(self, "provider", None), *(getattr(self, "fallback_providers", None) or [])]
-        owned = [provider for provider in providers if _owned(provider, state)]
-        signal = getattr(self, "_abort_signal", None)
+        owned, signal = _runner_turn_scope(self, state)
         source = method(self, *args, **kwargs)
         if not owned:
             # Even generator identity/close semantics remain exactly native
@@ -432,6 +449,8 @@ def uninstall_host_compat(runner_cls=None):
         runner_cls.step_until_done = state.step_until_done
     if state.step_wrapper is not None and getattr(runner_cls, "step", None) is state.step_wrapper:
         runner_cls.step = state.step
+    if state.finish_run_wrapper is not None and getattr(runner_cls, "_finish_run", None) is state.finish_run_wrapper:
+        runner_cls._finish_run = state.finish_run
     if state.follow_up_wrapper is not None and runner_cls.follow_up is state.follow_up_wrapper:
         runner_cls.follow_up = state.follow_up
     if state.responses_wrapper is not None and runner_cls._iter_llm_responses is state.responses_wrapper:

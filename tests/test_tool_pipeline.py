@@ -47,7 +47,7 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch("agy_provider.sessions.launch_args", return_value=[sys.executable, str(Path(__file__).with_name("fake_tool_cli.py"))]))
 
     async def prepare_tool_runner(
-        self, *, builtins=False, execution_timeout=2, initial_user=None, native_step_budget=False, step=None, **settings,
+        self, *, builtins=False, execution_timeout=2, initial_user=None, native_step_budget=False, step=None, finish_run=None, **settings,
     ):
         class RunnerResponse(Response):
             is_chunk = False
@@ -111,6 +111,8 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
 
         if step is not None:
             Runner.step = step
+        if finish_run is not None:
+            Runner._finish_run = finish_run
         install_host_compat(Runner, owner=module.OWNER, logger=Mock())
         self.addCleanup(uninstall_host_compat, Runner)
         runner = Runner()
@@ -202,6 +204,51 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
                     async with runtime.lease(key, temporary=False):
                         pass  # Both the same session and the only slot are available.
                 self.assertEqual(fallback.calls, 0)
+
+    async def test_host_finish_run_releases_turn_on_cancellation_between_steps(self):
+        async def step(runner):
+            yield (await self.run_step(runner))[-1]
+
+        async def finish_run(runner):
+            runner.finished = True
+
+        runner, provider, fallback, launches, _ = await self.prepare_tool_runner(
+            step=step, finish_run=finish_run, execution_timeout=60, max_concurrent=1,
+        )
+        runner.finished = False
+        runner.done = lambda: runner.finished
+        runtime = provider.runtime
+        between_steps = asyncio.Event()
+        replies = []
+
+        async def drive():
+            replies.extend([reply async for reply in runner.step()])
+            try:
+                between_steps.set()
+                await asyncio.Future()
+            finally:
+                await runner._finish_run()
+
+        task = asyncio.create_task(drive())
+        async with asyncio.timeout(5):
+            try:
+                await between_steps.wait()
+                call_id = replies[0].tools_call_ids[0]
+                key, turn = next(iter(runtime.turns.items()))
+                self.assertEqual(runtime.active_leases, 1)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertTrue(runner.done())
+            self.assertFalse(runner._abort_signal.is_set())
+            self.assertTrue(turn.task.done())
+            self.assertFalse(runtime.turns)
+            self.assertEqual(runtime.active_leases, 0)
+            self.assertEqual(runtime.tool_outcomes[call_id], "unknown")
+            async with runtime.lease(key, temporary=False):
+                pass
+        self.assertEqual((launches.call_count, fallback.calls), (1, 0))
 
     async def tool_runner(self, **settings):
         state = await self.prepare_tool_runner(**settings)
