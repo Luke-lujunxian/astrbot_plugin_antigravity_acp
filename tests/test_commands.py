@@ -129,6 +129,27 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("登录失效", (await self.collect("quota"))[0])
         quota.assert_awaited_once_with()
 
+    async def test_quota_sources_and_responses_omit_private_metadata(self):
+        refresh = AsyncMock()
+        self.plugin.setup_service.quota = types.SimpleNamespace(refresh=refresh)
+        for method, source in (
+            ("usage_subcommand", "官方 agy usage"),
+            ("legacy_slash_usage", "旧版 /usage"),
+        ):
+            with self.subTest(method=method):
+                refresh.return_value = {
+                    "query_method": method,
+                    "login_env": "FAKE-PRIVATE-ENV",
+                    "groups": [],
+                    "error": {"message": "额度查询超时。", "traceback": "FAKE-PRIVATE-TRACE"},
+                }
+                [text] = await self.collect("quota", "refresh")
+                self.assertIn(f"来源：{source}", text)
+                self.assertIn("额度查询超时。", text)
+                self.assertNotIn("login_env", text)
+                self.assertNotIn("FAKE-PRIVATE", text)
+                refresh.assert_awaited_with(force=True)
+
     def test_quota_and_doctor_outputs_are_human_readable_and_free_of_raw_iso_or_json(self):
         now = datetime(2026, 11, 26, 17, 47, 0, tzinfo=timezone(timedelta(hours=8)))
         text = quota_text(
