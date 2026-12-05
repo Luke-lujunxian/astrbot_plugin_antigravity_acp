@@ -47,7 +47,7 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch("agy_provider.sessions.launch_args", return_value=[sys.executable, str(Path(__file__).with_name("fake_tool_cli.py"))]))
 
     async def prepare_tool_runner(
-        self, *, builtins=False, execution_timeout=2, initial_user=None, native_step_budget=False, **settings,
+        self, *, builtins=False, execution_timeout=2, initial_user=None, native_step_budget=False, step=None, **settings,
     ):
         class RunnerResponse(Response):
             is_chunk = False
@@ -109,6 +109,8 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await stream.aclose()
 
+        if step is not None:
+            Runner.step = step
         install_host_compat(Runner, owner=module.OWNER, logger=Mock())
         self.addCleanup(uninstall_host_compat, Runner)
         runner = Runner()
@@ -128,6 +130,78 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         if not native_step_budget:
             runner.MAX_STEPS_REACHED_PROMPT = "Step budget exhausted. Summarize the results."
         return runner, provider, fallback, launches, self.log
+
+    async def test_direct_step_preserves_handoff_until_next_step(self):
+        async def step(runner):
+            response = (await self.run_step(runner))[-1]
+            if getattr(response, "tools_call_ids", None):
+                runner.run_context.messages.extend(self.exchange(
+                    response.tools_call_ids[0], response.tools_call_args[0], "completed tool result",
+                ))
+            else:
+                runner.finished = True
+            yield response
+
+        runner, provider, fallback, launches, _ = await self.prepare_tool_runner(step=step)
+        runner.finished = False
+        runner.done = lambda: runner.finished
+        replies = []
+        while not runner.done():
+            replies.extend([response async for response in runner.step()])
+            if not runner.done():
+                self.assertEqual(len(replies), 1)
+                self.assertEqual(len(provider.runtime.turns), 1)
+                self.assertEqual(provider.runtime.active_leases, 1)
+        self.assertEqual(replies[-1].completion_text, "completed tool result")
+        self.assertEqual((len(replies), launches.call_count, fallback.calls), (2, 1, 0))
+
+    async def test_direct_step_releases_handed_off_turn_on_exit(self):
+        for reason in ("no_result", "error", "aclose", "cancel"):
+            with self.subTest(reason=reason):
+                waiting = asyncio.Event()
+
+                async def step(runner):
+                    yield (await self.run_step(runner))[-1]
+                    if reason == "no_result":
+                        runner.finished = True  # Native tool sent its own reply.
+                    elif reason == "error":
+                        raise RuntimeError("tool failed")
+                    else:
+                        waiting.set()
+                        await asyncio.Future()
+
+                runner, provider, fallback, _, _ = await self.prepare_tool_runner(
+                    step=step, execution_timeout=60, max_concurrent=1,
+                )
+                runner.finished = False
+                runner.done = lambda: runner.finished
+                runtime = provider.runtime
+                stream = runner.step()
+                async with aclosing(stream), asyncio.timeout(5):
+                    call_id = (await anext(stream)).tools_call_ids[0]
+                    key, turn = next(iter(runtime.turns.items()))
+                    self.assertEqual(runtime.active_leases, 1)
+                    if reason == "no_result":
+                        with self.assertRaises(StopAsyncIteration):
+                            await anext(stream)
+                    elif reason == "error":
+                        with self.assertRaisesRegex(RuntimeError, "tool failed"):
+                            await anext(stream)
+                    elif reason == "cancel":
+                        task = asyncio.create_task(anext(stream))
+                        await waiting.wait()
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        await stream.aclose()
+                    self.assertTrue(turn.task.done())
+                    self.assertFalse(runtime.turns)
+                    self.assertEqual(runtime.active_leases, 0)
+                    self.assertEqual(runtime.tool_outcomes[call_id], "unknown")
+                    async with runtime.lease(key, temporary=False):
+                        pass  # Both the same session and the only slot are available.
+                self.assertEqual(fallback.calls, 0)
 
     async def tool_runner(self, **settings):
         state = await self.prepare_tool_runner(**settings)
