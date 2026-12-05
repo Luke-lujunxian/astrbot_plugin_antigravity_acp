@@ -3905,6 +3905,42 @@ test("review fixes: status polls do not bypass interval/off/legacy, preserve coo
   api.dispose();
 });
 
+test("quota auto refresh retries once when the server cooldown reaches zero", async (t) => {
+  const timer = timersFixture();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const failed = {
+    schema_version: 1, source: "official_cli", login_env: "env-a", cli_revision: 1, env_revision: 1,
+    cli_version: "1.5.25", capability: "supported", query_method: "usage_subcommand",
+    auto_refresh_supported: true, cache_ttl_seconds: 60, fetched_at: null, groups: [], stale: true,
+    retry_mode: "cooldown", retry_after_seconds: 60, consecutive_failures: 1,
+    error: {code: "TIMEOUT", message: "timed out"},
+  };
+  const status = base();
+  let quota = failed;
+  const ui = await boot(status, {
+    ...timer,
+    apiGet: async endpoint => endpoint === "monitor/quota" ? quota : status,
+    apiPost: async () => ({
+      ...failed, fetched_at: new Date(now).toISOString(), stale: false, retry_mode: "none",
+      error: null, retry_after_seconds: null, consecutive_failures: 0,
+    }),
+  });
+  t.after(() => ui.api.dispose());
+  await flushRequests();
+  const posts = () => ui.requests.filter(({endpoint}) => endpoint === "setup/quota-refresh");
+  assert.equal(posts().length, 0);
+  const tick = [...timer.timers].find(([, task]) => task.delay === 60_000);
+  assert.ok(tick, "Server cooldown schedules a quota check");
+  const [id, {delay, callback}] = tick;
+  now += delay;
+  quota = {...failed, retry_after_seconds: 0};
+  timer.timers.delete(id);
+  callback();
+  await flushRequests();
+  assert.deepEqual(posts(), [{endpoint: "setup/quota-refresh", body: {csrf: status.csrf, force: false}}]);
+});
+
 test("delta review fixes: clock skew avoids 1s loop, POST backoff survives GET cache, mid-GET 300s switch skips POST, late login.busy keeps quota, and account switch resets drawer", async (t) => {
   const timer = timersFixture();
   let fakeNow = Date.now();

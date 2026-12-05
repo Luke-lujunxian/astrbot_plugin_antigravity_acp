@@ -11,10 +11,13 @@
   - 仅在 `query_method="usage_subcommand"` 且 `auto_refresh_supported=true` 时启用可见性感知自动刷新：默认开启、间隔 `60s`（支持切换 `120s` / `300s` 并通过 `localStorage` 持久化及跨标签同步），仅在监控页可见时运行；离开监控页、页面隐藏或卸载后暂停并清空定时器。
   - 轮询与重置触发先通过 `GET monitor/quota` 检查缓存新鲜度，多标签/多管理员访问时直接复用有效缓存而不放大 CLI 调用；重置边界采用 `fetched_at < reset_time <= now_utc` 仅自动复核一次，防止过期重置时间死循环。
   - 卡片新增来源标签、自动刷新开关/间隔分段按钮与状态说明；刷新中保持已有额度组 DOM 不闪烁、不折叠抽屉；同环境暂态失败保留最后一次有效结果并明确标示「数据过期」；区分未登录（`AUTH`）、查询失败、旧版 CLI 禁用自动刷新及未知额度（显示「未知」而非 `0%`）；同步更新中英文界面与脱敏诊断报告。
+- **合并前修复**：
+  - 支持声明错误的 PNG/JPEG 输入，并在宿主两步之间取消时释放待处理工具轮和并发租约。感谢 @rainy-rice-moon 提供图片兼容性及工具生命周期修复（[#84](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/84)、[#85](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/85)）。
+  - 服务端退避归零后恢复额度自动刷新。认证文件不可观察时仍保留失败退避，额度数据仅返回给本次查询。
 - **验证与限制**：
   - 小鱼服务器容器真实官方 CLI `1.5.25` 隔离只读实测确认 `agy usage --json` 与 `-p "/usage"` 均退出码 `0`、`num_turns=0`、五项 token 全为 `0`，耗时 `5921–6159 ms`（旧方式 `5922–6624 ms`），未观测到 429 限流提示；空白 HOME 探测确认未登录退出 `1`、未知参数退出 `2`。
   - 本地离线回归完成敏感扫描、字节编译、全部前端 JS 语法检查、`node --test tests/setup.test.mjs`（95/95 通过）、`python -m unittest discover -s tests`（共 549 项：516 通过、33 因 Windows 平台及可选宿主源码跳过）与 `git diff --check`，并经真实浏览器预览台验收桌面浅/深色、中英文、360px 窄屏与 5 种额度场景。
-  - **未验证**：CLI `1.5.17`～`1.5.21` 旧版本命令路径实机验证、多浏览器真实生产 AstrBot iframe 长期并发轮询、GitHub Actions Linux/Windows 矩阵及生产部署。无持久化 Schema 变更，可安全回退 `v0.11.0`。
+  - **未验证**：CLI `1.5.17`～`1.5.21` 旧版本命令路径实机验证、多浏览器真实生产 AstrBot iframe 长期并发轮询及生产部署。无持久化 Schema 变更，可安全回退 `v0.11.0`。
 
 ## 0.11.0（2026-12-04）
 

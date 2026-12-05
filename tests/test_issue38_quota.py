@@ -193,15 +193,43 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
         self.query.side_effect = None
         self.assertEqual((await self.service.refresh())["groups"], self.groups)
         self.assertEqual(self.service.snapshot()["groups"], [])
+        self.assertIsNone(self.service.snapshot()["fetched_at"])
+
+    async def test_unobservable_environment_retains_backoff_without_account_data(self):
+        self.environment.return_value = (("keyring",), False)
+        self.version.return_value = "1.5.25"
+        clock = self.enterContext(patch.object(quota, "time"))
+        now = 100.0
+        clock.monotonic.side_effect = lambda: now
         self.query.side_effect = AgyError("NETWORK", "FAKE-PRIVATE")
+
+        await self.service.refresh()
+        for remaining in (60, 1):
+            now = 160.0 - remaining
+            blocked = await self.service.refresh()
+            self.assertEqual(blocked["retry_mode"], "cooldown")
+            self.assertEqual(blocked["retry_after_seconds"], remaining)
+            self.assertEqual(blocked["consecutive_failures"], 1)
+            self.assertEqual(blocked["groups"], [])
+            self.assertIsNone(blocked["fetched_at"])
+            self.query.assert_awaited_once()
+
+        now = 160.0
+        self.assertEqual(self.service.snapshot()["retry_after_seconds"], 0)
         failed = await self.service.refresh()
-        self.assertEqual(failed["retry_mode"], "cooldown")
-        self.assertEqual(failed["retry_after_seconds"], 60)
-        self.assertEqual(failed["consecutive_failures"], 1)
-        self.assertEqual(self.service.snapshot()["retry_mode"], "none")
-        self.assertEqual(self.service.snapshot()["consecutive_failures"], 0)
+        self.assertEqual(failed["retry_after_seconds"], 120)
+        self.assertEqual(failed["consecutive_failures"], 2)
+        self.assertEqual(self.query.await_count, 2)
+
         self.query.side_effect = None
+        self.environment.return_value = (("different-keyring-context",), False)
         self.assertEqual((await self.service.refresh())["groups"], self.groups)
+        self.assertEqual(self.query.await_count, 3)
+        snapshot = self.service.snapshot()
+        self.assertEqual(snapshot["retry_mode"], "none")
+        self.assertEqual(snapshot["consecutive_failures"], 0)
+        self.assertEqual(snapshot["groups"], [])
+        self.assertIsNone(snapshot["fetched_at"])
 
     async def test_unknown_old_cli_does_not_run_slash_command(self):
         for version in ("1.5.16", "unknown"):

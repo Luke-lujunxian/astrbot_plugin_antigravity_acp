@@ -134,7 +134,7 @@ export function mountQuota({window, dom: {$, badge, el}, store, api, setTimeout,
     const stateKey = `${raw.cli_revision ?? ""}|${raw.env_revision ?? ""}|${raw.fetched_at ?? ""}|${errorCode ?? ""}|${raw.consecutive_failures ?? ""}|${meta.retry_mode}`;
     if (meta.retry_mode === "cooldown") {
       if (full || stateKey !== quotaServerRetryKey || quotaServerRetryAt <= 0) {
-        const waitSec = Number.isFinite(meta.retry_after_seconds) && meta.retry_after_seconds > 0
+        const waitSec = Number.isFinite(meta.retry_after_seconds) && meta.retry_after_seconds >= 0
           ? meta.retry_after_seconds
           : DEFAULT_AUTO_INTERVAL;
         const now = Date.now();

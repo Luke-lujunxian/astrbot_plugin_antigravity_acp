@@ -275,19 +275,6 @@ class QuotaService:
         if cancel_task and self.task is not None and not self.task.done():
             self.task.cancel()
 
-    def _discard_unobservable(self, code):
-        # 不可观察环境绝不保留可复用的额度或暂态冷却，但不递增真实环境变更版本号；
-        # 明确的手动阻塞（如 AUTH/UNSUPPORTED/NOT_INSTALLED/PERMISSION）保留拦截，防止 5s 轮询反复拉起 CLI。
-        self.updated = None
-        self.data.pop("groups", None)
-        self.data.pop("fetched_at", None)
-        self.consecutive_failures = 0
-        if code in MANUAL_RETRY_CODES:
-            self.retry_after = math.inf
-        else:
-            self.error = None
-            self.retry_after = 0
-
     def _sync(self):
         key, observable = _environment()
         identity = configured_binary_identity(self.settings)
@@ -500,7 +487,10 @@ class QuotaService:
             self.data.update(groups=groups, fetched_at=datetime.now(timezone.utc).isoformat())
         result = self.snapshot()
         if not observable:
-            self._discard_unobservable(code)
+            # Discard account data while preserving the environment's retry state.
+            self.updated = None
+            self.data.pop("groups", None)
+            self.data.pop("fetched_at", None)
         return result, self.generation
 
     async def close(self):
