@@ -112,6 +112,8 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 | **开启工具 / 识图** | 插件 `enable_tools` / `enable_images`<br />+ 宿主模型勾选 `tool_use` / `image` | **两处均需开启**，然后重载插件；可按实例通过 `agy_tools_mode`（`chat` / `tools` / `inherit`）分流。 |
 | **本地附图授权目录** | 插件 `media_roots` | 使用自动附图插件或工具回看本地图时，将宿主落盘目录（Docker 默认 `/AstrBot/data/temp`）加入后重载。 |
 
+> 官方 CLI 只接收启动所需的环境变量：保留用户目录、PATH、临时目录、代理、CA 路径，登录、ACP 和额度还会保留对应平台的认证会话信息，不会传递其他模型的 API Key 或容器注入的应用密钥。Docker 内的代理地址和 CA 路径必须在容器内可用。详见 [子进程环境隔离](docs/security-hygiene.md#cli-子进程环境隔离)。
+
 ---
 
 <a id="commands"></a>

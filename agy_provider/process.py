@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import secrets
 from collections import OrderedDict
+from collections.abc import Mapping
 import errno
 import json
 import os
@@ -11,9 +12,11 @@ import re
 import shutil
 import signal
 import stat
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from .auth import bridge_auth
 from .config import Settings
@@ -32,14 +35,64 @@ PROXY_KEYS = (
 )
 
 
-def build_child_env(settings: Settings) -> dict[str, str]:
-    """Return an independent AGY-only environment; never mutate the host process."""
-    env = os.environ.copy()
+ChildPurpose = Literal["probe", "login", "session", "quota"]
+_NO_PROXY_KEYS = ("NO_PROXY", "no_proxy")
+_COMMON_ENV = frozenset({
+    "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "USER", "LOGNAME",
+    "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES",
+    "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "LC_ADDRESS", "LC_IDENTIFICATION",
+    "LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE", "TZ",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+    "XDG_CONFIG_DIRS", "XDG_DATA_DIRS",
+})
+_WINDOWS_ENV = frozenset({
+    "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT",
+    "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+    "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES",
+})
+_NETWORK_ENV = frozenset((*PROXY_KEYS, *_NO_PROXY_KEYS,
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+))
+_UNIX_AUTH_ENV = frozenset({
+    "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY",
+    "WAYLAND_DISPLAY", "XAUTHORITY",
+})
+_MACOS_AUTH_ENV = frozenset({"__CF_USER_TEXT_ENCODING"})
+_USE_KEYRING = {"probe": False, "login": True, "session": True, "quota": True}
+
+
+def _select_child_env(source: Mapping[str, str], allowed: frozenset[str], *,
+                      windows: bool) -> dict[str, str]:
+    # Windows environment names are case-insensitive. Emit one canonical key
+    # per name; POSIX proxy consumers can distinguish uppercase and lowercase.
+    if windows:
+        names = {key.upper() for key in allowed}
+        return {key.upper(): value for key, value in source.items() if key.upper() in names}
+    return {key: value for key, value in source.items() if key in allowed}
+
+
+def _base_child_env() -> dict[str, str]:
+    windows = os.name == "nt"
+    return _select_child_env(os.environ, _COMMON_ENV | (_WINDOWS_ENV if windows else frozenset()),
+                             windows=windows)
+
+
+def build_child_env(settings: Settings, *, purpose: ChildPurpose) -> dict[str, str]:
+    """Allow only the OS/runtime and official auth/network inputs for this launch."""
+    windows = os.name == "nt"
+    overlay = _NETWORK_ENV
+    if _USE_KEYRING[purpose] and not windows:
+        overlay = overlay | (_MACOS_AUTH_ENV if sys.platform == "darwin" else _UNIX_AUTH_ENV)
+    env = _base_child_env()
+    env.update(_select_child_env(os.environ, overlay, windows=windows))
+    proxy_keys = PROXY_KEYS[:3] if windows else PROXY_KEYS
+    no_proxy_keys = _NO_PROXY_KEYS[:1] if windows else _NO_PROXY_KEYS
     if settings.proxy_mode == "custom":
-        env.update(dict.fromkeys(PROXY_KEYS, settings.proxy_url))
-        env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
+        env.update(dict.fromkeys(proxy_keys, settings.proxy_url))
+        env.update(dict.fromkeys(no_proxy_keys, "localhost,127.0.0.1,::1"))
     elif settings.proxy_mode == "direct":
-        for key in PROXY_KEYS:
+        for key in proxy_keys:
             env.pop(key, None)
     return env
 
@@ -51,7 +104,7 @@ async def spawn(
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=cwd,
-            env=env,
+            env=env if env is not None else _base_child_env(),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -175,6 +228,7 @@ async def _stop_process(proc: asyncio.subprocess.Process) -> None:
                 str(proc.pid),
                 "/T",
                 "/F",
+                env=_base_child_env(),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
                 creationflags=0x08000000,
@@ -415,7 +469,7 @@ async def discover(settings: Settings, *, refresh: bool = False) -> LaunchInfo:
 
 
 async def _discover_flags(settings: Settings, binary: str, identity: tuple) -> LaunchInfo:
-    env = build_child_env(settings)
+    env = build_child_env(settings, purpose="probe")
     probes = [asyncio.create_task(capture(args, settings.startup_timeout, env=env))
               for args in ([binary, "--version"], [binary, "acp", "--help"])]
     try:

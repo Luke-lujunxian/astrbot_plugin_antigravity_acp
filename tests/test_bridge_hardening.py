@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from agy_provider.bridge_transport import BridgeTransport, FRAME_LIMIT, TOKEN_ENV, connect, encode, proof, read_frame
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
-from agy_provider.process import spawn, stop_process
+from agy_provider.process import build_child_env, spawn, stop_process
 from agy_provider.tools import MAX_TOOL_SCHEMA_BYTES, ToolBroker, ToolSnapshot
 from tests.test_b07_b08_regressions import _png_data_url
 
@@ -64,7 +64,16 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         for tcp in ((True, False) if os.name == "posix" else (True,)):
             with self.subTest(tcp=tcp):
                 broker, config = await self.make_broker(tcp=tcp)
-                proc = await spawn([config["command"], *config["args"]], env={**os.environ, **config["env"]})
+                canary = secrets.token_urlsafe(24)
+                with patch.dict(os.environ, {"UNRELATED_RELAY_CANARY": canary, TOKEN_ENV: canary}):
+                    child_env = build_child_env(Settings(), purpose="session")
+                    self.assertNotIn("UNRELATED_RELAY_CANARY", child_env)
+                    self.assertNotIn(TOKEN_ENV, child_env)
+                    # Simulate the CLI carrying the filtered session environment
+                    # into its relay and applying only the explicit MCP env.
+                    self.assertEqual(set(config["env"]), {TOKEN_ENV} if tcp else set())
+                    proc = await spawn([config["command"], *config["args"]],
+                                       env={**child_env, **config["env"]})
                 self.addAsyncCleanup(stop_process, proc)
                 proc.stdin.write(encode({"jsonrpc": "2.0", **self.request()}) + b"\n")
                 await proc.stdin.drain()
@@ -90,6 +99,9 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 broker.resolve(call.id, main["text"], attachments=[label, image])
                 reply = await asyncio.wait_for(read_frame(proc.stdout), 3)
                 self.assertEqual(reply["result"], {"content": [main, label, image], "isError": False})
+                self.assertTrue(canary not in repr(reply)
+                                and (not tcp or config["env"][TOKEN_ENV] not in repr(reply)),
+                                "credential echoed in the relay response")
                 self.assertEqual(broker.result_bytes, len((main["text"] + label["text"]).encode()))
                 proc.stdin.close()
                 await asyncio.wait_for(proc.wait(), 3)

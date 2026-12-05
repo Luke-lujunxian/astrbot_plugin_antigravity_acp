@@ -136,9 +136,11 @@ class LoginFlow:
         try:
             async with asyncio.timeout_at(self.expires_at):
                 info = await discover(self.settings)
-                env = build_child_env(self.settings)
                 if info.supports_login is None:
-                    help_text = await capture([info.binary, "acp", "--help"], self.settings.startup_timeout, env=env)
+                    help_text = await capture(
+                        [info.binary, "acp", "--help"], self.settings.startup_timeout,
+                        env=build_child_env(self.settings, purpose="probe"),
+                    )
                     supports_login = "--login" in help_text
                 else:
                     supports_login = info.supports_login
@@ -149,7 +151,10 @@ class LoginFlow:
                     # Do not override HOME or app-data: login and the default
                     # runtime keyring/file bridge must refer to the same user.
                     try:
-                        self.proc = await spawn([info.binary, "acp", "--login"], Path(directory), env=env)
+                        self.proc = await spawn(
+                            [info.binary, "acp", "--login"], Path(directory),
+                            env=build_child_env(self.settings, purpose="login"),
+                        )
                         ready = asyncio.Event()
                         readers = [asyncio.create_task(self._drain(stream, ready)) for stream in (self.proc.stdout, self.proc.stderr)]
                         exited = asyncio.create_task(self.proc.wait())
