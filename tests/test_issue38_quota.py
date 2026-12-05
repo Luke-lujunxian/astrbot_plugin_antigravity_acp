@@ -373,6 +373,8 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
     async def test_reset_crossing_marks_snapshot_stale_once_and_respects_cooldown(self):
         self.version.return_value = "1.5.25"
         clock = self.enterContext(patch.object(quota, "datetime", wraps=datetime))
+        monotonic = self.enterContext(patch.object(quota, "time")).monotonic
+        monotonic.return_value = 100.0
         t0 = datetime(2026, 12, 5, 10, tzinfo=timezone.utc)
         reset = t0 + timedelta(seconds=10)
         self.groups[0]["buckets"][0]["reset_time"] = reset.isoformat()
@@ -389,7 +391,8 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.query.await_count, 2)
 
         self.query.side_effect = None
-        self.service.retry_after -= quota.RETRY_COOLDOWN_SECONDS
+        monotonic.return_value += quota.RETRY_COOLDOWN_SECONDS
+        self.assertEqual(self.service.snapshot()["retry_after_seconds"], 0)
         refreshed = await self.service.refresh()
         self.assertEqual(refreshed["fetched_at"], reset.isoformat())
         self.assertFalse(refreshed["stale"])
