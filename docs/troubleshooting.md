@@ -10,7 +10,7 @@
 
 | 症状 / 错误码 | 源码 | 测试 | 排障 |
 | --- | --- | --- | --- |
-| 找不到或启动失败 `NOT_INSTALLED` / `COMMAND_NOT_FOUND` / `PERMISSION` / `LAUNCH` / `STARTUP_EXIT` / `CLI_WRAPPER` | [process.py](../agy_provider/process.py)、[paths.py](../agy_provider/paths.py)、[windows_job.py](../agy_provider/windows_job.py) | [启动与清理](../tests/test_process_hardening.py)、[路径](../tests/test_paths.py)、[启动诊断](../tests/test_diagnostics.py)、[ACP 握手与包装脚本](../tests/test_acp.py) | [同用户检测](#无生成检测与实际服务对照) |
+| 找不到或启动失败 `NOT_INSTALLED` / `COMMAND_NOT_FOUND` / `PERMISSION` / `LAUNCH` / `STARTUP_EXIT` / `CLI_WRAPPER` | [process.py](../agy_provider/process.py)、[paths.py](../agy_provider/paths.py)、[windows_job.py](../agy_provider/windows_job.py) | [启动与清理](../tests/test_process_hardening.py)、[路径](../tests/test_paths.py)、[启动诊断](../tests/test_diagnostics.py)、[ACP 握手与包装脚本](../tests/test_acp.py)、[子进程环境](../tests/test_child_env.py) | [同用户检测](#无生成检测与实际服务对照)、[环境变量缺失](#cli-因缺少环境变量失败) |
 | `AUTH` / `AUTH_BRIDGE`、登录后仍无模型 | [auth.py](../agy_provider/auth.py)、[login.py](../agy_provider/login.py)、[probe.py](../agy_provider/probe.py) | [认证](../tests/test_auth_config.py)、[登录](../tests/test_login.py)、[自检](../tests/test_diagnostics.py) | [启动与登录](#启动登录与模型设置) |
 | `MODEL` / `NO_MODELS`、默认路由异常、漂移、`REFERENCE_BLOCKED`、保存部分成功 | [onboarding.py](../agy_provider/onboarding.py)、[routing.py](../agy_provider/routing.py)、[main.py](../main.py) | [路由](../tests/test_routing.py)、[设置](../tests/test_onboarding.py)、[初始化](../tests/test_main_init.py)、[DOM](../tests/setup.test.mjs) | [模型设置](#启动登录与模型设置) |
 | `RATE_LIMIT` / `QUOTA`、重试告警出现在正文、#14/#19 | [notices.py](../agy_provider/notices.py)、[errors.py](../agy_provider/errors.py)、[failure_guard.py](../agy_provider/failure_guard.py)、[system_prompt.py](../agy_provider/system_prompt.py) | [告警](../tests/test_notices.py)、[候选](../tests/test_content_429.py)、[宿主能力声明](../tests/test_system_prompt.py)、[Safe Mode](../tests/test_safe_mode_rule.py)、[冷却](../tests/test_failure_guard.py) | [429](#rate_limit--quota-与-14) |
@@ -21,7 +21,6 @@
 | `TOOL_CONTEXT` / `TOOL_HISTORY`、工具图片续轮、步数用尽或交接后发生重放 | [host_compat.py](../agy_provider/host_compat.py) `max_steps_notice`、[provider.py](../agy_provider/provider.py)、[messages.py](../agy_provider/messages.py) `tool_continuation_tail`、[tool_turn.py](../agy_provider/tool_turn.py) | [图片回填与收尾](../tests/test_tool_pipeline.py)、[runner fallback](../tests/test_host_replay.py)、[副作用](../tests/test_b06_side_effects.py) | [工具图片](#工具图片与监控)、[步数收尾](#步数耗尽后的收尾) |
 | `IMAGE_PATH 图片不在已授权媒体目录内`，带附加图片的消息整轮 fallback | [media.py](../agy_provider/media.py) `_local` 与 `media_roots` 校验 | [test_auth_config.py](../tests/test_auth_config.py)、[test_b07_b08_regressions.py](../tests/test_b07_b08_regressions.py) | — |
 | `UNSUPPORTED` 且 `agy_customizations_mode=minimal`，或自检通过但对话全 `UNSUPPORTED` | [probe.py](../agy_provider/probe.py)、[onboarding.py](../agy_provider/onboarding.py) `next_step`、[process.py](../agy_provider/process.py) `launch_args` | [自检](../tests/test_diagnostics.py)、[握手](../tests/test_acp.py) | 改回 `inherit` 后重载；旧 CLI 不支持 `--include-default-customizations` |
-
 | `history_rewrite` 频发、图片重复或丢失 | [messages.py](../agy_provider/messages.py)、[sessions.py](../agy_provider/sessions.py)、[media.py](../agy_provider/media.py) | [会话池](../tests/test_sessions.py)、[模式](../tests/test_tools_mode.py)、[历史图片](../tests/test_prompt_images.py)、[媒体](../tests/test_media.py) | [会话复用](#会话复用与历史重写)、[图片检查](#工具图片与监控) |
 | 额度为空、过期或登录中 `LOGIN_BUSY` | [quota.py](../agy_provider/quota.py)、[onboarding.py](../agy_provider/onboarding.py)、[app.js](../views/setup/app.js) | [缓存与环境](../tests/test_issue38_quota.py)、[端点与 CSRF](../tests/test_onboarding.py)、[页面刷新](../tests/setup.test.mjs) | [额度与统计](#额度与统计) |
 | `STORAGE_UNAVAILABLE`、「仅内存统计」、监控 401/403 | [monitoring.py](../agy_provider/monitoring.py)、[daily_usage.py](../agy_provider/daily_usage.py)、[turn_history.py](../agy_provider/turn_history.py)、[telemetry.py](../agy_provider/telemetry.py) | [监控](../tests/test_monitoring.py)、[每日](../tests/test_issue38_daily.py)、[明细](../tests/test_turn_history.py)、[失败记录](../tests/test_failure_events.py) | [额度与统计](#额度与统计) |
@@ -38,13 +37,17 @@
 python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 ```
 
-独立 probe 继承终端代理，附加参数仅 `--data-root`。终端通过而面板失败时，对比服务的用户/HOME、command、代理与数据根。probe 退出 0 表示检查通过，2 为阻塞；报告里的 `exit_code` 来自 CLI，仍须结合握手/目录阶段。
+独立 probe 以 `inherit` 模式传递终端白名单内的代理变量，可用 `--data-root` 指向插件实际数据根。对照服务时核对用户/HOME、`command`、代理模式与数据根。probe 退出 0 表示检查通过，2 为阻塞。报告里的 `exit_code` 来自 CLI，仍须结合握手/目录阶段。
 
 `PERMISSION` 在 POSIX 上会区分缺少执行权限位、已有执行位但无法执行，以及路径访问失败。同目录可执行的数字后缀 `.old` 备份是自更新失权的线索。确认文件来源后，可按安装方式手动恢复服务用户所需的执行位。已有执行位时，检查文件归属、父目录权限、ACL 及挂载点的 `noexec` 选项。
 
 `NETWORK`、`TLS`、`TIMEOUT` 先查阶段、出口/DNS、证书、代理与时限；`PROXY_AUTH` / `PROXY` 查 407、代理协议和容器可达性。`TRANSPORT` / `PROTOCOL` 查 JSON-RPC、EOF 和实际退出码。显式 RPC 错误不被泛化 stderr 覆盖，只有同阶段已识别的 stderr 信号才可辅助细化通用错误。通用 `-32000` 或 403 无法单独判断登录或封禁。错误映射见 [errors.py](../agy_provider/errors.py)。
 
 `AUTH` 表示认证检查未通过。此前已登录时，先核对 AstrBot 运行环境的代理和 Google 认证域名连通性，再重新检测。首次登录或确认授权失效时，用 AstrBot 服务用户完成官方登录。登录命令成功后仍需通过 ACP 会话检查。
+
+### CLI 因缺少环境变量失败
+
+终端直接运行 `agy` 成功而插件失败时，先按脱敏 `stage` 确定失败来自版本/帮助探测、登录、会话还是额度查询。在 AstrBot 实际服务用户与容器内，核对该用途所需的白名单键是否可用，检查 `PATH`、用户与临时目录、容器内代理可达性及 CA 路径可读性。认证依赖桌面会话时，按平台核对认证定位信息。只在服务环境补齐所需的白名单变量。若自定义包装脚本依赖未放行变量，改用官方原生可执行文件的绝对路径。报告仅记录缺失的键名与脱敏错误码，禁止输出完整环境或带凭据的代理 URL。白名单以 [process.py](../agy_provider/process.py) 的 `build_child_env()` 为准。
 
 ## RATE_LIMIT / QUOTA 与 #14
 

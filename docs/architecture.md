@@ -56,6 +56,14 @@ AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。�
 - [onboarding.py](../agy_provider/onboarding.py) 管理检测、缓存和宿主模型保存，[routing.py](../agy_provider/routing.py) 读取及修复路由。端点见[模型管理](api.md#模型管理与路由)。
 - [telemetry.py](../agy_provider/telemetry.py) 区分 `reported`（取得 usage）、`not_sent`（未发模型 prompt，可记零）、`unavailable`（已发出，缺失量保持 `null`）。[monitoring.py](../agy_provider/monitoring.py) 只读本地快照，[quota.py](../agy_provider/quota.py) 是独立的官方 CLI 额度查询服务：CLI ≥ 1.5.22 使用官方子命令 `agy usage --json`，CLI 1.5.17～1.5.21 保留兼容旧版 `-p "/usage"`，统一投影结构并支持 60s 缓存、singleflight 并发合并、指数退避冷却与重置边界复核。
 
+### CLI 子进程环境隔离
+
+每次启动由 [process.py](../agy_provider/process.py) 的 `build_child_env(settings, purpose=...)` 先确定白名单，再读取允许的宿主值。`probe` 用于版本与帮助探测，保留运行路径、用户/配置及临时目录、本地化、代理和 CA 等变量。`login`、`session` 与 `quota` 由 [login.py](../agy_provider/login.py)、[transport.py](../agy_provider/transport.py) 与 [quota.py](../agy_provider/quota.py) 使用，额外允许对应平台的认证会话信息。Windows 的系统和用户配置目录属于各用途的基础环境。`spawn()` 未收到显式环境时与 `taskkill` 降级路径均使用基础白名单。
+
+`proxy_mode=inherit` 只沿用白名单内的宿主代理键。`custom` 仅向 CLI 子进程注入 `proxy_url`，并设置回环例外 `localhost,127.0.0.1,::1`。`direct` 省去代理服务器变量并保留已有的 `NO_PROXY` 例外。POSIX 精确匹配键名，保留允许的代理键大小写变体，Windows 统一为大写键。认证代理 URL 可含凭据，禁止记录或打印。见[安全卫生](security-hygiene.md#cli-子进程环境隔离)。
+
+CLI 发现时，版本与帮助各自的 stdout/stderr 读取上限为每流 64 KiB。版本输出去除首尾空白后取首行的前 120 个字符，经版本语法匹配后才缓存为版本，无法识别时记 `unknown`。
+
 ### 设置页前端模块
 
 [views/setup/](../views/setup/) 直接分发原生 HTML/CSS/JS，无需构建工具。[index.html](../views/setup/index.html) 以 `type="module"` 加载 [app.js](../views/setup/app.js)，由 `mountSetupPage()` 装配模块、协调切页、轮询与页面生命周期。[modules/](../views/setup/modules/) 中的 `state.js`、`dom.js`、`theme.js`、`api.js`、`clipboard.js` 和 `formatters.js` 提供共享状态、DOM、主题、bridge 请求、复制和格式化。功能模块为 `providers.js`、`tool-policy.js`、`environment.js`、`quota.js`、`monitor.js`、`sessions.js`、`turn-history.js`、`daily-usage.js` 和 `diagnostics.js`。语法与交互检查见[定向回归](testing.md#定向回归)。
@@ -86,7 +94,7 @@ AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。�
 
 完整默认值和范围见 [_conf_schema.json](../_conf_schema.json)、[Settings.from_dict()](../agy_provider/config.py)。
 
-- `command` 留空自动发现，显式值为原生可执行绝对路径。`proxy_mode=inherit/custom/direct` 中 custom 仅注入 CLI 子进程。隔离 `--gemini-dir`、`--app-data-dir` 和工作目录。POSIX 使用进程组，Windows 用 Job Object 并保留 `taskkill /T` 降级。进程启动与 Job Object 绑定并非原子操作，宿主被强杀后仍可能残留子进程。
+- `command` 留空自动发现，显式值为原生可执行绝对路径。代理和证书变量按[子进程白名单](#cli-子进程环境隔离)传递。隔离 `--gemini-dir`、`--app-data-dir` 和工作目录。POSIX 使用进程组，Windows 用 Job Object 并保留 `taskkill /T` 降级。进程启动与 Job Object 绑定并非原子操作，宿主被强杀后仍可能残留子进程。
 - `enable_tools`、`enable_images` 默认关闭。工具模式 `inherit/chat/tools` 受总闸控制；MCP 需实际 ToolSet、宿主会话身份及取消信号，图片需宿主 `image` 模态及 CLI 能力。当前图片遵守 [media.py](../agy_provider/media.py) 的格式/CRC、根目录、SSRF、大小和像素预算。
 - `agy_thought_level` 调用覆盖优先于实例设置，`default` 继承全局，全局也为 `default` 则使用 CLI 默认。可用模型/选项由 [models.py](../agy_provider/models.py) 核验。`agy_customizations_mode=minimal` 在支持该参数的默认 agent（覆盖纯聊天、工具会话与 `probe` 自检）上附加 `--include-default-customizations=false`，不支持时自检与会话均报 `UNSUPPORTED`，真实 A/B 另验。
 

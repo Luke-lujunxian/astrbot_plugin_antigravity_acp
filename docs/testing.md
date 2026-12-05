@@ -5,7 +5,7 @@
 ## 开发流程
 
 1. 写清任务范围、基线 SHA、复现与验收条件。先看 Issue 正文和评论，保护原有改动，避免无关重构。历史描述需用源码核对。并行 Agent 各用独立分支或 worktree，约定模块与文件归属、接口依赖及集成顺序。
-2. 用合成输入固定失败阶段，保留改动前证据；行为修复加必要回归，保持认证、权限、隔离和防重放断言。先跑定向测试，确认加载了预期用例。
+2. 用合成输入固定失败阶段，保留改动前证据；行为修复加必要回归，保持认证、权限、隔离和防重放断言。先跑定向测试，确认加载了预期用例。CLI 探测、缺失或降级路径的离线测试须把 `PATH`、`HOME`/`Path.home()`、`LOCALAPPDATA` 等默认查找目录显式隔离到临时空目录；仅 mock `shutil.which` 时底层 `stat` 探针仍会命中宿主机真实 CLI。
 3. 行为变更再做全量离线检查。文档专项执行下方文档检查，按需要选择少量验证，通常无需全量回归或实机重测。
 4. 交付写明改动、依据、基线/交付 SHA、命令和结果、未知项、回滚方式。离线、CI、真实 CLI、宿主实机和生产分别记录。维护者补做实机后，在关联 PR 或当前证据索引更新日期、部署 SHA、环境、步骤及实际结果，缺项标未知。
 5. 高风险或指定任务须另附独立 Agent 审读，经维护者验收后方可合并，作者自审不能代替。
@@ -26,7 +26,7 @@
 | #33 会话和持久历史 | `python -m unittest tests.test_tools_mode tests.test_tool_pipeline tests.test_sessions -v` |
 | #14 / #19 告警与定点 system 兼容 | `python -m unittest tests.test_system_prompt tests.test_safe_mode_rule tests.test_content_429 tests.test_notices tests.test_failure_guard -v` |
 | #24 / #32 当前图片与历史占位 | `python -m unittest tests.test_prompt_images tests.test_media tests.test_b07_b08_regressions -v` |
-| CLI、登录与无生成检测 | `python -m unittest tests.test_acp tests.test_process_hardening tests.test_auth_config tests.test_login tests.test_diagnostics tests.test_onboarding tests.test_issue38_quota -v` |
+| CLI、登录与无生成检测 | `python -m unittest tests.test_acp tests.test_child_env tests.test_process_hardening tests.test_auth_config tests.test_login tests.test_diagnostics tests.test_onboarding tests.test_issue38_quota -v` |
 
 ### 宿主源码离线检查
 
@@ -97,6 +97,15 @@ git diff --check
 - **离线回归（Windows / Python 3.12.10 / Node 24.11.1）**：`tools/check_sensitive.py`、`compileall`、`node --check`、Node 前端测试、Python `unittest` 与 `git diff --check` 全绿；[tests/fixtures/issue38/quota_usage_v1522_sample.json](../tests/fixtures/issue38/quota_usage_v1522_sample.json) 为按实测结构脱敏投影的合成夹具。
 - **浏览器预览验收**：通过本地静态预览台挂载真实 `views/setup/` 与可控 mock bridge，验证控制台零报错、50 个资源全部 200、`official_fresh`（浅/深色、中英文、60s/120s/300s 切换、开关启停、手动刷新保留卡片）、`stale_timeout`、`unauth`、`legacy`、`unknown_fields` 及 `360px` 窄屏无溢出/重叠（代表性截图见 [quota-auto-refresh.png](assets/quota-auto-refresh.png)）。
 - **未验证边界**：CLI `1.5.17`～`1.5.21` 旧版本命令路径实机运行、真实 AstrBot iframe 宿主多标签长时运行、CI 矩阵与生产部署。
+
+### v0.12.0 CLI 子进程环境隔离验收
+
+- **审查与发布（2026-12-05）**。PR #87 经 Codex `gpt-6.2-sol/high` 独立审查并修复 5 项（1 中、4 低），审查修复提交为 `1fcb3b6`，合并提交为 `0d7d186`。发版提交 `9cfd907` 同步 `metadata.yaml`、`agy_provider/_version.py` 和 `CHANGELOG.md` 至 0.12.0，标签为 `v0.12.0`。[发行记录](../CHANGELOG.md#01202026-12-05)
+- **CI**。PR #87 的 `1fcb3b6` 在 Ubuntu/Windows × Python 3.11/3.12 矩阵、macOS 合成测试与 `--network=none` Docker 专项均通过。macOS 与断网容器专项使用合成 CLI 与 relay 夹具。[CI 工作流](../.github/workflows/test.yml)
+- **本地离线回归**。合并后 `python3 -W error::ResourceWarning -m unittest discover -s tests` 共 562 项，538 通过、24 跳过。`node --test tests/setup.test.mjs` 通过 96/96 项，`compileall`、`python tools/check_sensitive.py` 和 `git diff --check` 均通过。
+- **宿主 staging（2026-12-05，`shanghai`，AstrBot 4.30.0 / Python 3.12.16，`astrbot` 容器）**。容器内 staging 回归运行 562 项，结果为 OK，通过和跳过明细未记录。
+- **生产实机（同日，同宿主）**。替换插件目录前将 0.11.1 备份至 `/opt/astrbot/backups/`。部署 0.12.0 后，插件加载、`host_compat` 安装和 `agy_acp` 注册均成功，`GET setup/status` 与 `GET monitor/quota` 均返回 200。webchat 验收客户端用自签 JWT 接入 `/api/v1/unified-chat/ws`，经 AstrBot 和官方 CLI 收到真实回复，单轮 TTFT 7.34 s、全程 8.52 s。
+- **未验证边界**。Windows/macOS 实机（Windows Job Object 与 `taskkill`、macOS 钥匙串）、企业认证代理与自签 CA、`--network=none` Docker 生产方式、生产 QQ 端到端工具链及长期高并发。真实 iframe 完整交互矩阵和生产延迟分布仍待验证。
 
 ## 交付报告
 

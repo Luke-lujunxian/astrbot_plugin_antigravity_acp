@@ -27,11 +27,13 @@
 | #24 `messages.py` / `media.py` | 历史图仅作哈希占位、当前轮图片才当 ACP 附件；这属于历史重放正确性，不是可以随宿主升级直接删除的兼容层 |
 | `failure_guard.py` / `telemetry.py` | 限流/配额冷却与候选 429 遥测是本地防雪崩和观测机制；`content_429_candidate` **不证明**上游 429 的根因 |
 | `media.py` | 图片 CRC、大小、目录和 SSRF 校验是输入安全边界，不能为了兼容截图或解决预检而绕开 |
+| PR #87 [process.py](../agy_provider/process.py) | CLI 各用途按白名单构造环境。Windows 各用途保留 `SYSTEMROOT`、`USERPROFILE`、`APPDATA` 等系统和用户配置目录，键名不区分大小写并统一为大写。macOS 的登录、会话与额度查询保留 `__CF_USER_TEXT_ENCODING`，Linux 的相应用途保留 `XDG_RUNTIME_DIR`、`DBUS_SESSION_BUS_ADDRESS` 及 `DISPLAY`、`WAYLAND_DISPLAY`、`XAUTHORITY`。`probe` 不显式传入这些 POSIX 认证变量。 |
 
 ## 仍需关注的验证边界
 
 - **历史图片预算（#32）**：v0.8.0 历史媒体仅占位并保留指纹，当前附件执行媒体校验及预算；不能以跳过当前图片校验或损坏会话复用指纹作为后续修复。实机证据范围见[状态索引](plan-status.md)。
-- **4.30 其余实机边界**。正式版 `b6dfe22` 与 beta.2 `6ee16ac` 的 manager 文件相同；正式版 runner `step()` 优先读取 `LLMResponse.context_token_usage`，工具图片回填增加 `tool_result_index` 和 `_turn_continuation`。2026-12-02 已完成官方 4.30.0 镜像 staging 冒烟与 `shanghai` 生产升级实机验收（插件 0.10.0 加载、host_compat、CLI 检测与消息发送），宿主范围放宽到 `>=4.29.4,<4.31`；真实 iframe 完整交互矩阵、QQ 端到端工具链、Windows/macOS 实机、长期高并发与生产延迟仍待对应实机证据。
+- **4.30 其余实机边界**。正式版 `b6dfe22` 与 beta.2 `6ee16ac` 的 manager 文件相同；正式版 runner `step()` 优先读取 `LLMResponse.context_token_usage`，工具图片回填增加 `tool_result_index` 和 `_turn_continuation`。2026-12-02 已完成官方 4.30.0 镜像 staging 冒烟与 `shanghai` 生产升级实机验收（插件 0.10.0 加载、host_compat、CLI 检测与消息发送），宿主范围放宽到 `>=4.29.4,<4.31`。真实 iframe 完整交互矩阵、QQ 端到端工具链、长期高并发与生产延迟分布仍待对应实机证据。
+- **v0.12.0 子进程环境**。`shanghai` 的 Linux 生产容器通过真实 webchat 冒烟。Windows 矩阵与 macOS 合成测试覆盖环境映射。macOS 启动器可自行生成默认 CF 用户编码，测试核对插件传入的值。Windows 的 Job Object、`taskkill` 与 macOS 钥匙串仍待实机验收。见[v0.12.0 验收](testing.md#v0120-cli-子进程环境隔离验收)。
 - 新版可能让旧补丁不再触发；应先用诊断或测试记录命中率与真实模板，再逐项退役，不要一次性全删。
 
 见[无工具收尾与超时恢复](architecture.md#无工具收尾与超时恢复)和[故障定位索引](troubleshooting.md#故障定位索引)。
