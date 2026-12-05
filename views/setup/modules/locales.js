@@ -114,7 +114,9 @@ export const zh = {
   "ui112": "确认重建",
   "ui113": "聊天管理员指令",
   "ui114": "关闭",
-  "ui115": "仅限 AstrBot 管理员在插件启用且消息分发给插件的私聊或群聊中使用；非管理员将收到固定拒绝提示。"
+  "ui115": "仅限 AstrBot 管理员在插件启用且消息分发给插件的私聊或群聊中使用；非管理员将收到固定拒绝提示。",
+  "ui116": "自动刷新",
+  "ui117": "自动刷新间隔"
 };
 export const en = {
   "ui1": "Connecting…",
@@ -231,7 +233,9 @@ export const en = {
   "ui112": "Rebuild session",
   "ui113": "Admin chat commands",
   "ui114": "Close",
-  "ui115": "Available only to AstrBot administrators when the plugin is enabled and receives messages from the current private or group chat. Other users receive a fixed denial message."
+  "ui115": "Available only to AstrBot administrators when the plugin is enabled and receives messages from the current private or group chat. Other users receive a fixed denial message.",
+  "ui116": "Auto-refresh",
+  "ui117": "Auto-refresh interval"
 };
 export const messages = {
   "正在同步…": "Syncing…",
@@ -729,7 +733,18 @@ export const messages = {
   "时间未报告": "Time not reported",
   "刚刚": "Just now",
   "重置时间：不适用": "Reset time: not applicable",
-  "重置时间：未知": "Reset time: unknown"
+  "重置时间：未知": "Reset time: unknown",
+  "官方 agy usage": "Official agy usage",
+  "旧版 /usage": "Legacy /usage",
+  "未登录": "Not signed in",
+  "自动刷新已关闭，可随时点击「刷新额度」": "Auto-refresh is off. Select Refresh quota anytime.",
+  "当前 CLI 仅支持旧版 /usage 手动查询；升级至 1.5.22+ 可开启自动刷新": "This CLI version only supports manual legacy /usage checks. Upgrade to 1.5.22+ for auto-refresh.",
+  "当前状态需处理后手动点击「刷新额度」": "Resolve this issue, then select Refresh quota manually.",
+  "官方登录进行中，已暂停自动刷新": "Sign-in is in progress; auto-refresh is paused.",
+  "正在等待版本检测以确认是否支持自动刷新": "Waiting for CLI version check to determine auto-refresh support.",
+  "当前已保留上次有效额度数据，可等待自动或手动重试。": "Showing the last valid quota snapshot; retry shortly.",
+  "额度缓存格式异常，已保留上次有效结果，请稍后重试。": "Unexpected cached quota format; keeping the last valid result.",
+  "额度刷新返回格式异常，已保留上次有效结果，请稍后重试。": "Unexpected quota refresh format; keeping the last valid result."
 };
 export const templates = {
   "{0} 个可用模型": "{0} available models",
@@ -832,7 +847,9 @@ export const templates = {
   "{0} 天后重置": "Resets in {0}d",
   "{0} 小时 {1} 分钟后重置": "Resets in {0}h {1}m",
   "{0} 小时后重置": "Resets in {0}h",
-  "{0} 分钟后重置": "Resets in {0}m"
+  "{0} 分钟后重置": "Resets in {0}m",
+  "自动刷新已开启 · 每 {0} 秒（页面可见时）": "Auto-refresh on · every {0}s (while visible)",
+  "将在约 {0} 秒后自动重试": "Auto-retry in about {0}s"
 };
 
 // Human-readable diagnostic headings; sanitized field values and codes stay as-is.
@@ -904,5 +921,6 @@ export const reportMessages = {
   "额度诊断: 未知": "Quota diagnostics: Unknown",
   "能力状态: {0} · CLI 版本: {1}": "Capability: {0} · CLI version: {1}",
   "额度获取时间: {0} · 快照标记过期={1} · 额度组数={2}": "Quota fetched at: {0} · stale={1} · quota groups={2}",
-  "错误码: {0}": "Error code: {0}"
+  "错误码: {0}": "Error code: {0}",
+  "查询方式: {0} · 自动刷新支持={1}": "Query method: {0} · Auto-refresh supported={1}"
 };

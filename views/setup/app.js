@@ -28,7 +28,7 @@ export async function mountSetupPage({
   const environment = mountEnvironment({window, dom, store, action, copy, copyText, toast});
   const providers = mountProviders({document, Option, dom, store, api, action, showError, recover, copyText});
   const policy = mountToolPolicy({Option, dom, store, api, recover, toast});
-  const quota = mountQuota({dom, store, api, setTimeout, clearTimeout, recover});
+  const quota = mountQuota({window, dom, store, api, setTimeout, clearTimeout, recover});
   const daily = mountDailyUsage({Option, dom, store, api, recover});
   const sessions = mountSessions({dom, store, api, recover});
   const monitor = mountMonitor({
@@ -146,10 +146,12 @@ export async function mountSetupPage({
       daily.invalidateDaily({clear: true});
       showError(t("插件已重载，请核对最新状态后重新确认操作。"));
     }
-    if (rotated || loginChanged) {
+    if (rotated || (loginChanged && quota.canInvalidateForLogin(data.quota_diagnostic, quotaRequest))) {
       if (!rotated) clearFeedback();
       quota.invalidateQuota({clearDiagnostic: true, detachPost: rotated, resetCliRevision: rotated});
       quotaRequest = quota.nextRequest();
+    } else if (loginChanged) {
+      clearFeedback();
     }
     policy.syncToolPolicyFromServer(data.tool_policy);
     quota.acceptSetupDiagnostic(data.quota_diagnostic, quotaRequest);
@@ -300,6 +302,7 @@ export async function mountSetupPage({
     daily.invalidateDaily({clear: !persisted});
     quota.invalidateQuota({clearDiagnostic: !persisted, detachPost: true, repaint: false, resetCliRevision: !persisted});
     if (!persisted) {
+      quota.dispose();
       providers.invalidateCatalog();
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -372,6 +375,8 @@ export async function mountSetupPage({
     badge("monitor-badge", t("不可用"));
     $("monitor-message").textContent = t("请从 AstrBot 管理面板打开运行监控。");
     badge("quota-badge", t("不可用"));
+    $("quota-auto-switch").disabled = true;
+    for (const sec of [60, 120, 300]) $(`quota-interval-${sec}`).disabled = true;
     $("quota-body").replaceChildren(el("div", "quota-empty", t("请从 AstrBot 管理面板打开后查看账号额度。")));
   }
   const language = mountLanguage({window, document, navigator, onChange: () => {

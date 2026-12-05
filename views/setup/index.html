@@ -124,8 +124,20 @@
           <div class="card-title">
             <h2 id="quota-heading" data-i18n="ui34">账号额度</h2>
             <span id="quota-badge" class="badge" role="status" data-i18n="ui35">未查询</span>
+            <span id="quota-source-tag" class="tag" hidden></span>
           </div>
-          <div class="card-head-actions">
+          <div class="card-head-actions quota-controls">
+            <div id="quota-auto-controls" class="quota-auto-controls">
+              <label class="quota-switch-label" for="quota-auto-switch">
+                <input id="quota-auto-switch" class="quota-switch-input" type="checkbox" switch role="switch" checked>
+                <span id="quota-auto-label" class="quota-auto-label" data-i18n="ui116">自动刷新</span>
+              </label>
+              <div id="quota-interval-group" class="seg-group" role="group" aria-label="自动刷新间隔" data-i18n-aria-label="ui117">
+                <button id="quota-interval-60" class="seg-btn is-active" type="button" aria-pressed="true" data-interval="60">60s</button>
+                <button id="quota-interval-120" class="seg-btn" type="button" aria-pressed="false" data-interval="120">120s</button>
+                <button id="quota-interval-300" class="seg-btn" type="button" aria-pressed="false" data-interval="300">300s</button>
+              </div>
+            </div>
             <span id="quota-updated" class="small"></span>
             <button id="quota-refresh" class="btn btn-sm" type="button" disabled data-i18n="ui36">刷新额度</button>
           </div>
@@ -133,7 +145,10 @@
         <div class="card-body">
           <div id="quota-alert" class="alert alert-warn" role="alert" hidden></div>
           <div id="quota-body" class="quota-body"></div>
-          <p id="quota-meta" class="small"></p>
+          <div class="quota-footer">
+            <p id="quota-meta" class="small"></p>
+            <p id="quota-refresh-status" class="small quota-refresh-status" hidden></p>
+          </div>
         </div>
       </section>
 

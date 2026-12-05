@@ -101,6 +101,11 @@ export const quotaBucketNameLabels = {
   "Monthly Limit Remaining": "每月剩余",
 };
 
+export const quotaQueryMethodLabels = {
+  usage_subcommand: "官方 agy usage",
+  legacy_slash_usage: "旧版 /usage",
+};
+
 export const toolPolicyChoiceLabels = {
   deny: "拒绝",
   allow_once: "单次允许",
@@ -140,6 +145,11 @@ export function formatQuotaError(error) {
 export function formatQuotaWindow(win) {
   if (typeof win !== "string" || !win.trim()) return "";
   return t(quotaWindowLabels[win]) || win;
+}
+
+export function formatQuotaQueryMethod(method) {
+  if (typeof method !== "string" || !Object.hasOwn(quotaQueryMethodLabels, method)) return "";
+  return t(quotaQueryMethodLabels[method]);
 }
 
 export function globalEffortText(globalEffort = "default") {
@@ -231,14 +241,13 @@ export function latestServiceObservation(config, monitor) {
 }
 
 export function formatQuotaFraction(fraction) {
-  if (typeof fraction !== "number" || !Number.isFinite(fraction)) {
-    return {valid: false, text: "未知", pct: null, level: "unknown"};
+  if (typeof fraction !== "number" || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) {
+    return {valid: false, text: t("未知"), pct: null, level: "unknown"};
   }
-  const clamped = Math.max(0, Math.min(1, fraction));
-  const pct = clamped * 100;
+  const pct = fraction * 100;
   const rounded = Math.round(pct);
   const text = Math.abs(pct - rounded) < 0.05 ? `${rounded}%` : `${pct.toFixed(1)}%`;
-  const level = clamped <= 0.15 ? "low" : clamped <= 0.4 ? "warn" : "ok";
+  const level = fraction <= 0.15 ? "low" : fraction <= 0.4 ? "warn" : "ok";
   return {valid: true, text, pct, level};
 }
 
