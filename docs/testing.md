@@ -91,6 +91,13 @@ git diff --check
 - **CI**：[PR #81 回归](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/47123197439) 的 Ubuntu、Windows × Python 3.11、3.12 和 AstrBot 4.29.4 runner 契约检查通过。
 - **真实 CLI 与宿主环境**：2026-12-03，Linux AstrBot 4.29.4 容器、Python 3.12.13、官方 AGY CLI 1.5.23。以 `e53f3d3` 的 Provider 与真实 AstrBot `ToolSet` 做隔离测试：模型调用无副作用的 echo 工具；回填前从同一轮移除该工具；模型在续轮正确返回只存在于工具结果中的校验值。未替换生产插件，未测试 `meme_manager` 与 QQ 端到端流程；撤掉后不能再调用的负向用例由离线测试覆盖。
 
+### v0.11.1 官方额度查询与自动刷新验收
+
+- **官方 CLI 隔离实测（2026-12-05，`xiaoyu` `astrbot` 容器，官方 CLI `1.5.25`）**：串行低频实测 `agy usage --json`（5921 ms / 6159 ms）、`agy usage --output-format json`（5940 ms）与 `agy -p "/usage" --output-format json`（5922 ms / 6624 ms），5 次均退出码 `0`、`num_turns=0`、五项 token 全为 `0`、未观测到 429 提示；临时空白 `HOME` 下未登录退出码 `1`（stderr 提示 `Please sign in ...`），未知参数退出码 `2`（stderr 含 `flags provided but not defined:`），未修改生产配置或插件。
+- **离线回归（Windows / Python 3.12.10 / Node 24.11.1）**：`tools/check_sensitive.py`、`compileall`、`node --check`、Node 前端测试、Python `unittest` 与 `git diff --check` 全绿；[tests/fixtures/issue38/quota_usage_v1522_sample.json](../tests/fixtures/issue38/quota_usage_v1522_sample.json) 为按实测结构脱敏投影的合成夹具。
+- **浏览器预览验收**：通过本地静态预览台挂载真实 `views/setup/` 与可控 mock bridge，验证控制台零报错、50 个资源全部 200、`official_fresh`（浅/深色、中英文、60s/120s/300s 切换、开关启停、手动刷新保留卡片）、`stale_timeout`、`unauth`、`legacy`、`unknown_fields` 及 `360px` 窄屏无溢出/重叠（代表性截图见 [quota-auto-refresh.png](assets/quota-auto-refresh.png)）。
+- **未验证边界**：CLI `1.5.17`～`1.5.21` 旧版本命令路径实机运行、真实 AstrBot iframe 宿主多标签长时运行、CI 矩阵与生产部署。
+
 ## 交付报告
 
 按改动范围写基线/交付 SHA、源码和测试依据、命令/退出码及各环境结果，列出仍未知的事项和回滚路径。文档提交可直接 revert。行为回滚保留宿主配置、登录态及统计文件。

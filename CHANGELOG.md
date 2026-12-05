@@ -1,5 +1,21 @@
 # 变更记录
 
+## 0.11.1（2026-12-05）
+
+- **官方独立额度命令适配（`agy usage --json`）**：
+  - CLI ≥ `1.5.22` 默认改用官方独立子命令 `agy usage --json`，CLI `1.5.17`～`1.5.21` 保留兼容旧版 `agy -p "/usage" --output-format json`，低于 `1.5.17` 继续拒绝启动。
+  - 统一数据解析层 `_parse_quota_payload()` 兼容官方包壳及无 `command` 包装返回，保留 `num_turns == 0` 校验、有限范围校验、认证环境/CLI 文件变更隔离、代理配置、30 秒超时与子进程清理；新版命令失败不回退重查旧版 `/usage`。
+  - 实测识别新版未登录 stderr（`Please sign in to ...`）为 `AUTH` 并清空旧账号缓存；正常返回忽略 stderr 后台噪声；暂态失败按 `60s -> 120s -> 240s -> 300s` 指数退避，`AUTH`/`NOT_INSTALLED`/`PERMISSION`/`UNSUPPORTED` 等非暂态错误设为 `retry_mode="manual"` 停止自动重试。
+  - 新增 `query_method`、`auto_refresh_supported`、`cache_ttl_seconds`、`retry_mode`、`retry_after_seconds`、`consecutive_failures` 与只读整数 `env_revision`（不向 `setup/status` 诊断摘要暴露 `login_env`）；`/agy quota` 文本输出补充查询来源标签。
+- **监控页自动额度刷新与面板优化**：
+  - 仅在 `query_method="usage_subcommand"` 且 `auto_refresh_supported=true` 时启用可见性感知自动刷新：默认开启、间隔 `60s`（支持切换 `120s` / `300s` 并通过 `localStorage` 持久化及跨标签同步），仅在监控页可见时运行；离开监控页、页面隐藏或卸载后暂停并清空定时器。
+  - 轮询与重置触发先通过 `GET monitor/quota` 检查缓存新鲜度，多标签/多管理员访问时直接复用有效缓存而不放大 CLI 调用；重置边界采用 `fetched_at < reset_time <= now_utc` 仅自动复核一次，防止过期重置时间死循环。
+  - 卡片新增来源标签、自动刷新开关/间隔分段按钮与状态说明；刷新中保持已有额度组 DOM 不闪烁、不折叠抽屉；同环境暂态失败保留最后一次有效结果并明确标示「数据过期」；区分未登录（`AUTH`）、查询失败、旧版 CLI 禁用自动刷新及未知额度（显示「未知」而非 `0%`）；同步更新中英文界面与脱敏诊断报告。
+- **验证与限制**：
+  - 小鱼服务器容器真实官方 CLI `1.5.25` 隔离只读实测确认 `agy usage --json` 与 `-p "/usage"` 均退出码 `0`、`num_turns=0`、五项 token 全为 `0`，耗时 `5921–6159 ms`（旧方式 `5922–6624 ms`），未观测到 429 限流提示；空白 HOME 探测确认未登录退出 `1`、未知参数退出 `2`。
+  - 本地离线回归完成敏感扫描、字节编译、全部前端 JS 语法检查、`node --test tests/setup.test.mjs`（95/95 通过）、`python -m unittest discover -s tests`（共 549 项：516 通过、33 因 Windows 平台及可选宿主源码跳过）与 `git diff --check`，并经真实浏览器预览台验收桌面浅/深色、中英文、360px 窄屏与 5 种额度场景。
+  - **未验证**：CLI `1.5.17`～`1.5.21` 旧版本命令路径实机验证、多浏览器真实生产 AstrBot iframe 长期并发轮询、GitHub Actions Linux/Windows 矩阵及生产部署。无持久化 Schema 变更，可安全回退 `v0.11.0`。
+
 ## 0.11.0（2026-12-04）
 
 - ACP 面板新增中英文切换，首次跟随浏览器，手动选择后会记住。模型、会话、额度、监控及工具策略页面均提供英文界面。

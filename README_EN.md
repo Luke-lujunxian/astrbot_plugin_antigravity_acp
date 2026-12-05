@@ -15,7 +15,7 @@ Connect AstrBot to the official Google Antigravity CLI (`agy`) over ACP. The plu
 ## What it does
 
 - Connects to the official `agy acp` process over stdio and uses the models available to your signed-in account. Supports thinking effort, images sent directly by a user, and host-managed MCP tools.
-- Provides a dashboard for provider setup, session monitoring and controlled rebuilds, account quota, and local usage history. There is no Node.js build step for deployment.
+- Provides a dashboard for provider setup, session monitoring and controlled rebuilds, account quota (with visibility-aware auto-refresh on CLI ≥ 1.5.22), and local usage history. There is no Node.js build step for deployment.
 - Keeps the CLI's built-in terminal, write-file and browser tools disabled. Other built-in tools are denied by default. See the [Chinese README](README.md#features) for the narrow, version-specific exceptions.
 
 This is not a way to share a subscription, rotate accounts, bypass quotas, or impersonate a first-party client. The official CLI owns authentication; AstrBot controls approvals for its own tools.
@@ -54,7 +54,7 @@ This is not a way to share a subscription, rotate accounts, bypass quotas, or im
 
 - A `429` by itself is not proof of a ban. If the upstream client reports a clear account restriction, stop using the integration and check the official guidance.
 - The environment check, sign-in, model-catalog refresh, and controlled session rebuild do not generate a model response. AstrBot's provider connectivity test does and may consume quota.
-- Account quota comes from the CLI's `/usage`, not a native ACP quota interface. The local usage heatmap is not your Google account allowance.
+- Account quota uses the official standalone `agy usage --json` subcommand on CLI ≥ 1.5.22 (with compatibility preserved for legacy `-p "/usage"` on 1.5.17–1.5.21), rather than an ACP method. When `agy usage` is supported, the monitoring tab enables visibility-aware auto-refresh by default (60s / 120s / 300s configurable; pauses when hidden or off-tab) and performs a single check when a quota reset countdown elapses. There is no background polling when no dashboard view is open. The local usage heatmap is not your Google account allowance.
 - Images sent directly by users and images returned by MCP tools take different paths. AGY CLI 1.5.22 may turn tool-returned images into file paths the model cannot read. See [#78](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/78); the plugin does not work around that upstream limitation.
 - If a tool disappears after use and the next turn returns `TOOL_CONTEXT`, update to v0.10.3 or newer. A completed result can be forwarded without allowing the removed tool to run again. Other cases are in the [troubleshooting guide](docs/troubleshooting.md#tool_context-after-tool).
 

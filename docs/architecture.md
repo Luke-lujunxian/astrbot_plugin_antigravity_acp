@@ -54,13 +54,13 @@ AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。�
 
 - [auth.py](../agy_provider/auth.py) 只核验认证源元数据并链接单文件。源缺失可尝试原生认证，已有不安全文件报 `AUTH_BRIDGE`。[login.py](../agy_provider/login.py) 按发起者返回临时授权信息，将单行 code 交给官方 CLI。登录退出成功后仍需 [probe.py](../agy_provider/probe.py) 验证握手、会话与目录。
 - [onboarding.py](../agy_provider/onboarding.py) 管理检测、缓存和宿主模型保存，[routing.py](../agy_provider/routing.py) 读取及修复路由。端点见[模型管理](api.md#模型管理与路由)。
-- [telemetry.py](../agy_provider/telemetry.py) 区分 `reported`（取得 usage）、`not_sent`（未发模型 prompt，可记零）、`unavailable`（已发出，缺失量保持 `null`）。[monitoring.py](../agy_provider/monitoring.py) 只读本地快照，[quota.py](../agy_provider/quota.py) 是独立的官方 CLI 查询服务。
+- [telemetry.py](../agy_provider/telemetry.py) 区分 `reported`（取得 usage）、`not_sent`（未发模型 prompt，可记零）、`unavailable`（已发出，缺失量保持 `null`）。[monitoring.py](../agy_provider/monitoring.py) 只读本地快照，[quota.py](../agy_provider/quota.py) 是独立的官方 CLI 额度查询服务：CLI ≥ 1.5.22 使用官方子命令 `agy usage --json`，CLI 1.5.17～1.5.21 保留兼容旧版 `-p "/usage"`，统一投影结构并支持 60s 缓存、singleflight 并发合并、指数退避冷却与重置边界复核。
 
 ### 设置页前端模块
 
 [views/setup/](../views/setup/) 直接分发原生 HTML/CSS/JS，无需构建工具。[index.html](../views/setup/index.html) 以 `type="module"` 加载 [app.js](../views/setup/app.js)，由 `mountSetupPage()` 装配模块、协调切页、轮询与页面生命周期。[modules/](../views/setup/modules/) 中的 `state.js`、`dom.js`、`theme.js`、`api.js`、`clipboard.js` 和 `formatters.js` 提供共享状态、DOM、主题、bridge 请求、复制和格式化。功能模块为 `providers.js`、`tool-policy.js`、`environment.js`、`quota.js`、`monitor.js`、`sessions.js`、`turn-history.js`、`daily-usage.js` 和 `diagnostics.js`。语法与交互检查见[定向回归](testing.md#定向回归)。
 
-设置页通过 `AstrBotPluginView` 调用相对接口，不访问父页面 DOM 或 Dashboard token，本地存储仅用于非敏感主题偏好。默认页为运行监控，其余为模型管理、环境与认证、工具权限。受限 iframe 的复制降级见[排障](troubleshooting.md#工具图片与监控)。
+设置页通过 `AstrBotPluginView` 调用相对接口，不访问父页面 DOM 或 Dashboard token，本地存储仅用于非敏感界面偏好（主题、语言及支持新版官方额度查询时的自动刷新开关与间隔）。默认页为运行监控，其余为模型管理、环境与认证、工具权限。受限 iframe 的复制降级见[排障](troubleshooting.md#工具图片与监控)。
 
 ### 单会话受控退役
 

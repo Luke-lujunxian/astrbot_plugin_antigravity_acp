@@ -24,7 +24,7 @@ GET `setup/status` 返回 `cached_models`、`efforts_by_model`、`providers`、`
 
 保存依赖检测证据时，写入前复核 CLI 文件身份。来源写入、复用实例启用及携带检测证据的实例编辑在宿主资源锁内复核，检测后发生替换可使操作以 `CLI_CHANGED` 结束。
 
-`quota_diagnostic` 是现有额度缓存的摘要。服务端核对登录环境和 CLI 文件元数据；不读取令牌内容、不启动 CLI、不刷新额度。面板复制报告只使用已收到的快照，不发起请求。
+`quota_diagnostic` 是现有额度缓存的摘要（含 `cli_revision`、`env_revision`、`capability`、`cli_version`、`query_method`、`auto_refresh_supported`、`retry_mode`、`fetched_at`、`stale`、`groups_count`、`error_code`，不含 `login_env` 等环境指纹）。服务端核对登录环境和 CLI 文件元数据；不读取令牌内容、不启动 CLI、不刷新额度。面板复制报告只使用已收到的快照，不发起请求。
 
 | POST（均带 `csrf`） | 参数与行为 |
 | --- | --- |
@@ -63,15 +63,15 @@ GET `setup/status` 的 `tool_policy` 字段与 POST `setup/tool-policy` 的成�
 
 ## 官方 CLI 额度
 
-GET `monitor/quota` 仅读内存缓存并核验环境，不启动 CLI。进入监控、页面恢复或登录结束时先 GET，缺失或过期才尝试一次按需 POST。GET 失败、缺少面板就绪条件或登录忙碌时跳过自动 POST。常规监控轮询与重置倒计时不刷新额度。
+GET `monitor/quota` 仅读内存缓存并核验环境，不启动 CLI。进入监控、页面恢复或登录结束时先 GET，缺失或过期才尝试一次按需 POST。GET 失败、缺少面板就绪条件或登录忙碌时跳过自动 POST。常规监控轮询不触发额度查询；仅在 `query_method="usage_subcommand"`（CLI ≥ 1.5.22）且 `auto_refresh_supported=true` 时，面板会在监控页可见期间按本地偏好（默认开启，60/120/300 秒可调）先 GET 核对缓存新鲜度再按需刷新，并在某额度桶跨过 `fetched_at < reset_time <= now` 时触发一次复核，已过期重置时间不会循环重查。
 
-POST `setup/quota-refresh` 仅接受 `csrf` 与可选严格布尔值 `force`，省略或 `true` 跳过成功缓存和失败冷却。`force=false` 与 `/agy quota` 走 60 秒缓存；可观察的同一登录环境中，暂态失败冷却 60 秒，`AUTH`、`NOT_INSTALLED` 或 `UNSUPPORTED` 等待手动刷新或环境变化。并发合并。`QuotaService` 先检查 CLI ≥ 1.5.17，再在临时工作目录运行官方 `agy -p /usage --output-format json`，含版本检查总超时 30 秒。只接受 `usage` 命令结果，存在 `num_turns` 时必须为整数 0。子进程继承服务用户的认证环境，插件仅读认证文件元数据。代理由插件 `proxy_mode` 决定，`custom` 注入 `proxy_url`，`direct` 清除 HTTP/HTTPS/ALL 代理变量（含大小写），`inherit` 继承原环境。
+POST `setup/quota-refresh` 仅接受 `csrf` 与可选严格布尔值 `force`，省略或 `true` 跳过成功缓存和失败冷却。`force=false` 与 `/agy quota` 走 60 秒缓存；可观察的同一登录环境中，暂态失败按 `60s -> 120s -> 240s -> 300s` 指数退避，非暂态错误（`AUTH`、`NOT_INSTALLED`、`PERMISSION`、`UNSUPPORTED`）标记 `retry_mode="manual"` 等待手动刷新或环境变化。并发合并。`QuotaService` 复用已探明且未替换的 CLI 版本，CLI ≥ 1.5.22 使用官方 `agy usage --json`，CLI 1.5.17～1.5.21 保留兼容 `agy -p "/usage" --output-format json`，低于 1.5.17 拒绝启动并标 `unsupported`；新版命令失败时不回退到旧版 `/usage`。总超时 30 秒，仅接受 `usage` 命令结果，存在 `num_turns` 时必须为整数 0。子进程继承服务用户的认证环境，插件仅读认证文件元数据。代理由插件 `proxy_mode` 决定，`custom` 注入 `proxy_url`，`direct` 清除 HTTP/HTTPS/ALL 代理变量（含大小写），`inherit` 继承原环境。
 
-管理员可用 `/agy quota refresh` 跳过额度缓存和失败冷却，与 WebUI 手动刷新一样合并正在执行的查询。服务复用同一可执行文件已确认的版本，路径或文件元数据变化后重新探测。查询失败时，插件日志记录阶段、错误分类、可用的退出码和耗时。临时目录删除失败单独告警，已解析的额度仍可返回。
+管理员可用 `/agy quota refresh` 跳过额度缓存和失败冷却，与 WebUI 手动刷新一样合并正在执行的查询。服务复用同一可执行文件已确认的版本，路径或文件元数据变化后重新探测。查询失败时，插件日志记录方法、阶段、错误分类、可用的退出码和耗时。临时目录删除失败单独告警，已解析的额度仍可返回。
 
-快照为 schema v1，`source="official_cli"`。`fetched_at` 是实际 UTC 采样时间，初始为 `null`，`groups=[]`、`error=null`。`groups[]` 含 `name`、`models_shared` 和 `buckets`，每个 bucket 有 `id`、`name`、`window`、`remaining_fraction`（0–1）、`reset_time`（UTC 或 `null`）。同组共享额度，不推算绝对额度。`capability` 为 `unknown/supported/unsupported`，`cli_version` 可为 `null`。
+快照为 schema v1，`source="official_cli"`，包含 `login_env`、`cli_revision`、`env_revision`、`cli_version`、`capability`（`unknown/supported/unsupported`）、`query_method`（`usage_subcommand/legacy_slash_usage/unsupported/unknown`）、`auto_refresh_supported`、`cache_ttl_seconds`（60）、`retry_mode`（`none/cooldown/manual`）、`retry_after_seconds`、`consecutive_failures`、`fetched_at`、`stale`、`groups` 与 `error`。`fetched_at` 是实际 UTC 采样时间，初始为 `null`，`groups=[]`、`error=null`。`groups[]` 含 `name`、`models_shared` 和 `buckets`，每个 bucket 有 `id`、`name`、`window`、`remaining_fraction`（0–1）、`reset_time`（UTC 或 `null`）。同组共享额度，不推算绝对额度。
 
-查询失败通过 HTTP 200 快照内的脱敏 `error.code/message` 表达，代码见 [quota.py](../agy_provider/quota.py)。同环境的 `TLS`、`NETWORK` 等暂态失败可保留上次成功值并标 `stale=true`。登录流程、环境变更及额度查询返回 `AUTH` 时废弃旧值，`login_env` 为服务内匿名标记。CLI 文件变化同时废弃额度和冷却；额度自己的 `cli_revision` 随文件变化递增，旧实例的在途查询结果以 `CLI_CHANGED` 丢弃。不可观察的原生认证环境只返回当次查询结果，后续不复用快照和冷却。插件停用取消查询并清空缓存。
+查询失败通过 HTTP 200 快照内的脱敏 `error.code/message` 表达，代码见 [quota.py](../agy_provider/quota.py)。同环境的 `TLS`、`NETWORK`、`TIMEOUT` 等暂态失败可保留上次成功值并标 `stale=true`（HTTP 暂态失败时前端同样保留同认证环境最后一次有效结果并标过期）。登录流程、环境变更及额度查询返回 `AUTH` 时废弃旧值，`login_env` 为服务内匿名标记，`env_revision` 随环境失效递增。CLI 文件变化同时废弃额度和冷却；额度自己的 `cli_revision` 随文件变化递增，旧实例的在途查询结果以 `CLI_CHANGED` 丢弃。不可观察的原生认证环境只返回当次查询结果，后续不复用快照和冷却。插件停用取消查询并清空缓存。
 
 ## 近 24 小时运行统计
 
