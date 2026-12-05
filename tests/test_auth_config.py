@@ -128,10 +128,12 @@ class ConfigTests(unittest.TestCase):
                 Settings.from_dict({"setup_auto_check": value})
 
     def test_proxy_environments_do_not_mutate_host(self):
-        with patch.dict(
-            os.environ, {"HTTP_PROXY": "http://old:1234", "NO_PROXY": "host.test",
-                         "UNRELATED_TEST_CANARY": "synthetic-only"}
-        ):
+        keys = PROXY_KEYS[:3] if os.name == "nt" else PROXY_KEYS
+        proxies = {key: f"http://old:{1234 + index}" for index, key in enumerate(keys)}
+        bypass = {"NO_PROXY": "host.test"}
+        if os.name != "nt":
+            bypass["no_proxy"] = "other.test"
+        with patch.dict(os.environ, {**proxies, **bypass, "UNRELATED_TEST_CANARY": "synthetic-only"}, clear=True):
             original = dict(os.environ)
             for purpose in ("probe", "login", "session", "quota"):
                 with self.subTest(purpose=purpose):
@@ -139,19 +141,13 @@ class ConfigTests(unittest.TestCase):
                         Settings(proxy_mode="custom", proxy_url="http://new:2345"),
                         purpose=purpose,
                     )
-                    keys = PROXY_KEYS[:3] if os.name == "nt" else PROXY_KEYS
-                    self.assertTrue(all(custom[key] == "http://new:2345" for key in keys))
-                    self.assertEqual(custom["NO_PROXY"], "localhost,127.0.0.1,::1")
-                    if os.name != "nt":
-                        self.assertEqual(custom["no_proxy"], custom["NO_PROXY"])
+                    self.assertEqual(custom, {**dict.fromkeys(keys, "http://new:2345"),
+                                              **dict.fromkeys(bypass, "localhost,127.0.0.1,::1")})
                     direct = build_child_env(Settings(proxy_mode="direct"), purpose=purpose)
-                    self.assertTrue(all(key not in direct for key in PROXY_KEYS))
-                    self.assertEqual(direct["NO_PROXY"], "host.test")
+                    self.assertEqual(direct, bypass)
                     inherited = build_child_env(Settings(), purpose=purpose)
-                    self.assertEqual(inherited["HTTP_PROXY"], "http://old:1234")
-                    for child in (custom, direct, inherited):
-                        self.assertNotIn("UNRELATED_TEST_CANARY", child)
-            self.assertTrue(dict(os.environ) == original, "host environment changed")
+                    self.assertEqual(inherited, {**proxies, **bypass})
+            self.assertEqual(dict(os.environ), original)
 
     def test_invalid_proxy_errors_are_redacted(self):
         for url in (

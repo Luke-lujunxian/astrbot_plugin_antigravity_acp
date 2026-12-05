@@ -50,10 +50,10 @@ _WINDOWS_ENV = frozenset({
     "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
     "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES",
 })
-_NETWORK_ENV = frozenset((*PROXY_KEYS, *_NO_PROXY_KEYS,
+_CA_ENV = frozenset({
     "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
     "NODE_EXTRA_CA_CERTS",
-))
+})
 _UNIX_AUTH_ENV = frozenset({
     "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY",
     "WAYLAND_DISPLAY", "XAUTHORITY",
@@ -66,34 +66,43 @@ def _select_child_env(source: Mapping[str, str], allowed: frozenset[str], *,
                       windows: bool) -> dict[str, str]:
     # Windows environment names are case-insensitive. Emit one canonical key
     # per name; POSIX proxy consumers can distinguish uppercase and lowercase.
+    keys = tuple(source) if windows else allowed
     if windows:
-        names = {key.upper() for key in allowed}
-        return {key.upper(): value for key, value in source.items() if key.upper() in names}
-    return {key: value for key, value in source.items() if key in allowed}
+        allowed = frozenset(key.upper() for key in allowed)
+    env = {}
+    for key in keys:
+        name = key.upper() if windows else key
+        if name in allowed:
+            value = source.get(key)
+            if value is not None:
+                env[name] = value
+    return env
 
 
-def _base_child_env() -> dict[str, str]:
+def _base_child_env(overlay: frozenset[str] = frozenset()) -> dict[str, str]:
     windows = os.name == "nt"
-    return _select_child_env(os.environ, _COMMON_ENV | (_WINDOWS_ENV if windows else frozenset()),
-                             windows=windows)
+    allowed = _COMMON_ENV | overlay
+    if windows:
+        allowed |= _WINDOWS_ENV
+    return _select_child_env(os.environ, allowed, windows=windows)
 
 
 def build_child_env(settings: Settings, *, purpose: ChildPurpose) -> dict[str, str]:
     """Allow only the OS/runtime and official auth/network inputs for this launch."""
     windows = os.name == "nt"
-    overlay = _NETWORK_ENV
+    overlay = _CA_ENV
     if _USE_KEYRING[purpose] and not windows:
-        overlay = overlay | (_MACOS_AUTH_ENV if sys.platform == "darwin" else _UNIX_AUTH_ENV)
-    env = _base_child_env()
-    env.update(_select_child_env(os.environ, overlay, windows=windows))
-    proxy_keys = PROXY_KEYS[:3] if windows else PROXY_KEYS
-    no_proxy_keys = _NO_PROXY_KEYS[:1] if windows else _NO_PROXY_KEYS
+        overlay |= _MACOS_AUTH_ENV if sys.platform == "darwin" else _UNIX_AUTH_ENV
+    if settings.proxy_mode == "direct":
+        overlay = overlay.union(_NO_PROXY_KEYS)
+    elif settings.proxy_mode != "custom":
+        overlay = overlay.union(PROXY_KEYS, _NO_PROXY_KEYS)
+    env = _base_child_env(overlay)
     if settings.proxy_mode == "custom":
+        proxy_keys = PROXY_KEYS[:3] if windows else PROXY_KEYS
+        no_proxy_keys = _NO_PROXY_KEYS[:1] if windows else _NO_PROXY_KEYS
         env.update(dict.fromkeys(proxy_keys, settings.proxy_url))
         env.update(dict.fromkeys(no_proxy_keys, "localhost,127.0.0.1,::1"))
-    elif settings.proxy_mode == "direct":
-        for key in proxy_keys:
-            env.pop(key, None)
     return env
 
 
@@ -492,9 +501,12 @@ async def _discover_flags(settings: Settings, binary: str, identity: tuple) -> L
     missing = [flag for flag in required if flag not in help_text]
     if missing:
         raise AgyError("UNSUPPORTED", "AGY 缺少隔离启动参数：" + ", ".join(missing))
+    # Wrappers can print arbitrary data. Only cache a recognized version.
+    version_lines = version.strip().splitlines()
+    version_line = version_lines[0][:120] if version_lines else ""
     return LaunchInfo(
         binary,
-        version.strip().splitlines()[0][:120] if version.strip() else "unknown",
+        version_line if cli_version(version_line) else "unknown",
         "--disable-telemetry" in help_text,
         "--include-default-customizations" in help_text,
         "--login" in acp_help,

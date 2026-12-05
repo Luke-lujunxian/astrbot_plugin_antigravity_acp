@@ -204,8 +204,9 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_cli(self):
         with (
+            patch.dict(os.environ, {"PATH": str(self.root), "LOCALAPPDATA": str(self.root)}),
             patch("agy_provider.process.shutil.which", return_value=None),
-            patch.object(Path, "is_file", return_value=False),
+            patch.object(Path, "home", return_value=self.root),
         ):
             with self.assertRaises(AgyError) as caught:
                 await discover(Settings())

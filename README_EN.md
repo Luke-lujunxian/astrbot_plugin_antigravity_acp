@@ -37,8 +37,7 @@ This is not a way to share a subscription, rotate accounts, bypass quotas, or im
 - **Tools and images**: Enable `enable_tools` / `enable_images` here **and** `tool_use` / `image` on the AstrBot provider, then reload the plugin. Instance modes remain `chat`, `tools`, and `inherit`.
 - **Local attachments**: For images written to disk by other plugins, allow the host path via `media_roots`, then reload. The usual Docker path is `/AstrBot/data/temp`.
 
-> The official CLI receives only the environment it needs: user and runtime paths, proxy settings, CA paths, and platform authentication context for login, ACP, and quota. Other providers’ API keys and unrelated container secrets are not inherited. In Docker, use a proxy and CA paths accessible inside the container. See [subprocess environment isolation](docs/security-hygiene.md#cli-子进程环境隔离) for details.
-
+> An environment allowlist passes user and runtime paths, proxy settings, and CA paths to the official CLI. Login, ACP, and quota checks also receive platform authentication context. The CLI receives the complete URL for authenticated proxies. In Docker, use a proxy and CA paths accessible inside the container. See [subprocess environment isolation](docs/security-hygiene.md#cli-子进程环境隔离) for details.
 
 ## Administrator commands
 

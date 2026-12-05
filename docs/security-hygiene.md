@@ -44,7 +44,7 @@ python tools/check_sensitive.py 文件       # 指定文件
 
 - **版本、帮助及能力探测**：保留可执行文件搜索路径、用户及配置目录、临时目录、语言地区、代理和证书路径，不传桌面认证会话变量。
 - **官方登录、ACP 会话及额度查询**：在同样的运行环境上保留平台所需的认证会话信息。Linux 包括 XDG runtime 目录、D-Bus 地址和图形会话定位；macOS 保留系统用户编码；Windows 保留系统目录和用户配置目录。官方登录和文件认证链接继续使用 AstrBot 运行用户，不改变账户、HOME 或文件权限。
-- **代理**：继承模式只继承白名单里的代理变量（含 `NO_PROXY`）；自定义模式仍只覆盖 CLI 的代理及回环地址例外；直连移除代理服务器设置，保留 `NO_PROXY` 的既有行为。容器或企业自签 CA 使用可在运行环境读取的 `SSL_CERT_FILE`、`SSL_CERT_DIR`、`CURL_CA_BUNDLE`、`REQUESTS_CA_BUNDLE` 或 `NODE_EXTRA_CA_CERTS`，具体取决于 CLI 的证书实现。
+- **代理**。`inherit` 沿用 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 及 POSIX 上对应的小写名称。`custom` 注入配置的代理 URL，并将代理例外限定为回环地址。`direct` 只保留原有的 `NO_PROXY` 例外。使用带凭据的代理时，完整 URL 作为子进程环境变量传递。容器或企业自签 CA 使用可在运行环境读取的 `SSL_CERT_FILE`、`SSL_CERT_DIR`、`CURL_CA_BUNDLE`、`REQUESTS_CA_BUNDLE` 或 `NODE_EXTRA_CA_CERTS`，具体取决于 CLI 的证书实现。
 - **MCP relay**：不从宿主环境继承 relay 密钥。Windows TCP 只在已授权的 MCP 配置里传入当前 relay 的临时密钥；POSIX 私有 socket 不需要该环境变量。其他服务的 API Key、任意自定义启动变量及运行时注入变量不转发。这不等同于限制同一系统用户访问文件的操作系统沙箱。
 
 使用自定义包装脚本、非标准 CA 注入或受企业管理的 keyring 时，先用 AstrBot 的同一用户和同一容器确认官方 CLI 的登录及检测。合成测试覆盖环境隔离和协议错误回显，但不能替代官方账号、系统 keyring、企业代理及证书的实机验收。

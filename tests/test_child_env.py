@@ -1,11 +1,15 @@
 """Run the production launch paths against isolated, synthetic stdio children."""
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
 import tempfile
 import unittest
+from collections import OrderedDict
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -22,22 +26,25 @@ _KEYS = ("UNRELATED_F03_CANARY", "OPENAI_API_KEY", "GOOGLE_APPLICATION_CREDENTIA
          TOKEN_ENV, "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PYTHONPATH", "NODE_OPTIONS",
          "KUBERNETES_SERVICE_HOST")
 _FAKE = r'''
-import json, os, pathlib, sys
-kind, marker_file, home, *args = sys.argv[1:]
+import hashlib, json, os, sys
+kind, marker_file, home, proxy_hash, *args = sys.argv[1:]
 keys = json.loads(kind)
+proxy = os.environ.get("HTTPS_PROXY", "")
 leaked = [os.environ[k] for k in keys if k in os.environ]
+runtime = ("PATH", "TMPDIR", "TMP", "TEMP", "USERPROFILE" if os.name == "nt" else "XDG_CONFIG_HOME")
 with open(marker_file, "w", encoding="utf-8") as log:
     json.dump({"leaked": bool(leaked), "home": os.environ.get("HOME") == home,
+               "runtime": all(os.environ.get(name) == home for name in runtime),
                "cert": os.environ.get("SSL_CERT_FILE") == os.path.join(home, "test-ca.pem"),
+               "proxy": hashlib.sha256(proxy.encode()).hexdigest() == proxy_hash,
                "locale": os.environ.get("LANG") == "C.UTF-8",
                "dbus": "DBUS_SESSION_BUS_ADDRESS" in os.environ,
                "mac_auth": os.environ.get("__CF_USER_TEXT_ENCODING") == "0xABC:0:0",
                "args": args}, log)
-echo = " ".join(leaked)
+echo = " ".join([proxy, *leaked])
 if args == ["--version"]:
     print("1.5.25")
-    if echo:
-        print(echo)
+    print(echo, file=sys.stderr)
 elif args[-1:] == ["--help"]:
     print("--gemini-dir --app-data-dir --login --include-default-customizations", echo)
 elif args == ["acp", "--login"]:
@@ -71,8 +78,51 @@ class ChildEnvTests(unittest.TestCase):
         self.assertEqual(process._select_child_env(source, allowed, windows=False),
                          {"PATH": "two", "http_proxy": "lower", "HTTPS_PROXY": "upper"})
 
+    def test_proxy_policy_only_reads_environment_values_it_uses(self):
+        values = {"PATH": "runtime", "SSL_CERT_DIR": "ca", "HTTPS_PROXY": "proxy",
+                  "NO_PROXY": "bypass", "UNRELATED_F03_CANARY": "excluded"}
+        reads = set()
+
+        class Environment(Mapping):
+            def __iter__(self):
+                # TMP was removed by the host after enumeration.
+                return iter((*values, "TMP"))
+
+            def __len__(self):
+                return len(values) + 1
+
+            def __getitem__(self, key):
+                if key in values:
+                    reads.add(key)
+                return values[key]
+
+        with patch.object(process.os, "environ", Environment()):
+            expected = {
+                "inherit": {"PATH", "SSL_CERT_DIR", "HTTPS_PROXY", "NO_PROXY"},
+                "direct": {"PATH", "SSL_CERT_DIR", "NO_PROXY"},
+                "custom": {"PATH", "SSL_CERT_DIR"},
+            }
+            for mode, keys in expected.items():
+                with self.subTest(mode=mode):
+                    reads.clear()
+                    process.build_child_env(Settings(proxy_mode=mode), purpose="probe")
+                    self.assertEqual(reads, keys)
+
 
 class ChildEnvLaunchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_discover_discards_unrecognized_wrapper_version_output(self):
+        canary = "synthetic-wrapper-private-value"
+        cache = OrderedDict()
+
+        async def capture(argv, timeout, *, env):
+            return canary if argv[-1] == "--version" else "--gemini-dir --app-data-dir"
+
+        with patch.object(process, "_DISCOVER_CACHE", cache), patch.object(process, "capture", capture):
+            info = await process.discover(Settings(command=sys.executable), refresh=True)
+        self.assertTrue(info.version == "unknown", "unrecognized output retained as CLI version")
+        self.assertTrue(all(canary not in repr(entry) for entry in cache.values()),
+                        "wrapper output retained in discovery cache")
+
     async def test_probe_login_session_and_quota_never_receive_host_canaries(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         home = root / "home"
@@ -80,33 +130,40 @@ class ChildEnvLaunchTests(unittest.IsolatedAsyncioTestCase):
         cli = root / "fake_cli.py"
         cli.write_text(_FAKE, encoding="utf-8")
         sentinels = {name: "agy-f03f04-synthetic-" + str(i) for i, name in enumerate(_KEYS)}
+        proxy_secret = "synthetic-proxy-password"
+        proxy = "http://fixture:" + proxy_secret + "@127.0.0.1:7890"
+        proxy_hash = hashlib.sha256(proxy.encode()).hexdigest()
         # Never expose the actual workstation HOME, proxy or keyring to this fixture.
         source = {
             "HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(home),
             "SSL_CERT_FILE": str(home / "test-ca.pem"), "LANG": "C.UTF-8",
+            "HTTPS_PROXY": proxy, "PATH": str(home),
             "DBUS_SESSION_BUS_ADDRESS": "unix:path=/unused-synthetic-bus",
             "__CF_USER_TEXT_ENCODING": "0xABC:0:0",
-            "TEMP": str(root), "TMP": str(root), "TMPDIR": str(root),
+            "TEMP": str(home), "TMP": str(home), "TMPDIR": str(home),
             **sentinels,
         }
         if os.name == "nt":
             source["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
         self.enterContext(patch.dict(os.environ, source, clear=True))
+        self.enterContext(patch.object(process, "_DISCOVER_CACHE", OrderedDict()))
         marker_files = []
         real_spawn = process.spawn
 
         async def launch(argv, cwd=None, *, env=None):
             marker = root / f"child-{len(marker_files)}.json"
             marker_files.append(marker)
-            self.assertTrue(all(value not in str(argv) for value in sentinels.values()),
+            self.assertTrue(all(value not in str(argv) for value in (*sentinels.values(), proxy_secret)),
                             "canary in official CLI argv")
             # macOS can synthesize a default CF encoding on launch; test the
             # plugin-supplied value, not mere presence in the child process.
             is_probe = argv[-1] in ("--version", "--help")
-            self.assertEqual("__CF_USER_TEXT_ENCODING" in env,
-                             sys.platform == "darwin" and not is_probe)
+            expected_encoding = (
+                source["__CF_USER_TEXT_ENCODING"] if sys.platform == "darwin" and not is_probe else None
+            )
+            self.assertEqual(env.get("__CF_USER_TEXT_ENCODING"), expected_encoding)
             return await real_spawn(
-                [sys.executable, "-I", str(cli), json.dumps(_KEYS), str(marker), str(home), *argv[1:]],
+                [sys.executable, "-I", str(cli), json.dumps(_KEYS), str(marker), str(home), proxy_hash, *argv[1:]],
                 cwd, env=env,
             )
 
@@ -115,10 +172,12 @@ class ChildEnvLaunchTests(unittest.IsolatedAsyncioTestCase):
 
         for target in ("process", "login", "transport", "quota"):
             self.enterContext(patch(f"agy_provider.{target}.spawn", side_effect=launch))
-        settings = Settings(command=sys.executable, startup_timeout=8, proxy_mode="direct")
+        settings = Settings(command=sys.executable, startup_timeout=8)
         info = await process.discover(settings, refresh=True)
         self.assertEqual(info.version, "1.5.25")
         self.assertTrue(info.supports_login)
+        self.enterContext(patch("agy_provider.login.discover", AsyncMock(
+            return_value=replace(info, supports_login=None))))
         login = LoginFlow(settings, root / "login", verify)
         self.addAsyncCleanup(login.close)
         login.start("test")
@@ -144,24 +203,23 @@ class ChildEnvLaunchTests(unittest.IsolatedAsyncioTestCase):
         result = await service.refresh(force=True)
         self.assertEqual(result["error"]["code"], "AUTH")
 
-        by_args = {}
+        calls = []
+        probes = [("--version",), ("acp", "--help")]
         for path in marker_files:
             record = json.loads(path.read_text(encoding="utf-8"))
             args = tuple(record.pop("args"))
-            by_args[args] = record
+            calls.append(args)
             self.assertFalse(record["leaked"], f"canary reached child launcher: {args}")
-            self.assertTrue(record["home"] and record["cert"] and record["locale"],
-                            "expected runtime compatibility inputs missing")
-        self.assertEqual(set(by_args), {("--version",), ("acp", "--help"),
-                         ("acp", "--login"), ("acp",), ("usage", "--json")})
-        for args in (("--version",), ("acp", "--help")):
-            self.assertFalse(by_args[args]["dbus"] or by_args[args]["mac_auth"],
-                             "probe received keyring or platform auth inputs")
-        for args in (("acp", "--login"), ("acp",), ("usage", "--json")):
-            self.assertEqual(by_args[args]["dbus"], os.name == "posix" and sys.platform != "darwin")
+            for key in ("home", "runtime", "cert", "proxy", "locale"):
+                self.assertTrue(record[key], f"{args} omitted {key}")
+            self.assertEqual(record["dbus"],
+                             args not in probes and os.name == "posix" and sys.platform != "darwin")
+            if args in probes:
+                self.assertFalse(record["mac_auth"], "probe received the host's CF encoding")
+        self.assertCountEqual(calls, [*probes, *probes, ("acp", "--login"), ("acp",), ("usage", "--json")])
         exported = repr((info, link, login.snapshot("test"), caught.exception,
                          client.stderr_diagnostics, result, service.snapshot(), logger.mock_calls))
-        self.assertTrue(all(value not in exported for value in sentinels.values()),
+        self.assertTrue(all(value not in exported for value in (*sentinels.values(), proxy_secret)),
                         "canary found in public failure, diagnostics, or logs")
         self.assertTrue(all(os.environ.get(key) == value for key, value in sentinels.items()),
                         "host environment changed")

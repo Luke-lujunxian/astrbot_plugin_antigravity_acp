@@ -66,7 +66,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 broker, config = await self.make_broker(tcp=tcp)
                 canary = secrets.token_urlsafe(24)
                 with patch.dict(os.environ, {"UNRELATED_RELAY_CANARY": canary, TOKEN_ENV: canary}):
-                    child_env = build_child_env(Settings(), purpose="session")
+                    child_env = build_child_env(Settings(proxy_mode="direct"), purpose="session")
                     self.assertNotIn("UNRELATED_RELAY_CANARY", child_env)
                     self.assertNotIn(TOKEN_ENV, child_env)
                     # Simulate the CLI carrying the filtered session environment
@@ -211,6 +211,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         broker = ToolBroker(ToolSnapshot(), Settings())
         self.addAsyncCleanup(broker.close)
         config = await broker.start()
+        self.assertEqual(broker.path.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(broker.path.stat().st_mode & 0o777, 0o600)
         response = await self.rpc(config["args"][-1], "", {"method": "tools/list"})
         self.assertEqual(response, {"result": {"tools": []}})
