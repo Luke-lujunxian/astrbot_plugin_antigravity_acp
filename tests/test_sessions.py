@@ -16,6 +16,8 @@ from unittest.mock import AsyncMock, patch
 
 from tests import astrbot_stub  # noqa: F401 -- install the offline host logger
 
+from tests.fixture_env import fake_cli_controls
+
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
 from agy_provider.media import prepare_media
@@ -66,6 +68,7 @@ def _read_cli_log(path: Path) -> list[dict]:
 
 class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(fake_cli_controls())
         self.temp = tempfile.TemporaryDirectory(prefix="agy-sessions-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -859,6 +862,7 @@ def _minimal_png_data_url() -> str:
 
 class SessionImageRebuildTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(fake_cli_controls())
         self.temp = tempfile.TemporaryDirectory(prefix="agy-session-images-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

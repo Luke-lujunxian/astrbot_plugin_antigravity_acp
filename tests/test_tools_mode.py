@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from tests.fixture_env import fake_cli_controls
+
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
 from agy_provider.process import LaunchInfo, launch_args as real_launch_args
@@ -81,6 +83,7 @@ def _load_provider_module(root: Path):
 
 class ToolsModeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(fake_cli_controls())
         self.temp = tempfile.TemporaryDirectory(prefix="agy-tools-mode-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
