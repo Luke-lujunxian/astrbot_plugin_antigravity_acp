@@ -25,7 +25,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 from .errors import AgyError
 from .messages import digest, tool_continuation_tail
 
-MIMES = {"image/png", "image/jpeg"}
+MIMES = {"image/png": "image/png", "image/jpeg": "image/jpeg", "image/jpg": "image/jpeg"}
 PNG = b"\x89PNG\r\n\x1a\n"
 
 
@@ -196,8 +196,7 @@ def validate_image(data: bytes, declared: str | None, settings) -> dict:
         data = data[:_jpeg(data, settings.image_max_pixels)]
     else:
         raise _error("IMAGE_FORMAT", "仅支持实际内容为 PNG 或 JPEG 的图片。")
-    if declared is not None and declared.lower().split(";", 1)[0].strip() != mime:
-        raise _error("IMAGE_MIME", "图片 MIME 与实际文件签名不一致。")
+    _declared_mime(declared)  # The declaration gates input; validated bytes determine output.
     return {"type": "image", "mimeType": mime, "data": base64.b64encode(data).decode()}
 
 
@@ -388,8 +387,10 @@ async def _download(source, settings):
                         continue
                     if status[1] != "200":
                         raise _error("IMAGE_DOWNLOAD", "图片下载返回非成功状态。")
-                    mime = headers.get("content-type", "").split(";", 1)[0].lower()
-                    if mime not in MIMES:
+                    mime = headers.get("content-type", "").partition(";")[0].strip().lower()
+                    if mime == "application/octet-stream":
+                        mime = None  # A generic HTTP response makes no image type assertion.
+                    elif mime not in MIMES:
                         raise _error("IMAGE_MIME", "远程响应未声明支持的图片 MIME。")
                     return await _read_body(
                         reader, headers, settings.image_max_bytes
@@ -467,7 +468,20 @@ def _declared_mime(declared):
     mime = declared.partition(";")[0].strip().lower()
     if mime not in MIMES:
         raise _error("IMAGE_MIME", "图片 MIME 不受支持。")
-    return mime
+    return MIMES[mime]
+
+
+def _inline_history_digest(encoded):
+    # History is never sent. Inspect only the signature to hash the inline block
+    # without decoding or decompressing every attachment in a long transcript.
+    prefix = base64.b64decode(encoded[:12], validate=True)
+    if prefix.startswith(PNG):
+        mime = "image/png"
+    elif prefix.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    else:
+        return None
+    return digest({"type": "image", "mimeType": mime, "data": encoded})
 
 
 class _Images:
@@ -562,11 +576,11 @@ class _Images:
             identity = self.cache.entries.get((key, stamp) if stamp is not None else key)
             if identity is None and len(source) <= self.settings.image_max_bytes * 4 // 3 + 256:
                 if declared is not None:
-                    identity = digest({"type": "image", "mimeType": declared, "data": source})
+                    identity = _inline_history_digest(source)
                 elif source.startswith("data:"):
                     meta, sep, encoded = source.partition(",")
                     if sep and meta.endswith(";base64") and meta[5:-7] in MIMES:
-                        identity = digest({"type": "image", "mimeType": meta[5:-7], "data": encoded})
+                        identity = _inline_history_digest(encoded)
         except (AgyError, OSError, ValueError):
             pass
         # An absent canonical image still has an opaque, non-sendable identity.
