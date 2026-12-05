@@ -31,7 +31,7 @@ with open(marker_file, "w", encoding="utf-8") as log:
                "cert": os.environ.get("SSL_CERT_FILE") == os.path.join(home, "test-ca.pem"),
                "locale": os.environ.get("LANG") == "C.UTF-8",
                "dbus": "DBUS_SESSION_BUS_ADDRESS" in os.environ,
-               "mac_auth": "__CF_USER_TEXT_ENCODING" in os.environ,
+               "mac_auth": os.environ.get("__CF_USER_TEXT_ENCODING") == "0xABC:0:0",
                "args": args}, log)
 echo = " ".join(leaked)
 if args == ["--version"]:
@@ -85,7 +85,7 @@ class ChildEnvLaunchTests(unittest.IsolatedAsyncioTestCase):
             "HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(home),
             "SSL_CERT_FILE": str(home / "test-ca.pem"), "LANG": "C.UTF-8",
             "DBUS_SESSION_BUS_ADDRESS": "unix:path=/unused-synthetic-bus",
-            "__CF_USER_TEXT_ENCODING": "0x0:0:0",
+            "__CF_USER_TEXT_ENCODING": "0xABC:0:0",
             "TEMP": str(root), "TMP": str(root), "TMPDIR": str(root),
             **sentinels,
         }
@@ -100,6 +100,11 @@ class ChildEnvLaunchTests(unittest.IsolatedAsyncioTestCase):
             marker_files.append(marker)
             self.assertTrue(all(value not in str(argv) for value in sentinels.values()),
                             "canary in official CLI argv")
+            # macOS can synthesize a default CF encoding on launch; test the
+            # plugin-supplied value, not mere presence in the child process.
+            is_probe = argv[-1] in ("--version", "--help")
+            self.assertEqual("__CF_USER_TEXT_ENCODING" in env,
+                             sys.platform == "darwin" and not is_probe)
             return await real_spawn(
                 [sys.executable, "-I", str(cli), json.dumps(_KEYS), str(marker), str(home), *argv[1:]],
                 cwd, env=env,
@@ -154,7 +159,6 @@ class ChildEnvLaunchTests(unittest.IsolatedAsyncioTestCase):
                              "probe received keyring or platform auth inputs")
         for args in (("acp", "--login"), ("acp",), ("usage", "--json")):
             self.assertEqual(by_args[args]["dbus"], os.name == "posix" and sys.platform != "darwin")
-            self.assertEqual(by_args[args]["mac_auth"], sys.platform == "darwin")
         exported = repr((info, link, login.snapshot("test"), caught.exception,
                          client.stderr_diagnostics, result, service.snapshot(), logger.mock_calls))
         self.assertTrue(all(value not in exported for value in sentinels.values()),
