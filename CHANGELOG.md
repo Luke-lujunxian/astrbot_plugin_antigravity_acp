@@ -1,5 +1,19 @@
 # 变更记录
 
+## 0.12.0（2026-12-05）
+
+- **隔离官方 CLI 子进程环境（F03–F04）**：
+  - 探测、登录、ACP 会话与额度查询按用途构造子进程环境，只放行运行路径、用户/临时目录、本地化、代理与 CA 白名单；不再把宿主完整环境透传给 `agy` CLI 子进程。
+  - 三种代理模式语义保留：`inherit` 仅传递白名单内宿主代理值（认证代理 URL 可含凭据）、`custom` 用配置覆盖代理及回环例外、`direct` 直连；POSIX 保留代理键大小写区分，Windows 用单一规范键名。
+  - 构造环境改为「先定用途所需键、再取值」，避免读取无关凭据，并消除宿主线程删键竞态导致的 `KeyError`；系统 `taskkill` 降级与未显式指定环境的 `spawn` 使用基础白名单。
+  - 版本探测首行经版本语法有界审核后才缓存，无法识别时记 `unknown`，防止 wrapper 首行回显私有数据进入缓存与诊断。
+  - Windows 保留系统与用户配置目录，macOS 认证用途保留 CF 用户编码，Linux 保留桌面认证定位；relay 宿主同名密钥被排除，TCP/UNIX socket 沿用私有权限与防重放机制。
+- **合并前修复**：修复了离线 `test_missing_cli` 在本机会误命中真实 `agy` 的测试缺陷、多个子进程环境测试仅覆盖直连模式的空档，并同步三个代理模式在 `_conf_schema.json` / README / README_EN / `docs/api.md` / `docs/security-hygiene.md` 的描述与代理凭据边界。
+- **验证与限制**：
+  - PR #87 经 Codex `gpt-6.2-sol/high` 独立审查并修复 5 项（1 中 4 低），审查后的 `1fcb3b6` 在 Ubuntu/Windows × Python 3.11/3.12 矩阵、macOS 合成与 `--network=none` Docker 专项 CI 全绿；合并后本地回归 562 项全过（24 跳过）、node 96 项全过。
+  - 实机验收：`shanghai` AstrBot 4.30.0（Python 3.12.16）容器内 staging 回归 562 项全过，正式替换后插件 0.12.0（部署包 0.11.1 已备份）加载、`host_compat` 安装、`agy_acp` 注册成功，`setup/status` 与 `monitor/quota` 端点返回 200；webchat 端到端经真实 pipeline 回复成功（TTFT 7.34s，全程 8.52s），证明新环境白名单在真实容器内可完成探测与 ACP 会话。
+  - **未验证**：Windows/macOS 实机（本机 Job Object / `taskkill`、macOS 钥匙串）、企业认证代理/自签 CA、`--network=none` Docker 生产方式、生产 QQ 端到端工具链与长期高并发。无持久化 Schema 变更，可安全回退 `v0.11.1`。
+
 ## 0.11.1（2026-12-05）
 
 - **官方独立额度命令适配（`agy usage --json`）**：
