@@ -400,11 +400,12 @@ class QuotaService:
                     raise AgyError("UNSUPPORTED", MESSAGES["UNSUPPORTED"])
                 if binary != identity[0] or configured_binary_identity(self.settings) != identity:
                     raise cli_changed()
-                env = build_child_env(self.settings)
                 stage = "version"
                 probe_start = time.monotonic()
                 try:
-                    version = await self._cli_version(binary, env, identity)
+                    version = await self._cli_version(
+                        binary, build_child_env(self.settings, purpose="probe"), identity,
+                    )
                 finally:
                     version_ms = round((time.monotonic() - probe_start) * 1000)
                 self._abort_if_stale_context(generation, identity, start_cli_revision)
@@ -418,7 +419,9 @@ class QuotaService:
                 usage_start = time.monotonic()
                 try:
                     self._abort_if_stale_context(generation, identity, start_cli_revision)
-                    groups = await _usage(binary, env, Path(directory.name), method)
+                    groups = await _usage(
+                        binary, build_child_env(self.settings, purpose="quota"), Path(directory.name), method,
+                    )
                 finally:
                     usage_ms = round((time.monotonic() - usage_start) * 1000)
                     try:

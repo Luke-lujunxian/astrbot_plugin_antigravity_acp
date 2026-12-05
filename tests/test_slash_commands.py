@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, patch
 from tests import astrbot_stub  # noqa: F401
 from tests.test_tools_mode import _load_provider_module
 
+from tests.fixture_env import fake_cli_controls
+
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
 from agy_provider.messages import (
@@ -179,6 +181,9 @@ class SlashCommandTests(unittest.TestCase):
 
 
 class SlashCommandProviderTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(fake_cli_controls())
+
     async def test_extra_user_content_parts_on_direct_and_runner_calls(self):
         temp = tempfile.TemporaryDirectory(prefix="agy-slash-commands-")
         self.addCleanup(temp.cleanup)

@@ -47,7 +47,7 @@
       "custom",
       "direct"
     ],
-    "hint": "inherit：原样继承 AstrBot 环境；custom：使用下方 URL，仅回环地址免代理；direct：移除 AGY 子进程六个 HTTP/SOCKS 环境代理键。仅影响 AGY，保存后重载插件。"
+    "hint": "inherit：沿用 AstrBot 的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY 和 NO_PROXY；custom：使用下方 URL，仅回环地址免代理；direct：清除代理服务器变量，保留 NO_PROXY。仅影响 AGY，保存后重载插件。"
   },
   "proxy_url": {
     "description": "AGY 代理 URL",

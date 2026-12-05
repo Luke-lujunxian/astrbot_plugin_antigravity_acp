@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from tests.fixture_env import fake_cli_controls
+
 from agy_provider.builtin_tools import BuiltinDenied, read_target, supports_read
 from agy_provider.errors import AgyError
 from agy_provider.config import Settings
@@ -239,6 +241,9 @@ class SearchPermissionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DenialDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(fake_cli_controls())
+
     def launch_provider(self, **settings):
         import importlib
         from agy_provider.process import LaunchInfo

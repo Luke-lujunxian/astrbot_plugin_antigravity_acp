@@ -12,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from tests.fixture_env import fake_cli_controls
+
 from agy_provider import builtin_tools
 from agy_provider.builtin_tools import (
     BUILTIN_SPECS,
@@ -120,6 +122,7 @@ class NonSearchDenialNoticeTests(unittest.TestCase):
 
 class NoMcpBuiltinsModeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(fake_cli_controls())
         self.temp = tempfile.TemporaryDirectory(prefix="agy-nomcp-41-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

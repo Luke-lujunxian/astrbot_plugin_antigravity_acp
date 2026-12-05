@@ -19,6 +19,8 @@ from tests.test_b07_b08_regressions import _png_data_url
 from tests.test_host_replay import Response, runner_type
 from tests.test_media import _baseline_jpeg
 from tests.test_tools_mode import _load_provider_module
+from tests.fixture_env import fake_cli_controls
+
 from agy_provider import sessions
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
@@ -33,6 +35,7 @@ from agy_provider.transport import PermissionDenial
 
 class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(fake_cli_controls())
         self.temp = tempfile.TemporaryDirectory(prefix="mcp-pipeline-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
