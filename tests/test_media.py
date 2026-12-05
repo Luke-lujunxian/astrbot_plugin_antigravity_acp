@@ -1,12 +1,15 @@
+import asyncio
 import base64
 import binascii
 import struct
 import unittest
 import zlib
+from unittest.mock import AsyncMock, Mock, patch
 
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
-from agy_provider.media import _jpeg, validate_image
+from agy_provider.media import ImageFingerprints, _jpeg, prepare_media, validate_image
+from agy_provider.messages import digest
 
 SOI = b"\xff\xd8"
 EOI = b"\xff\xd9"
@@ -228,6 +231,72 @@ class PngMediaTests(unittest.TestCase):
         with self.assertRaises(AgyError) as gray_plte:
             validate_image(_build_png(color=0, extra_chunks=[plte]), "image/png", self.settings)
         self.assertEqual(gray_plte.exception.code, "IMAGE_FORMAT")
+
+
+class DeclaredMimeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.settings = Settings(enable_images=True, image_max_count=1)
+
+    async def test_inline_mislabels_dedupe_and_keep_historical_identity(self):
+        for data, actual, declared in (
+            (_build_png(), "image/png", "image/jpg"),
+            (_baseline_jpeg(), "image/jpeg", "image/png"),
+        ):
+            with self.subTest(actual=actual):
+                encoded = base64.b64encode(data).decode()
+                inline = {"type": "image", "mimeType": declared, "data": encoded}
+                url = f"data:{declared};base64,{encoded}"
+                parts = [inline, {"type": "image_url", "image_url": {"url": url}}]
+                contexts = [{"role": "user", "content": parts}]
+                expected = dict(inline, mimeType=actual)
+                cache = ImageFingerprints()
+                current, _ = await prepare_media(
+                    contexts, None, None, None, self.settings, cache=cache, scope="test"
+                )
+                self.assertEqual(current[0]["content"], [expected])
+                for prior in (cache, ImageFingerprints()):
+                    history, _ = await prepare_media(
+                        contexts, "next", None, None, self.settings, cache=prior, scope="test"
+                    )
+                    self.assertEqual(history[0]["content"], [
+                        {"type": "historical_image", "image_sha256": digest(expected)}
+                    ])
+
+    async def test_http_content_type_is_only_a_hint_for_supported_responses(self):
+        png = _build_png()
+        for mime, body, error in (
+            ("image/jpeg", png, None), ("image/jpg", png, None),
+            ("application/octet-stream", png, None),
+            ("application/octet-stream", png[:-1], "IMAGE"),
+            ("text/plain", png, "IMAGE_MIME"), ("", png, "IMAGE_MIME"),
+        ):
+            with self.subTest(mime=mime, error=error):
+                reader = asyncio.StreamReader()
+                reader.feed_data(f"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n\r\n".encode() + body)
+                reader.feed_eof()
+                writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+                with patch("agy_provider.media._resolve", return_value="8.8.8.8"), patch(
+                    "asyncio.open_connection", return_value=(reader, writer)
+                ):
+                    request = prepare_media([], "now", None, ["http://example.test/a"], self.settings)
+                    if error:
+                        with self.assertRaises(AgyError) as caught:
+                            await request
+                        self.assertEqual(caught.exception.code, error)
+                    else:
+                        _, blocks = await request
+                        self.assertEqual(blocks, [validate_image(png, None, self.settings)])
+
+    async def test_unsupported_inline_declarations_still_rejected_for_valid_bytes(self):
+        png = _build_png()
+        encoded = base64.b64encode(png).decode()
+        for mime in ("application/octet-stream", "image/gif", "image/svg+xml", "text/plain", "application/pdf"):
+            with self.subTest(mime=mime):
+                with self.assertRaises(AgyError) as caught:
+                    validate_image(png, mime, self.settings)
+                self.assertEqual(caught.exception.code, "IMAGE_MIME")
+                with self.assertRaises(AgyError):
+                    await prepare_media([], "now", None, [f"data:{mime};base64,{encoded}"], self.settings)
 
 
 if __name__ == "__main__":
