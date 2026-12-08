@@ -9,7 +9,9 @@ export const loginStates = {
   starting: "正在启动", waiting: "等待授权",
   verifying: "正在验证", failed: "登录操作未完成", cancelled: "已取消",
 };
-export const effortLabels = {default: "CLI默认", low: "低", medium: "中", high: "高", invalid: "无效配置"};
+export const EXPLICIT_EFFORTS = ["low", "medium", "high", "xhigh"];
+export const VALID_EFFORTS = ["default", ...EXPLICIT_EFFORTS];
+export const effortLabels = {default: "CLI默认", low: "低", medium: "中", high: "高", xhigh: "极高", invalid: "无效配置"};
 export const toolsModeLabels = {chat: "纯聊天", inherit: "跟随总闸", tools: "工具模式", invalid: "无效配置"};
 export const turnStatusLabels = {ok: "成功", error: "失败", cancelled: "取消", short_circuited: "预检/熔断拦截", unknown: "未知"};
 export const rebuildReasonLabels = {

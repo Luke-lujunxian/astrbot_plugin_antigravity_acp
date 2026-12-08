@@ -299,6 +299,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(repaired, {"max_concurrent": 1})
 
     def test_from_dict_repair_keeps_security_fields_strict(self):
+        self.assertEqual(Settings.from_dict({"thought_level": "xhigh"}).thought_level, "xhigh")
         for bad in (
             {"command": "relative/agy"},
             {"proxy_mode": "invalid"},

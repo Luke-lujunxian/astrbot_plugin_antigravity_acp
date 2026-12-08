@@ -9,6 +9,9 @@ from urllib.parse import unquote, urlsplit
 
 from .errors import AgyError
 
+EXPLICIT_THOUGHT_LEVELS = ("low", "medium", "high", "xhigh")
+VALID_THOUGHT_LEVELS = ("default", *EXPLICIT_THOUGHT_LEVELS)
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -149,8 +152,8 @@ class Settings:
                 "CONFIG", "command 请填写 agy 可执行文件的绝对路径，不要填写命令参数。"
             )
         effort = str(values.get("thought_level", "default")).lower()
-        if effort not in {"default", "low", "medium", "high"}:
-            raise AgyError("CONFIG", "thought_level 应为 default/low/medium/high。")
+        if effort not in VALID_THOUGHT_LEVELS:
+            raise AgyError("CONFIG", "thought_level 应为 default/low/medium/high/xhigh。")
         if parsed["max_concurrent"] > parsed["max_sessions"]:
             if on_repair is None:
                 raise AgyError("CONFIG", "max_sessions 不能小于 max_concurrent。")

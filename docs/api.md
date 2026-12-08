@@ -24,13 +24,15 @@ GET `setup/status` 返回 `cached_models`、`efforts_by_model`、`providers`、`
 
 保存依赖检测证据时，写入前复核 CLI 文件身份。来源写入、复用实例启用及携带检测证据的实例编辑在宿主资源锁内复核，检测后发生替换可使操作以 `CLI_CHANGED` 结束。
 
+目录中的思考变体在基础模型也出现在 ACP 模型选项时附带 `base_model` 和 `effort`。选择这种变体会固定对应档位。新增和编辑经复检后保存基础模型和档位，提交与后缀冲突的显式档位返回 `CONFIG`。`efforts_by_model` 只记录该模型经检测取得的 `thought_level` 选项。CLI 未提供所选档位时返回 `UNSUPPORTED`。
+
 `quota_diagnostic` 是现有额度缓存的摘要（含 `cli_revision`、`env_revision`、`capability`、`cli_version`、`query_method`、`auto_refresh_supported`、`retry_mode`、`fetched_at`、`stale`、`groups_count`、`error_code`，不含 `login_env` 等环境指纹）。服务端核对登录环境和 CLI 文件元数据；不读取令牌内容、不启动 CLI、不刷新额度。面板复制报告只使用已收到的快照，不发起请求。
 
 | POST（均带 `csrf`） | 参数与行为 |
 | --- | --- |
 | `setup/check` | 可选 `model`。无生成启动、握手及目录检查。 |
 | `setup/apply` | `model` 来自目录，`effort` 默认 `default`，`use_default` 和 `create_only` 默认 `false`，可选 `tools_mode`。先复检；同模型/档位/模式的唯一匹配可复用，`create_only=true` 或多重匹配时报错。旧请求省略模式时查重匹配任意模式，新建使用 `chat`。 |
-| `setup/provider-update` | `provider_id`、`model`、`effort`、`tools_mode`。原地更新保留 ID，按需复检并重载，换模型重建会话。`effort` 取 `default/low/medium/high`，`tools_mode` 取 `inherit/chat/tools`。 |
+| `setup/provider-update` | `provider_id`、`model`、`effort`、`tools_mode`。原地更新保留 ID，按需复检并重载，换模型重建会话。`effort` 取 `default/low/medium/high/xhigh`，`tools_mode` 取 `inherit/chat/tools`。 |
 | `setup/provider-repair` | `provider_id` 或 `all: true`，二选一。修复无效档位/模式、来源、配置与运行态漂移，重算模态并移除残留 `audio`。 |
 | `setup/provider-default` | `provider_id`、`confirm: true`，设置并核验全局默认路由。`/agy use` 单独切换会话偏好。 |
 | `setup/provider-impact` | `provider_id`。同步返回 `{impact}`，预览已加载配置中的主项、fallback、已知辅助字段及已观测会话引用，`session_scan="unknown"` 表示未全库扫描。 |

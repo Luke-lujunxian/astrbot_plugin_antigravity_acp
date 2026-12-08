@@ -773,6 +773,42 @@ test("add modal blocks duplicate config, protects fields from background polls, 
   assert.equal(ui.get("tools-mode").value, "tools");
 });
 
+test("xhigh is offered for a base model and selected automatically for its advertised variant", async () => {
+  const data = base();
+  const model = "gemini-4-hydrogen";
+  const variant = `${model}-xhigh`;
+  data.report.models.push({id: model, name: "Gemini Hydrogen"}, {
+    id: variant, name: "Gemini Hydrogen XHigh", base_model: model, effort: "xhigh",
+  });
+  data.global_effort = "xhigh";
+  data.providers = [{id: "acp-x", model, thought_level: "xhigh", tools_mode: "tools", enabled: true}];
+  const ui = await boot(data);
+  const select = id => {
+    ui.get("model").value = id;
+    ui.get("model").onchange();
+  };
+  ui.get("open-add-model").onclick();
+  select(model);
+  assert.deepEqual(ui.get("effort").children.map(option => option.value), ["default", "low", "medium", "high", "xhigh"]);
+  assert.equal(ui.get("effort").children.find(option => option.value === "xhigh").text, "极高");
+  assert.match(ui.api.buildDiagnosticReport(), /思考=xhigh/);
+  assert.match(ui.api.buildDiagnosticReport(), /effort=xhigh/);
+  select(variant);
+  assert.equal(ui.get("effort").value, "xhigh");
+  ui.get("tools-mode").value = "tools";
+  ui.get("tools-mode").onchange();
+  assert.equal(ui.get("form-dup-warn").hidden, false);
+  ui.get("tools-mode").value = "chat";
+  ui.get("model-form").onsubmit({preventDefault() {}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.requests[0].endpoint, "setup/apply");
+  assert.equal(ui.requests[0].body.model, variant);
+  assert.equal(ui.requests[0].body.effort, "xhigh");
+  ui.get("language-select").value = "en-US";
+  ui.get("language-select").onchange();
+  assert.equal(ui.get("effort").children.find(option => option.value === "xhigh").text, "XHigh");
+});
+
 test("edit modal preserves provider_id, warns on model swap, and submits setup/provider-update", async () => {
   const data = base();
   data.report.models = [{id: "gemini-test", name: "Gemini Test"}, {id: "gemini-other", name: "Gemini Other"}];

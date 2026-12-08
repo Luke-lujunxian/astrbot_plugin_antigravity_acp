@@ -1,7 +1,36 @@
 """Use real ACP model ids/config options, never a hard-coded model list."""
 
+import logging
+from dataclasses import dataclass
+
+from .config import EXPLICIT_THOUGHT_LEVELS, VALID_THOUGHT_LEVELS
 from .errors import AgyError
 from .transport import AcpClient
+
+
+@dataclass(frozen=True)
+class ModelSelection:
+    model: str
+    effort: str
+    effective_effort: str
+
+
+def split_model_effort(model: str) -> tuple[str, str | None]:
+    if not isinstance(model, str):
+        return model, None
+    base, _, suffix = model.rpartition("-")
+    if base and not base.endswith("/") and suffix in EXPLICIT_THOUGHT_LEVELS:
+        return base, suffix
+    return model, None
+
+
+def model_variant(model: str, option_models: dict, names: dict) -> tuple[str, str | None]:
+    """Recognize aliases only when the CLI offers their Gemini base on its selector."""
+    if model not in option_models:
+        base, suffix = split_model_effort(model)
+        if suffix and base in option_models and base in names:
+            return base, suffix
+    return model, None
 
 
 def _objects(container, key):
@@ -55,7 +84,8 @@ def choices(option: dict | None) -> dict[str, str]:
 
 
 def catalog_names(result: dict) -> dict[str, str]:
-    found = choices(find_option(options(result), "model"))
+    option_models = choices(find_option(options(result), "model"))
+    found = dict(option_models)
     model_data = _model_data(result)
     for model in _objects(model_data, "availableModels"):
         if isinstance(model, dict) and isinstance(model.get("modelId"), str):
@@ -66,6 +96,11 @@ def catalog_names(result: dict) -> dict[str, str]:
         for key, name in found.items()
         if "gemini" in key.lower() or "gemini" in name.lower()
     }
+    if option_models:
+        ids = {
+            key: name for key, name in ids.items()
+            if key in option_models or model_variant(key, option_models, ids)[1]
+        }
     if not ids:
         raise AgyError(
             "NO_MODELS",
@@ -78,22 +113,44 @@ def catalog(result: dict) -> list[str]:
     return list(catalog_names(result))
 
 
-async def select(client: AcpClient, result: dict, model: str, effort: str) -> list[dict]:
+async def select(
+    client: AcpClient,
+    result: dict,
+    model: str,
+    effort: str,
+    *,
+    fallback_effort: str = "default",
+    strict_conflict: bool = False,
+) -> list[dict]:
     client.confirmed_model = None
-    available = catalog(result)
-    if model not in available:
-        raise AgyError("MODEL", "所选模型不在当前 Gemini 目录中，请重新获取模型列表。")
+    client.model_selection = None
+    if effort not in VALID_THOUGHT_LEVELS or fallback_effort not in VALID_THOUGHT_LEVELS:
+        raise AgyError("CONFIG", "思考强度应为 default/low/medium/high/xhigh。")
+    names = catalog_names(result)
     config = options(result)
     model_option = find_option(config, "model")
-    current = (model_option or {}).get("currentValue") or (
-        result.get("models") or {}
-    ).get("currentModelId")
+    option_models = choices(model_option)
+    model, suffix = model_variant(model, option_models, names)
+    if model not in names:
+        raise AgyError("MODEL", "所选模型不在当前 Gemini 目录中，请重新获取模型列表。")
+    if suffix:
+        if effort == "default":
+            effort = suffix
+        elif effort != suffix:
+            if strict_conflict:
+                raise AgyError("CONFIG", "所选模型变体已指定思考档位，请匹配该档位或改选基础模型。")
+            logging.getLogger(__name__).warning("AGY 使用显式思考档位覆盖模型变体的档位。")
+    selection = ModelSelection(model, effort, fallback_effort if effort == "default" else effort)
+    effort = selection.effective_effort
+    modern = bool(option_models)
+    current = model_option.get("currentValue") if modern else _model_data(result).get("currentModelId")
     confirmed = current == model
     if current != model:
-        if model_option:
+        if modern:
             changed = await client.set_option(model_option["id"], model)
-            config = options(changed) or config
-            actual = find_option(options(changed), "model")
+            # Thought-level choices are specific to the newly selected model.
+            config = options(changed)
+            actual = find_option(config, "model")
             confirmed = bool(actual and actual.get("currentValue") == model)
             if actual and actual.get("currentValue") not in {None, model}:
                 raise AgyError("MODEL", "AGY 未切换到请求的模型。")
@@ -113,26 +170,28 @@ async def select(client: AcpClient, result: dict, model: str, effort: str) -> li
             confirmed = model in (reported, current_id)
         else:
             raise AgyError("UNSUPPORTED", "此 CLI 没有提供模型选择能力。")
+    if effort != "default":
+        level = find_option(config, "thought_level")
+        if not level or effort not in choices(level):
+            raise AgyError(
+                "UNSUPPORTED",
+                f"当前模型不支持思考档位 {effort}，请选择 CLI 实际支持的档位。",
+            )
+        if level.get("currentValue") != effort:
+            changed = options(await client.set_option(level["id"], effort))
+            updated_model = find_option(changed, "model")
+            if updated_model:
+                actual_model = updated_model.get("currentValue")
+                confirmed = actual_model == model
+                if actual_model is not None and not confirmed:
+                    raise AgyError("MODEL", "AGY 切换思考档位后模型不匹配。")
+            actual = find_option(changed, "thought_level")
+            if actual and actual.get("currentValue") not in {None, effort}:
+                raise AgyError("UNSUPPORTED", "AGY 未应用所选思考档位。")
+            # Partial receipts may omit thought_level. Preserve the already
+            # observed choices for this model in that case.
+            if actual:
+                config = changed
     client.confirmed_model = model if confirmed else None
-    if effort == "default":
-        return config
-    level = find_option(config, "thought_level")
-    allowed = choices(level)
-    if not level or effort not in allowed:
-        raise AgyError(
-            "UNSUPPORTED",
-            "当前模型不支持所选思考档位，请改为 default 或 CLI 实际支持的档位。",
-        )
-    if level.get("currentValue") != effort:
-        changed = await client.set_option(level["id"], effort)
-        updated_model = find_option(options(changed), "model")
-        if updated_model:
-            actual_model = updated_model.get("currentValue")
-            client.confirmed_model = model if actual_model == model else None
-            if actual_model is not None and actual_model != model:
-                raise AgyError("MODEL", "AGY 切换思考档位后模型不匹配。")
-        actual = find_option(options(changed), "thought_level")
-        if actual and actual.get("currentValue") not in {None, effort}:
-            raise AgyError("UNSUPPORTED", "AGY 未应用所选思考档位。")
-        config = options(changed) or config
+    client.model_selection = selection
     return config

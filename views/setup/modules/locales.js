@@ -458,6 +458,7 @@ export const messages = {
   "低": "Low",
   "中": "Medium",
   "高": "High",
+  "极高": "XHigh",
   "CLI默认": "CLI default",
   "正常": "Healthy",
   "尚未添加模型，请前往「模型管理」添加。": "No models added. Open Models to add one.",

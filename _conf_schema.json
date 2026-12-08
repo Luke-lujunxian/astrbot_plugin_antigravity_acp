@@ -63,9 +63,10 @@
       "default",
       "low",
       "medium",
-      "high"
+      "high",
+      "xhigh"
     ],
-    "hint": "default 使用 CLI 模型默认值；其他值须由模型实际支持。"
+    "hint": "default 使用 CLI 模型默认值。其他值须由模型实际支持，xhigh 仅部分模型提供。"
   },
   "startup_timeout": {
     "description": "启动/协议握手超时（秒）",
