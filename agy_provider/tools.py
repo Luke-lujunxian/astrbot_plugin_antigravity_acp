@@ -828,13 +828,22 @@ class ToolSnapshot:
             parts.append(f"等共 {len(self.skipped_details)} 个")
         return "；".join(parts)
 
-    def notification_name(self, name):
+    def notification_name(self, name, frame=None):
         prefix = f"mcp_{SERVER_NAME}_"
-        return (
-            self.to_host.get(name[len(prefix) :])
-            if isinstance(name, str) and name.startswith(prefix)
-            else None
-        )
+        if isinstance(name, str) and name.startswith(prefix):
+            return self.to_host.get(name[len(prefix) :])
+        if name == "call_mcp_tool" and isinstance(frame, dict):
+            payload = frame.get("args") if "args" in frame else frame.get("rawInput")
+            if (
+                isinstance(payload, dict)
+                and set(payload) <= {"ServerName", "ToolName", "Arguments"}
+                and payload.get("ServerName") == SERVER_NAME
+                and isinstance(payload.get("Arguments", {}), dict)
+            ):
+                tool_name = payload.get("ToolName")
+                if isinstance(tool_name, str):
+                    return self.to_host.get(tool_name)
+        return None
 
 
 @dataclass
@@ -879,6 +888,7 @@ class ToolBroker:
         self.closed = False
         self.tasks = set()
         self.notifications = {}
+        self.wrapped_mcp_calls = set()
         self.read_workspace = None
         self.read_calls = {}
         self.read_args = {}
@@ -1282,18 +1292,28 @@ class ToolBroker:
             return
         if is_known_builtin(raw_name):
             raise BuiltinDenied()
-        name = self.snapshot.notification_name(raw_name)
         previous = self.notifications.get(ident)
+        args_key = _args_key(update)
+        if raw_name == "call_mcp_tool":
+            if "args" in update or "rawInput" in update:
+                name = self.snapshot.notification_name(raw_name, update)
+            elif previous is not None and ident in self.wrapped_mcp_calls:
+                name = previous[0]
+            else:
+                name = None
+        else:
+            name = self.snapshot.notification_name(raw_name, update)
         if name is None and ("name" in update or previous is None):
             raise AgyError("TOOL_PERMISSION", "AGY 尝试调用未授权的工具。",
                            no_retry=True, no_fallback=True)
+        if previous and ((raw_name == "call_mcp_tool") != (ident in self.wrapped_mcp_calls) if "name" in update else False):
+            raise AgyError("TOOL_PROTOCOL", "工具通知 ID 名称发生变化。")
         if previous and name and previous[0] != name:
             raise AgyError("TOOL_PROTOCOL", "工具通知 ID 名称发生变化。")
         if not previous and self.observed_count >= self.settings.tool_max_calls:
             raise AgyError("TOOL_BUDGET", "工具通知超过本轮预算。")
         if previous is None and update.get("sessionUpdate") != "tool_call":
             raise AgyError("TOOL_PROTOCOL", "缺少初始工具通知。")
-        args_key = _args_key(update)
         if previous:
             if update.get("sessionUpdate") == "tool_call":
                 raise AgyError("TOOL_PROTOCOL", "工具通知 ID 重复。")
@@ -1304,6 +1324,8 @@ class ToolBroker:
             raise AgyError("TOOL_PROTOCOL", "工具通知状态无效。")
         if previous and previous[1] in {"completed", "failed"}:
             return
+        if previous is None and raw_name == "call_mcp_tool":
+            self.wrapped_mcp_calls.add(ident)
         self.notifications[ident] = (name or previous[0], status, args_key or (previous[2] if previous else None))
 
     def permission_args_match(self, ident, call):
