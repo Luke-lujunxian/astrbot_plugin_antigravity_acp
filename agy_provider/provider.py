@@ -14,11 +14,12 @@ from astrbot.api.provider import LLMResponse, Provider
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
 from .builtin_tools import BuiltinDenied, builtin_tools_configured
-from .config import Settings
+from .config import Settings, VALID_THOUGHT_LEVELS
 from .errors import AgyError
 from .host_compat import max_steps_notice
 from .media import ImageFingerprints, prepare_media
 from .messages import digest, has_tool_image_markers, normalize, tool_continuation_tail
+from .models import split_model_effort
 from .paths import plugin_data_root
 from .failure_guard import ProbeLease
 from .process import _join_owned
@@ -497,13 +498,13 @@ class AgyProvider(Provider):
         extra = self.provider_config.get("custom_extra_body") or {}
         provider_mode = extra.get("agy_tools_mode", "inherit")
         selected = str(model or self.get_model() or "")
-        diagnostic_model = selected if selected in self.runtime.model_cache else ""
-        effort_raw = kwargs.get(
+        base, suffix = split_model_effort(selected)
+        diagnostic_model = next((m for m in (selected, base) if m in self.runtime.model_cache), "")
+        effort = kwargs.get(
             "agy_thought_level", extra.get("agy_thought_level", "default")
         )
-        effort = (
-            self.settings.thought_level if effort_raw == "default" else effort_raw
-        )
+        if effort == "default" and not suffix:
+            effort = self.settings.thought_level
 
         existing_turn = self.runtime.turns.get(key) if key is not None else None
         owns_existing_turn = (
@@ -686,14 +687,9 @@ class AgyProvider(Provider):
                 raise AgyError(
                     "MODEL", "请先获取 Gemini 模型列表并在 AstrBot 中选择具体模型。"
                 )
-            if not isinstance(effort, str) or effort not in {
-                "default",
-                "low",
-                "medium",
-                "high",
-            }:
+            if not isinstance(effort, str) or effort not in VALID_THOUGHT_LEVELS:
                 raise AgyError(
-                    "CONFIG", "agy_thought_level 必须为 default/low/medium/high。"
+                    "CONFIG", "agy_thought_level 必须为 default/low/medium/high/xhigh。"
                 )
 
             request_fingerprint = digest(
@@ -764,7 +760,7 @@ class AgyProvider(Provider):
                     session_key_raw=key,
                     mode="tools" if (snapshot.tools or allow_builtins or tool_preflight_pending) else "chat",
                     model=diagnostic_model,
-                    effort=effort if isinstance(effort, str) and effort in {"low", "medium", "high", "default"} else "",
+                    effort=effort if isinstance(effort, str) and effort in VALID_THOUGHT_LEVELS else "",
                 )
             if continuation or finalization_has_results:
                 meter.tool_result_supplied = True

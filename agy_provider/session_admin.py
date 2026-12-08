@@ -80,8 +80,12 @@ def session_snapshot(runtime, instance_id, scope):
         # 管理行保守隐藏路径形状和纯数字 ID，只展示本代已选择的安全标识。
         if selected and ("/" in selected or selected.isdecimal()):
             selected = None
-        negotiated = (selected if getattr(usage, "model_known", False)
-                      and getattr(client, "confirmed_model", None) == selected else None)
+        selection = getattr(client, "model_selection", None)
+        expected_model = selection.model if selection else selected
+        confirmed = safe_model_id(getattr(client, "confirmed_model", None))
+        negotiated = (confirmed if selected and confirmed and getattr(usage, "model_known", False)
+                      and confirmed == expected_model and "/" not in confirmed
+                      and not confirmed.isdecimal() else None)
         rows.append({
             "session_tag": session.generation[:10],
             "session_handle": _issue(runtime, instance_id, scope, session.generation, now),

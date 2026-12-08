@@ -1,30 +1,40 @@
 import {getLanguage, t} from "./i18n.js";
 import {formatPanelError} from "./api.js";
-import {effortLabels, formatEffortBadge, globalEffortText, monitorCount, toolsModeLabels} from "./formatters.js";
+import {EXPLICIT_EFFORTS, VALID_EFFORTS, effortLabels, formatEffortBadge, globalEffortText, monitorCount, toolsModeLabels} from "./formatters.js";
 
 export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, store, api, action, showError, recover, copyText}) {
   let editingProviderId = null, editingOrigin = null, formModalOpen = false, impactContext = null, impactSeq = 0;
   let cachedModels = [], cachedEffortsByModel = {}, modelSignature = "", effortSignature = "", providerSignature = "";
 
+  function variantOf(model) {
+    return cachedModels.find(row => row.id === model && row.base_model && EXPLICIT_EFFORTS.includes(row.effort));
+  }
+
+  function selectionOf(model, effort) {
+    const variant = variantOf(model);
+    return variant ? [variant.base_model, effort === "default" ? variant.effort : effort] : [model, effort];
+  }
+
   function syncEffortOptions(selectedModel, preferredValue) {
-    const configured = store.setup?.providers?.find(p => p.id === editingProviderId && p.model === selectedModel);
-    const efforts = (Object.hasOwn(cachedEffortsByModel, selectedModel) ? cachedEffortsByModel[selectedModel] : null) || ["low", "medium", "high"];
-    const validEfforts = (Array.isArray(efforts) ? efforts : []).filter(e => ["low", "medium", "high"].includes(e));
-    const configuredEffort = configured?.thought_level;
-    if (["low", "medium", "high"].includes(configuredEffort) && !validEfforts.includes(configuredEffort)) {
+    const configured = store.setup?.providers?.find(p => p.id === editingProviderId);
+    const variant = variantOf(selectedModel);
+    const cached = Object.hasOwn(cachedEffortsByModel, selectedModel) ? cachedEffortsByModel[selectedModel] : null;
+    const validEfforts = variant ? [variant.effort] : ["default", ...(Array.isArray(cached) ? cached : EXPLICIT_EFFORTS)
+      .filter(e => EXPLICIT_EFFORTS.includes(e))];
+    const configuredEffort = configured && [configured.model, variantOf(configured.model)?.base_model].includes(selectedModel)
+      ? configured.thought_level : undefined;
+    if (!variant && EXPLICIT_EFFORTS.includes(configuredEffort) && !validEfforts.includes(configuredEffort)) {
       validEfforts.push(configuredEffort);
     }
     const effortKey = JSON.stringify([getLanguage(), selectedModel, validEfforts, store.setup?.global_effort]);
-    const allowed = ["default", ...validEfforts];
     const previous = preferredValue ?? $("effort").value;
     if (effortSignature !== effortKey) {
-      $("effort").replaceChildren(
-        new Option(globalEffortText(store.setup?.global_effort), "default"),
-        ...validEfforts.map(e => new Option(t(effortLabels[e]) || e, e)),
-      );
+      $("effort").replaceChildren(...validEfforts.map(e => new Option(
+        e === "default" ? globalEffortText(store.setup?.global_effort) : t(effortLabels[e]), e,
+      )));
       effortSignature = effortKey;
     }
-    const target = allowed.includes(previous) ? previous : "default";
+    const target = validEfforts.includes(previous) ? previous : validEfforts[0];
     if ($("effort").value !== target) $("effort").value = target;
   }
 
@@ -36,12 +46,12 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
     const editingRow = editingProviderId ? providers.find(p => p.id === editingProviderId) : null;
 
     $("form-model-warn").hidden = !(editingRow && editingRow.model !== m);
-    const dup = providers.some(p =>
-      p.id !== editingProviderId
-      && p.model === m
-      && (p.thought_level || "default") === e
-      && (p.tools_mode || "inherit") === mode
-    );
+    const [model, effort] = selectionOf(m, e);
+    const dup = providers.some(p => {
+      const [existingModel, existingEffort] = selectionOf(p.model, p.thought_level || "default");
+      return p.id !== editingProviderId && existingModel === model && existingEffort === effort
+        && (p.tools_mode || "inherit") === mode;
+    });
     $("form-dup-warn").hidden = !dup;
 
     const busy = store.actionPending || store.resyncing || Boolean(store.setup?.busy) || store.setup?.login?.busy;
@@ -86,7 +96,12 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
 
     fillModelOptions(row);
     $("model").disabled = false;
-    syncEffortOptions($("model").value, ["default", "low", "medium", "high"].includes(row.thought_level) ? row.thought_level : "default");
+    const effort = VALID_EFFORTS.includes(row.thought_level) ? row.thought_level : "default";
+    const variant = variantOf(row.model);
+    if (variant && effort !== "default" && effort !== variant.effort) {
+      $("model").value = variant.base_model;
+    }
+    syncEffortOptions($("model").value, effort);
     $("tools-mode").value = ["chat", "inherit", "tools"].includes(row.tools_mode) ? row.tools_mode : "inherit";
     syncFormValidation();
     dialogs.open("modal-form", $("model").disabled ? "modal-close" : "model", trigger);
@@ -275,7 +290,7 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
       : data.result?.model_changed ? t("已更新底层模型，将在下轮对话重建会话。")
       : "";
 
-    const providerKey = JSON.stringify([getLanguage(), configured, data.global_effort, busy]);
+    const providerKey = JSON.stringify([getLanguage(), configured, data.global_effort, busy, cachedModels]);
     if (providerSignature !== providerKey) {
       if (!configured.length) {
         $("configured").replaceChildren(el("p", "small", passed ? t("尚未添加模型，点击右上角「添加模型」。") : t("请先在「环境与认证」完成登录。")));
@@ -339,8 +354,9 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
 
           const meta = el("div", "provider-meta");
           const metaLeft = el("span", "");
+          const [, effort] = selectionOf(row.model, row.thought_level || "default");
           metaLeft.append(
-            `${formatEffortBadge(row.thought_level || "default", data.global_effort)} · ${t(toolsModeLabels[row.tools_mode]) || t("跟随总闸")} · `,
+            `${formatEffortBadge(effort, data.global_effort)} · ${t(toolsModeLabels[row.tools_mode]) || t("跟随总闸")} · `,
             el("code", "", row.id),
           );
           const copyBtn = el("button", "btn btn-ghost btn-sm", t("复制 /agy use"));

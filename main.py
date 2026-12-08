@@ -181,7 +181,7 @@ class AgyProviderPlugin(Star):
                 await asyncio.shield(self.doctor_task)
                 report = {
                     key: value for key, value in self.setup_service.report.items()
-                    if key not in {"models", "efforts", "selected_model"}
+                    if key not in {"models", "efforts", "selected_model", "resolved_model", "resolved_effort"}
                 }
                 report["routing"] = routing_snapshot(self.context.provider_manager)
             finally:

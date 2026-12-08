@@ -39,7 +39,7 @@
     },
     "thought_level": {
       "description": "Default thinking effort",
-      "hint": "default uses the CLI model default. Other values must be supported by the selected model."
+      "hint": "default uses the CLI model default. Other values must be supported by the selected model. Only some models offer xhigh."
     },
     "startup_timeout": {
       "description": "Startup and handshake timeout (seconds)",

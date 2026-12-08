@@ -7,10 +7,10 @@ import hmac
 import secrets
 from collections import OrderedDict
 
+from .config import VALID_THOUGHT_LEVELS
 from .errors import AgyError
 from .process import cli_changed, configured_binary_identity
 
-VALID_THOUGHT_LEVELS = ("default", "low", "medium", "high")
 VALID_TOOLS_MODES = ("inherit", "chat", "tools")
 PROVIDER_TYPE = "agy_acp"
 DEFAULT_CONFIG = {
@@ -710,7 +710,7 @@ async def update_acp_provider(
     if not isinstance(model, str) or not model.strip() or len(model) > 1024:
         raise AgyError("CONFIG", "模型 ID 无效。")
     if effort not in VALID_THOUGHT_LEVELS:
-        raise AgyError("CONFIG", "思考强度应为 default/low/medium/high。")
+        raise AgyError("CONFIG", "思考强度应为 default/low/medium/high/xhigh。")
     if tools_mode not in VALID_TOOLS_MODES:
         raise AgyError("CONFIG", "工具模式应为 inherit/chat/tools。")
     try:

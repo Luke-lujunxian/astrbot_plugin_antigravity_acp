@@ -13,7 +13,9 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
         pass
 
 scenario = sys.argv[1]
-model = "gemini-test"
+variant_models = ("gemini-3.8-flash", "gemini-4-hydrogen")
+variant_efforts = ("low", "medium", "high", "xhigh")
+model = variant_models[0] if scenario == "variant-catalog" else "gemini-test"
 effort = "low"
 prompt_seq = 0
 _test_log = os.environ.get("AGY_TEST_LOG")
@@ -27,25 +29,28 @@ def record(event, **fields):
 
 
 def config():
+    models = [
+        {"value": "gemini-test", "name": "Gemini Test"},
+        {"value": "opaque-id", "name": "Gemini Other"},
+        {"value": "other", "name": "Not supported"},
+    ]
+    efforts = ("low", "high") if model == "gemini-test" else ("medium",)
+    if scenario == "variant-catalog":
+        models = [{"value": value, "name": value} for value in variant_models]
+        efforts = variant_efforts if model == variant_models[1] else variant_efforts[:-1]
     return {
         "configOptions": [
             {
                 "id": "model",
                 "currentValue": model,
-                "options": [
-                    {"value": "gemini-test", "name": "Gemini Test"},
-                    {"value": "opaque-id", "name": "Gemini Other"},
-                    {"value": "other", "name": "Not supported"},
-                ],
+                "options": models,
             },
             {
                 "id": "thought_level",
                 "currentValue": effort,
                 "options": [
                     {"value": value, "name": value}
-                    for value in (
-                        ("low", "high") if model == "gemini-test" else ("medium",)
-                    )
+                    for value in efforts
                 ],
             },
         ]
@@ -134,16 +139,27 @@ for line in sys.stdin:
             )
             continue
         result = {"sessionId": "fake-session", **config()}
+        if scenario == "variant-catalog":
+            result["models"] = {
+                "currentModelId": f"{model}-{effort}",
+                "availableModels": [
+                    {"modelId": f"{variant_models[1]}-{level}"} for level in variant_efforts
+                ],
+            }
         if scenario == "no-models":
             result = {"sessionId": "fake-session"}
         if scenario == "slash-commands":
             advertise_commands("fake-session", " /Review.Topic ")
             advertise_commands("other-session", "other-command")
     elif method == "session/set_config_option":
-        if request["params"]["configId"] == "model":
-            model = request["params"]["value"]
+        option, value = request["params"]["configId"], request["params"]["value"]
+        if scenario == "variant-catalog":
+            record("config", option=option, value=value)
+        if option == "model":
+            if scenario != "variant-catalog" or value in variant_models:
+                model = value
         else:
-            effort = request["params"]["value"]
+            effort = value
         if scenario == "slash-commands":
             advertise_commands("fake-session", "/custom:refresh")
             advertise_commands("other-session", "other-command")
@@ -429,7 +445,7 @@ for line in sys.stdin:
                 "usage": {"inputTokens": 300, "outputTokens": 15},
             }
         else:
-            echo = cur in {"echo", "no-image", "slash-commands", "slash-commands-late"}
+            echo = cur in {"echo", "no-image", "slash-commands", "slash-commands-late", "variant-catalog"}
             answer = f"reply:{prompt_seq}" if echo else "fake answer"
             for kind, text in (
                 ("agent_thought_chunk", "fake reasoning"),

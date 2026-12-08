@@ -16,6 +16,7 @@ from agy_provider import onboarding as onboarding_module
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
 from agy_provider.onboarding import Onboarding, ensure_provider_source
+from agy_provider.process import LaunchInfo
 
 MISSING = object()
 
@@ -512,17 +513,62 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
     async def test_thought_default_inherits_global_for_validation(self):
         self.service.settings = Settings(thought_level="high")
         await self.apply()
-        self.service._check.assert_awaited_once_with("gemini-test", "high")
+        self.service._check.assert_awaited_once_with("gemini-test", "default", fallback_effort="high")
         self.assertEqual(
             self.manager.providers_config[0]["custom_extra_body"]["agy_thought_level"],
             "default",
         )
 
     async def test_explicit_efforts_remain_distinct(self):
-        for effort in ("low", "medium", "high"):
+        for effort in ("low", "medium", "high", "xhigh"):
             await self.apply(effort)
-            self.service._check.assert_awaited_with("gemini-test", effort)
-        self.assertEqual(self.manager.creates, 3)
+            self.service._check.assert_awaited_with("gemini-test", effort, fallback_effort="default")
+        self.assertEqual(self.manager.creates, 4)
+
+    async def test_apply_and_edit_variant_store_base_and_xhigh(self):
+        service = self.service
+        service.settings = Settings(auth_bridge=False, thought_level="low")
+        service._check = Onboarding._check.__get__(service)
+        base, variant = "gemini-4-hydrogen", "gemini-4-hydrogen-xhigh"
+        fields = {"csrf": service.csrf, "model": variant, "effort": "default", "tools_mode": "chat"}
+        fixture = Path(__file__).with_name("fake_cli.py")
+        with (
+            patch("agy_provider.probe.plugin_data_root", return_value=service.root),
+            patch("agy_provider.probe.discover", AsyncMock(return_value=LaunchInfo("fake", "agy 1.5.25", False))),
+            patch("agy_provider.probe.launch_args", return_value=[sys.executable, str(fixture), "variant-catalog"]),
+        ):
+            service.start_check()
+            await service.job
+            apply = dict(fields, create_only=True, use_default=False)
+            self.assertEqual((await self.call("apply", apply))["status_code"], 200)
+            await service.job
+            self.assertEqual(service.action_error, "")
+            self.assertIn("xhigh", service.efforts_by_model[base])
+            row = self.manager.providers_config[0]
+            pid, history_id = row["id"], row["agy_history_id"]
+            self.assertEqual((row["model"], row["custom_extra_body"]["agy_thought_level"]), (base, "xhigh"))
+
+            self.assertEqual((await self.call("apply", dict(apply, model=base, effort="xhigh")))["status_code"], 200)
+            await service.job
+            self.assertEqual((service.action_error, self.manager.creates), ("CONFIG", 1))
+
+            row["model"] = variant
+            row["custom_extra_body"]["agy_thought_level"] = "default"
+            self.assertEqual((await self.call("apply", dict(apply, model=base, effort="xhigh")))["status_code"], 200)
+            await service.job
+            self.assertEqual((service.action_error, self.manager.creates), ("CONFIG", 1))
+
+            edit = dict(fields, provider_id=pid)
+            self.assertEqual((await self.call("provider-update", dict(edit, effort="low")))["status_code"], 200)
+            await service.job
+            self.assertEqual((service.action_error, row["model"]), ("CONFIG", variant))
+
+            self.assertEqual((await self.call("provider-update", dict(edit, effort="xhigh")))["status_code"], 200)
+            await service.job
+            self.assertEqual(service.action_error, "")
+            self.assertEqual((row["id"], row["agy_history_id"]), (pid, history_id))
+            self.assertEqual((row["model"], row["custom_extra_body"]["agy_thought_level"]), (base, "xhigh"))
+            self.assertFalse(service.providers()[0]["config_drifted"])
 
     async def test_recheck_failure_never_creates_provider(self):
         self.service._check.return_value = {"status": "blocked", "error_code": "MODEL"}
