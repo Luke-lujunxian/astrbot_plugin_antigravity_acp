@@ -118,6 +118,7 @@ class ConfigTests(unittest.TestCase):
         )
         defaults = asdict(Settings())
         defaults["media_roots"] = list(defaults["media_roots"])
+        defaults["eager_mcp_tools"] = list(defaults["eager_mcp_tools"])
         self.assertEqual(
             {key: value["default"] for key, value in schema.items()}, defaults
         )

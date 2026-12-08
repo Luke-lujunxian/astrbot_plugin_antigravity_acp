@@ -325,3 +325,27 @@ class McpPermissionTests(unittest.IsolatedAsyncioTestCase):
                         "name": "call_mcp_tool", "status": "pending", "args": bad_args,
                     }})
                 self.assertEqual(ctx.exception.code, "TOOL_PERMISSION")
+
+    async def test_eager_mcp_tools_marks_always_load_in_tools_list(self):
+        snapshot = ToolSnapshot(SimpleNamespace(tools=[
+            SimpleNamespace(name=name, active=True, description=name,
+                            parameters={"type": "object", "properties": {}})
+            for name in ("echo", "other")
+        ]))
+        broker = ToolBroker(snapshot, Settings(
+            auth_bridge=False, enable_tools=True, eager_mcp_tools=("echo",),
+        ))
+        listed = await broker.dispatch({"method": "tools/list"})
+        by_name = {item["name"]: item for item in listed["tools"]}
+        self.assertEqual(by_name["echo"].get("_meta"), {"antigravity/alwaysLoad": True})
+        self.assertNotIn("_meta", by_name["other"])
+
+        wildcard = ToolBroker(snapshot, Settings(
+            auth_bridge=False, enable_tools=True, eager_mcp_tools=("*",),
+        ))
+        all_listed = await wildcard.dispatch({"method": "tools/list"})
+        for item in all_listed["tools"]:
+            self.assertEqual(item.get("_meta"), {"antigravity/alwaysLoad": True})
+
+        with self.assertRaises(AgyError):
+            Settings.from_dict({"eager_mcp_tools": [" "]})

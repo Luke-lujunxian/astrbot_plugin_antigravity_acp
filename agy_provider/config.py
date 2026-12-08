@@ -46,6 +46,7 @@ class Settings:
     tool_approval_timeout: int = 60
     tool_execution_timeout: int = 120
     tool_result_bytes: int = 262144
+    eager_mcp_tools: tuple[str, ...] = ()
     media_roots: tuple[str, ...] = ()
     image_max_count: int = 8
     image_max_bytes: int = 8388608
@@ -129,6 +130,13 @@ class Settings:
         ):
             raise AgyError("CONFIG", "media_roots 必须为授权媒体目录的绝对路径列表。")
         parsed["media_roots"] = tuple(roots)
+        eager_tools = values.get("eager_mcp_tools", ())
+        if not isinstance(eager_tools, (list, tuple)) or any(
+            not isinstance(item, str) or not item.strip()
+            for item in eager_tools
+        ):
+            raise AgyError("CONFIG", "eager_mcp_tools 必须为非空工具名称字符串列表。")
+        parsed["eager_mcp_tools"] = tuple(item.strip() for item in eager_tools)
         for key, (low, high) in limits.items():
             raw = values.get(key, getattr(defaults, key))
             try:
