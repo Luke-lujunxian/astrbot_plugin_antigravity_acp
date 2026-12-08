@@ -128,18 +128,25 @@ class ConfigTests(unittest.TestCase):
                 Settings.from_dict({"setup_auto_check": value})
 
     def test_proxy_environments_do_not_mutate_host(self):
-        with patch.dict(
-            os.environ, {"HTTP_PROXY": "http://old:1234", "NO_PROXY": "host.test"}
-        ):
+        keys = PROXY_KEYS[:3] if os.name == "nt" else PROXY_KEYS
+        proxies = {key: f"http://old:{1234 + index}" for index, key in enumerate(keys)}
+        bypass = {"NO_PROXY": "host.test"}
+        if os.name != "nt":
+            bypass["no_proxy"] = "other.test"
+        with patch.dict(os.environ, {**proxies, **bypass, "UNRELATED_TEST_CANARY": "synthetic-only"}, clear=True):
             original = dict(os.environ)
-            custom = build_child_env(
-                Settings(proxy_mode="custom", proxy_url="http://new:2345")
-            )
-            self.assertTrue(all(custom[key] == "http://new:2345" for key in PROXY_KEYS))
-            self.assertEqual(custom["NO_PROXY"], "localhost,127.0.0.1,::1")
-            direct = build_child_env(Settings(proxy_mode="direct"))
-            self.assertTrue(all(key not in direct for key in PROXY_KEYS))
-            self.assertEqual(build_child_env(Settings()), original)
+            for purpose in ("probe", "login", "session", "quota"):
+                with self.subTest(purpose=purpose):
+                    custom = build_child_env(
+                        Settings(proxy_mode="custom", proxy_url="http://new:2345"),
+                        purpose=purpose,
+                    )
+                    self.assertEqual(custom, {**dict.fromkeys(keys, "http://new:2345"),
+                                              **dict.fromkeys(bypass, "localhost,127.0.0.1,::1")})
+                    direct = build_child_env(Settings(proxy_mode="direct"), purpose=purpose)
+                    self.assertEqual(direct, bypass)
+                    inherited = build_child_env(Settings(), purpose=purpose)
+                    self.assertEqual(inherited, {**proxies, **bypass})
             self.assertEqual(dict(os.environ), original)
 
     def test_invalid_proxy_errors_are_redacted(self):
@@ -292,6 +299,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(repaired, {"max_concurrent": 1})
 
     def test_from_dict_repair_keeps_security_fields_strict(self):
+        self.assertEqual(Settings.from_dict({"thought_level": "xhigh"}).thought_level, "xhigh")
         for bad in (
             {"command": "relative/agy"},
             {"proxy_mode": "invalid"},

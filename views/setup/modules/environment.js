@@ -1,3 +1,4 @@
+import {getLanguage, t} from "./i18n.js";
 import {activeLogin, diagError, effortLabels, faultLabels, formatDiagBool, formatDiagCapabilities,
   formatVerifiedChecks, loginStates, minimalToolsLabels, stages, supervisionLabels, transportLabels} from "./formatters.js";
 
@@ -30,16 +31,16 @@ export function mountEnvironment({window, dom: {$, badge, dialogs, el, kvItem, s
     } catch {
       popup?.close();
     }
-    toast("请复制授权链接，在浏览器中手动打开", "warn");
+    toast(t("请复制授权链接，在浏览器中手动打开"), "warn");
   }
 
   function renderSetupProgress(data, passed) {
     const configured = data.providers || [];
     const steps = [
-      ["运行环境", Boolean(data.report.cli_version)],
-      ["账号认证", passed],
-      ["模型配置", configured.length > 0],
-      ["启用实例", configured.some(p => p.enabled)],
+      [t("运行环境"), Boolean(data.report.cli_version)],
+      [t("账号认证"), passed],
+      [t("模型配置"), configured.length > 0],
+      [t("启用实例"), configured.some(p => p.enabled)],
     ];
     const current = steps.findIndex(([, done]) => !done);
     $("setup-progress").replaceChildren(...steps.map(([label, done], index) => {
@@ -53,7 +54,7 @@ export function mountEnvironment({window, dom: {$, badge, dialogs, el, kvItem, s
     const r = data.report, login = data.login;
     const passed = r.status === "passed";
     renderSetupProgress(data, passed);
-    $("environment").textContent = `${data.environment.system || "未知"} · Python ${data.environment.python || "未知"}${data.environment.container ? " · 容器环境" : ""}`;
+    $("environment").textContent = `${data.environment.system || t("未知")} · Python ${data.environment.python || t("未知")}${data.environment.container ? t(" · 容器环境") : ""}`;
     $("discovery-hint").textContent = data.environment.discovery_hint || "";
     $("install-hint").textContent = data.environment.install_hint || "";
     setInputValue("install-url", data.environment.install_url);
@@ -61,53 +62,53 @@ export function mountEnvironment({window, dom: {$, badge, dialogs, el, kvItem, s
 
     $("facts").replaceChildren(...[
       r.cli_version ? `CLI ${r.cli_version}` : null,
-      Number.isFinite(r.model_count) ? `${r.model_count} 个可用模型` : null,
-      Number.isInteger(r.exit_code) ? `CLI 退出码：${r.exit_code}` : null,
-      r.error_code && stages[r.stage] ? `失败阶段：${stages[r.stage]}` : null,
+      Number.isFinite(r.model_count) ? t("{0} 个可用模型", [r.model_count]) : null,
+      Number.isInteger(r.exit_code) ? t("CLI 退出码：{0}", [r.exit_code]) : null,
+      r.error_code && t(stages[r.stage]) ? t("失败阶段：{0}", [t(stages[r.stage])]) : null,
     ].filter(Boolean).map(text => el("span", "fact", text)));
 
-    $("global-policy-summary").textContent = `插件全局策略：思考 ${effortLabels[data.global_effort] || "未知"} · 工具 ${formatDiagBool(data.global_enable_tools, "开启", "关闭")} · 识图 ${formatDiagBool(data.global_enable_images, "开启", "关闭")}`;
+    $("global-policy-summary").textContent = t("插件全局策略：思考 {0} · 工具 {1} · 识图 {2}", [t(effortLabels[data.global_effort]) || t("未知"), formatDiagBool(data.global_enable_tools, t("开启"), t("关闭")), formatDiagBool(data.global_enable_images, t("开启"), t("关闭"))]);
 
     const caps = r.advertised_capabilities;
     $("env-diag-list").replaceChildren(...[
-      r.customizations_mode ? kvItem("组件模式", r.customizations_mode) : null,
-      r.cli_flags ? kvItem("CLI 帮助声明", `精简=${formatDiagBool(r.cli_flags.include_default_customizations, "列出", "未列出")} · 禁用遥测=${formatDiagBool(r.cli_flags.disable_telemetry, "列出", "未列出")}`) : null,
-      r.minimal_tools_status ? kvItem("精简状态", minimalToolsLabels[r.minimal_tools_status] || r.minimal_tools_status) : null,
-      r.tool_bridge_transport ? kvItem("工具桥 / Socket", transportLabels[r.tool_bridge_transport] || "未知") : null,
-      r.process_supervision ? kvItem("进程托管", supervisionLabels[r.process_supervision] || "未知") : null,
-      r.proxy_mode ? kvItem("代理配置", `${r.proxy_mode}${data.environment.proxy_mode_note ? `（${data.environment.proxy_mode_note}）` : ""}`) : null,
-      r.auth_bridge !== undefined ? kvItem("认证桥接", formatDiagBool(r.auth_bridge, "开启", "关闭")) : null,
-      caps ? kvItem("ACP 能力声明", formatDiagCapabilities(caps)) : null,
-      r.verified_checks ? kvItem("无生成实测", formatVerifiedChecks(r.verified_checks)) : null,
+      r.customizations_mode ? kvItem(t("组件模式"), r.customizations_mode) : null,
+      r.cli_flags ? kvItem(t("CLI 帮助声明"), t("精简={0} · 禁用遥测={1}", [formatDiagBool(r.cli_flags.include_default_customizations, t("列出"), t("未列出")), formatDiagBool(r.cli_flags.disable_telemetry, t("列出"), t("未列出"))])) : null,
+      r.minimal_tools_status ? kvItem(t("精简状态"), t(minimalToolsLabels[r.minimal_tools_status]) || r.minimal_tools_status) : null,
+      r.tool_bridge_transport ? kvItem(t("工具桥 / Socket"), t(transportLabels[r.tool_bridge_transport]) || t("未知")) : null,
+      r.process_supervision ? kvItem(t("进程托管"), t(supervisionLabels[r.process_supervision]) || t("未知")) : null,
+      r.proxy_mode ? kvItem(t("代理配置"), `${r.proxy_mode}${data.environment.proxy_mode_note ? `（${data.environment.proxy_mode_note}）` : ""}`) : null,
+      r.auth_bridge !== undefined ? kvItem(t("认证桥接"), formatDiagBool(r.auth_bridge, t("开启"), t("关闭"))) : null,
+      caps ? kvItem(t("ACP 能力声明"), formatDiagCapabilities(caps)) : null,
+      r.verified_checks ? kvItem(t("无生成实测"), formatVerifiedChecks(r.verified_checks)) : null,
     ].filter(Boolean));
 
-    const errorLabels = {NOT_INSTALLED: "未找到 CLI", COMMAND_NOT_FOUND: "配置路径无效", STARTUP_EXIT: "握手前退出", CLI_WRAPPER: "启动脚本不兼容", CLI_CHANGED: "CLI 已变更", PERMISSION: "CLI 权限异常", AUTH: "认证检查未通过"};
-    badge("check-badge", data.busy ? stages[r.stage] || "正在检测" : passed ? "环境就绪" : errorLabels[r.error_code] || faultLabels[r.error_code] || r.error_code || "等待检测", passed ? "ready" : r.error_code ? "error" : "");
+    const errorLabels = {NOT_INSTALLED: t("未找到 CLI"), COMMAND_NOT_FOUND: t("配置路径无效"), STARTUP_EXIT: t("握手前退出"), CLI_WRAPPER: t("启动脚本不兼容"), CLI_CHANGED: t("CLI 已变更"), PERMISSION: t("CLI 权限异常"), AUTH: t("认证检查未通过")};
+    badge("check-badge", data.busy ? t(stages[r.stage]) || t("正在检测") : passed ? t("环境就绪") : errorLabels[r.error_code] || t(faultLabels[r.error_code]) || r.error_code || t("等待检测"), passed ? "ready" : r.error_code ? "error" : "");
     $("check-hint").textContent = data.busy
-      ? `正在${stages[r.stage] || "检查环境"}…`
+      ? t("正在{0}…", [t(stages[r.stage]) || t("检查环境")])
       : passed
         ? (r.minimal_tools_status === "unsupported" ? data.hint : "")
         : data.hint;
-    $("check").textContent = data.busy ? "检测中…" : "重新检测";
+    $("check").textContent = data.busy ? t("检测中…") : t("重新检测");
     $("check").disabled = busy;
     $("copy-diagnostics").disabled = false;
     if (r.error_code !== previousInstallError && ["NOT_INSTALLED", "COMMAND_NOT_FOUND", "STARTUP_EXIT", "CLI_WRAPPER"].includes(r.error_code)) $("install-details").open = true;
     previousInstallError = r.error_code;
 
     const loginCheckFailed = login.state === "failed" && login.cli_login_completed === true;
-    const loginStatus = loginCheckFailed ? "登录后检查未通过" : loginStates[login.state] || "待验证";
-    badge("login-badge", passed ? "已连接" : loginStatus, passed ? "ready" : login.state === "failed" ? "error" : "");
+    const loginStatus = loginCheckFailed ? t("登录后检查未通过") : t(loginStates[login.state]) || t("待验证");
+    badge("login-badge", passed ? t("已连接") : loginStatus, passed ? "ready" : login.state === "failed" ? "error" : "");
     $("login").disabled = busy || !r.cli_version;
-    $("login").textContent = passed ? "重新登录" : "开始官方登录";
+    $("login").textContent = passed ? t("重新登录") : t("开始官方登录");
     $("cancel-login").hidden = !activeLogin(login) || !login.owned;
     $("cancel-login").disabled = store.actionPending;
     $("login-hint").textContent = activeLogin(login)
-      ? `${!login.owned ? "另一位管理员正在登录" : login.state === "verifying" ? "正在验证，请稍候" : "请在浏览器完成授权"}${Number.isFinite(login.expires_in) ? `（剩余 ${login.expires_in}s）` : ""}`
+      ? `${!login.owned ? t("另一位管理员正在登录") : login.state === "verifying" ? t("正在验证，请稍候") : t("请在浏览器完成授权")}${Number.isFinite(login.expires_in) ? t("（剩余 {0}s）", [login.expires_in]) : ""}`
       : passed ? ""
-      : loginCheckFailed ? `官方登录命令已完成，后续检查未通过（${diagError(login.error_code)}）。请根据上方检测提示排查。`
-      : login.state === "failed" ? `官方登录操作未完成（${diagError(login.error_code)}），请排查后重试。`
+      : loginCheckFailed ? t("官方登录命令已完成，后续检查未通过（{0}）。请根据上方检测提示排查。", [diagError(login.error_code)])
+      : login.state === "failed" ? t("官方登录操作未完成（{0}），请排查后重试。", [diagError(login.error_code)])
       : r.status === "blocked" ? ""
-      : "请启动官方登录并在浏览器完成授权。";
+      : t("请启动官方登录并在浏览器完成授权。");
     const ownedWaiting = store.isLive() && login.owned === true && login.state === "waiting" && Boolean(login.ticket)
       && store.actionName !== "login-code" && store.actionName !== "login-cancel";
     if (!ownedWaiting || login.ticket !== loginTicket || login.owner !== loginOwner) clearAuthorization();
@@ -156,18 +157,18 @@ export function mountEnvironment({window, dom: {$, badge, dialogs, el, kvItem, s
 
   function renderCommandsModal() {
     const list = $("commands-list");
-    if (listSignatures.get(list) === "rendered") return;
+    if (listSignatures.get(list) === getLanguage()) return;
     list.replaceChildren(...adminCommands.map((item) => {
       const row = el("div", "command-row");
       const main = el("div", "command-main");
-      main.append(el("code", "command-code", item.cmd), el("span", "small", item.desc));
-      const btn = el("button", "btn btn-ghost btn-sm", "复制");
+      main.append(el("code", "command-code", item.cmd), el("span", "small", t(item.desc)));
+      const btn = el("button", "btn btn-ghost btn-sm", t("复制"));
       btn.type = "button";
       btn.addEventListener("click", () => copyText(item.copy, btn));
       row.append(main, btn);
       return row;
     }));
-    listSignatures.set(list, "rendered");
+    listSignatures.set(list, getLanguage());
   }
 
   function openCommandsModal() {
@@ -183,5 +184,5 @@ export function mountEnvironment({window, dom: {$, badge, dialogs, el, kvItem, s
   $("open-commands").onclick = openCommandsModal;
   $("commands-close").onclick = () => closeCommandsModal();
 
-  return {renderEnvironment, clearAuthorization, closeCommandsModal};
+  return {refreshLocale: renderCommandsModal, renderEnvironment, clearAuthorization, closeCommandsModal};
 }

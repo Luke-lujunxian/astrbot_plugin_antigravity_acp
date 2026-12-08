@@ -19,12 +19,14 @@ from astrbot.api import logger
 
 from ._version import PLUGIN_VERSION
 from .builtin_tools import supports_read, tool_policy
+from .config import VALID_THOUGHT_LEVELS
 from .quota import QuotaService
 from .turn_history import HISTORY_ID, valid_history_id
 from .errors import AUTH_HINT, PERMISSION_HINTS, AgyError
 from .web_errors import WEB_HEADERS, session_web_error, web_error
 from .session_admin import rebuild_session
 from .login import LoginFlow
+from .models import split_model_effort
 from .paths import plugin_data_root
 from .probe import probe
 from .process import cli_changed, configured_binary_identity
@@ -314,7 +316,6 @@ class Onboarding:
     def __init__(self, context, settings, config=None):
         self.context, self.settings = context, settings
         self.config = config
-        self.quota = QuotaService(settings, logger=logger)
         self.root = plugin_data_root()
         self.csrf = secrets.token_urlsafe(32)
         self.closed = False
@@ -328,6 +329,7 @@ class Onboarding:
         self.auth_epoch = 0
         self.owner_key = secrets.token_bytes(32)
         self.login = LoginFlow(settings, self.root, self._check, self._auth_changed)
+        self.quota = QuotaService(settings, logger=logger, is_login_busy=lambda: self.login.busy)
         self.routes = []
         self.overrides = OverrideObservations()
         self.override_hook = self.overrides.changed
@@ -359,7 +361,7 @@ class Onboarding:
         self.cached_models.clear()
         self.efforts_by_model.clear()
         self.report = {"status": "pending", "stage": "authentication"}
-        self.quota.invalidate()
+        self.quota.invalidate(cancel_task=True)
         try:
             from .provider import active_instances
         except ImportError:
@@ -484,8 +486,12 @@ class Onboarding:
         groups = snap.get("groups")
         return {
             "cli_revision": snap.get("cli_revision"),
+            "env_revision": snap.get("env_revision"),
             "capability": snap.get("capability"),
             "cli_version": snap.get("cli_version"),
+            "query_method": snap.get("query_method"),
+            "auto_refresh_supported": snap.get("auto_refresh_supported"),
+            "retry_mode": snap.get("retry_mode"),
             "fetched_at": fetched_at,
             "stale": snap.get("stale"),
             "groups_count": len(groups) if fetched_at and isinstance(groups, list) else None,
@@ -513,7 +519,7 @@ class Onboarding:
             "global_enable_images": self.settings.enable_images,
         }
 
-    async def _check(self, model="", effort="default"):
+    async def _check(self, model="", effort="default", *, fallback_effort="default"):
         self._invalidate_changed_cli()
         self.report = {"status": "checking", "stage": "discovery"}
         check_identity = None
@@ -563,6 +569,7 @@ class Onboarding:
             self.report = report
 
         report = await probe(self.settings, details=True, model=model, effort=effort,
+                             fallback_effort=fallback_effort,
                              progress=progress, on_discovery=discovered)
         if epoch != self.auth_epoch:
             raise AgyError("MODEL", "登录状态已变化，请重新检测。")
@@ -609,7 +616,7 @@ class Onboarding:
         self._invalidate_changed_cli()
         if (
             not isinstance(effort, str)
-            or effort not in {"default", "low", "medium", "high"}
+            or effort not in VALID_THOUGHT_LEVELS
             or type(use_default) is not bool
             or type(create_only) is not bool
         ):
@@ -640,12 +647,14 @@ class Onboarding:
             raise cancelled
         return result
 
-    async def _apply(self, model, effort, use_default, tools_mode=None, create_only=False):
-        # 修改宿主配置前始终复核模型与思考档位。
-        actual_effort = self.settings.thought_level if effort == "default" else effort
-        report = await self._check(model, actual_effort)
+    async def _verified_selection(self, model, effort):
+        report = await self._check(model, effort, fallback_effort=self.settings.thought_level)
         if report.get("status") != "passed":
             raise AgyError(report.get("error_code", "LOCAL"), "配置前检查未通过。")
+        return report.get("resolved_model", model), report.get("resolved_effort", effort)
+
+    async def _apply(self, model, effort, use_default, tools_mode=None, create_only=False):
+        model, effort = await self._verified_selection(model, effort)
         await self._run_shielded(
             self._save_provider(model, effort, use_default, tools_mode,
                                 create_only=create_only, cli_identity=self.report_identity),
@@ -669,11 +678,17 @@ class Onboarding:
             check_cli()
         existing = None
         existing_mode = "inherit"
+        variants = {row["id"]: row for row in self._known_models() if "base_model" in row}
         for candidate in list(manager.providers_config):
             merged = manager.get_merged_provider_config(candidate)
             candidate_model = merged.get("model") or (merged.get("model_config") or {}).get("model", "")
             candidate_effort = (merged.get("custom_extra_body") or {}).get("agy_thought_level", "default")
             candidate_mode = (merged.get("custom_extra_body") or {}).get("agy_tools_mode", "inherit")
+            variant = variants.get(candidate_model) if isinstance(candidate_model, str) else None
+            if variant:
+                candidate_model = variant["base_model"]
+                if candidate_effort == "default":
+                    candidate_effort = variant["effort"]
             if (
                 merged.get("type") == PROVIDER_TYPE
                 and candidate_model == model
@@ -746,14 +761,11 @@ class Onboarding:
         model_changed = current["model"] != model
         effort_changed = current["thought_level"] != effort
         actual_effort = self.settings.thought_level if effort == "default" else effort
-        probed = False
-        if model not in known_ids or (
+        probed = bool(split_model_effort(model)[1]) or model not in known_ids or (
             actual_effort != "default" and actual_effort not in self.efforts_by_model.get(model, ())
-        ):
-            probed = True
-            report = await self._check(model, actual_effort)
-            if report.get("status") != "passed":
-                raise AgyError(report.get("error_code", "LOCAL"), "配置前检查未通过。")
+        )
+        if probed:
+            model, effort = await self._verified_selection(model, effort)
         cli_identity = self.report_identity if (probed or model_changed or effort_changed) else None
         check_cli = (
             (lambda: self._require_cli_identity(cli_identity))
@@ -922,7 +934,7 @@ class Onboarding:
                         tools_mode = data.get("tools_mode")
                         if (
                             not model.strip()
-                            or effort not in {"default", "low", "medium", "high"}
+                            or effort not in VALID_THOUGHT_LEVELS
                             or tools_mode not in {"inherit", "chat", "tools"}
                         ):
                             raise AgyError("CONFIG", "模型、思考强度或工具模式无效。")

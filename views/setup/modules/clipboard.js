@@ -1,3 +1,4 @@
+import {t} from "./i18n.js";
 export function createClipboard({document, navigator, $, setTimeout, clearTimeout, store}) {
   let copyAttempt = 0, toastTimer;
   const buttonFeedback = new Map();
@@ -19,13 +20,13 @@ export function createClipboard({document, navigator, $, setTimeout, clearTimeou
     const previous = buttonFeedback.get(button);
     const label = previous?.label ?? button.textContent;
     clearTimeout(previous?.timer);
-    button.textContent = copied ? "已复制 ✓" : selected ? "请手动复制" : "复制失败";
-    const t = setTimeout(() => {
+    button.textContent = copied ? t("已复制 ✓") : selected ? t("请手动复制") : t("复制失败");
+    const feedbackTimer = setTimeout(() => {
       button.textContent = label;
       buttonFeedback.delete(button);
     }, 2000);
-    buttonFeedback.set(button, {label, timer: t});
-    toast(copied ? "已复制" : selected ? "已选中，请按 Ctrl+C / ⌘C 复制" : "复制失败，请重试", copied ? "ok" : "warn");
+    buttonFeedback.set(button, {label, timer: feedbackTimer});
+    toast(copied ? t("已复制") : selected ? t("已选中，请按 Ctrl+C / ⌘C 复制") : t("复制失败，请重试"), copied ? "ok" : "warn");
   }
 
   function copyText(text, button, fallbackInput = null, options = {}) {
@@ -77,7 +78,7 @@ export function createClipboard({document, navigator, $, setTimeout, clearTimeou
         fallbackInput.readOnly = true;
         fallbackInput.className = "diag-fallback";
         fallbackInput.rows = 2;
-        fallbackInput.setAttribute("aria-label", "手动复制命令");
+        fallbackInput.setAttribute("aria-label", t("手动复制命令"));
         fallbackInput.value = text;
         button.parentElement.appendChild(fallbackInput);
         manualFields.set(button, fallbackInput);

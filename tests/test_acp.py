@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -7,9 +8,11 @@ from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from tests.fixture_env import fake_cli_controls
+
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
-from agy_provider.models import catalog_names, select
+from agy_provider.models import catalog_names, select, split_model_effort
 from agy_provider.probe import probe
 from agy_provider.process import LaunchInfo, discover
 from agy_provider.transport import AcpClient
@@ -56,6 +59,91 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["efforts"], ["medium"])
         self.assertEqual(result["selected_model"], "opaque-id")
         self.assertTrue(result["verified_checks"]["model_selection"])
+
+    def test_split_model_effort_only_removes_one_exact_suffix(self):
+        for model, expected in (
+            ("gemini-3.8-flash-low", ("gemini-3.8-flash", "low")),
+            ("gemini-4-hydrogen-medium", ("gemini-4-hydrogen", "medium")),
+            ("gemini-4-hydrogen-high-low", ("gemini-4-hydrogen-high", "low")),
+            ("models/gemini-4-hydrogen-xhigh", ("models/gemini-4-hydrogen", "xhigh")),
+            *((model, (model, None)) for model in (
+                "gemini-flash-lite", "gemini-preview-03-25", "gemini-default",
+                "gemini-HIGH", "high", "-high", "models/-high",
+            )),
+        ):
+            with self.subTest(model=model):
+                self.assertEqual(split_model_effort(model), expected)
+
+    async def test_variant_catalog_switches_base_then_xhigh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory, "rpc.jsonl")
+            with fake_cli_controls(), patch.dict(os.environ, {"AGY_TEST_LOG": str(log)}):
+                report = await self.run_probe("variant-catalog", model="gemini-4-hydrogen-xhigh",
+                                              fallback_effort="low")
+            calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(report["status"], "passed")
+        self.assertFalse(report["model_prompt_sent"])
+        self.assertEqual(report["selected_model"], "gemini-4-hydrogen")
+        self.assertEqual(report["resolved_model"], "gemini-4-hydrogen")
+        self.assertEqual(report["resolved_effort"], "xhigh")
+        self.assertTrue(report["verified_checks"]["model_selection"])
+        self.assertEqual(report["efforts"], ["low", "medium", "high", "xhigh"])
+        self.assertIn({"id": "gemini-4-hydrogen-xhigh", "name": "gemini-4-hydrogen-xhigh",
+                       "base_model": "gemini-4-hydrogen", "effort": "xhigh"}, report["models"])
+        self.assertEqual([(r["option"], r["value"]) for r in calls if r["event"] == "config"], [
+            ("model", "gemini-4-hydrogen"), ("thought_level", "xhigh"),
+        ])
+        self.assertFalse(any(r["event"] == "prompt" for r in calls))
+
+    async def test_variant_effort_must_be_supported_and_cannot_conflict_in_probe(self):
+        for model, effort, code in (
+            ("gemini-3.8-flash", "xhigh", "UNSUPPORTED"),
+            ("gemini-3.8-flash-xhigh", "default", "UNSUPPORTED"),
+            ("gemini-4-hydrogen-high", "low", "CONFIG"),
+        ):
+            with self.subTest(model=model, effort=effort):
+                report = await self.run_probe("variant-catalog", model=model, effort=effort)
+                self.assertEqual((report["status"], report["error_code"]), ("blocked", code))
+
+    async def test_exact_selector_id_and_legacy_variant_are_preserved(self):
+        model = "gemini-native-high"
+        client = AcpClient(Settings())
+        client.set_option = AsyncMock(return_value={"configOptions": [{"id": "model", "currentValue": model}]})
+        client.request = AsyncMock(return_value={"models": {"currentModelId": model}})
+        modern = {"configOptions": [{"id": "model", "options": [
+            {"value": "gemini-native"}, {"value": model},
+        ]}]}
+        await select(client, modern, model, "default")
+        client.set_option.assert_awaited_once_with("model", model)
+        self.assertEqual(client.model_selection.effective_effort, "default")
+        legacy = {"models": {"availableModels": [{"modelId": model}]}}
+        await select(client, legacy, model, "default")
+        client.request.assert_awaited_once_with(
+            "session/set_model", {"sessionId": client.session_id, "modelId": model}, client.settings.startup_timeout,
+        )
+        self.assertEqual(client.confirmed_model, model)
+
+    async def test_variant_runtime_prefers_explicit_effort_and_checks_model_receipt(self):
+        client = AcpClient(Settings())
+        model = "gemini-hydrogen"
+        result = {"configOptions": [
+            {"id": "model", "currentValue": model, "options": [{"value": model}]},
+            {"id": "thought_level", "currentValue": "medium", "options": [{"value": "low"}, {"value": "high"}]},
+        ]}
+        receipt = {"configOptions": [{"id": "model", "currentValue": model},
+                                     {"id": "thought_level", "currentValue": "low"}]}
+        client.set_option = AsyncMock(return_value=receipt)
+        with self.assertLogs("agy_provider.models", level="WARNING") as logs:
+            await select(client, result, model + "-high", "low")
+        client.set_option.assert_awaited_once_with("thought_level", "low")
+        self.assertNotIn(model, str(logs.output))
+        self.assertEqual(client.confirmed_model, model)
+        receipt["configOptions"][0]["currentValue"] = model + "-high"
+        with self.assertRaises(AgyError) as caught:
+            await select(client, result, model + "-low", "default")
+        self.assertEqual(caught.exception.code, "MODEL")
+        self.assertIsNone(client.confirmed_model)
+        self.assertIsNone(client.model_selection)
 
     async def test_unsupported_effort_never_passes(self):
         result = await self.run_probe(model="opaque-id", effort="high")
@@ -204,8 +292,9 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_cli(self):
         with (
+            patch.dict(os.environ, {"PATH": str(self.root), "LOCALAPPDATA": str(self.root)}),
             patch("agy_provider.process.shutil.which", return_value=None),
-            patch.object(Path, "is_file", return_value=False),
+            patch.object(Path, "home", return_value=self.root),
         ):
             with self.assertRaises(AgyError) as caught:
                 await discover(Settings())

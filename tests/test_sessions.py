@@ -16,6 +16,8 @@ from unittest.mock import AsyncMock, patch
 
 from tests import astrbot_stub  # noqa: F401 -- install the offline host logger
 
+from tests.fixture_env import fake_cli_controls
+
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
 from agy_provider.media import prepare_media
@@ -28,6 +30,7 @@ from agy_provider.messages import (
 )
 from agy_provider.paths import remove_tree_robust
 from agy_provider.process import LaunchInfo, launch_args as real_launch_args, populate_home
+from agy_provider.session_admin import session_snapshot
 from agy_provider.sessions import (
     Runtime,
     SentWindow,
@@ -66,6 +69,7 @@ def _read_cli_log(path: Path) -> list[dict]:
 
 class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(fake_cli_controls())
         self.temp = tempfile.TemporaryDirectory(prefix="agy-sessions-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -80,6 +84,37 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
             elif event.kind == "done":
                 done_event = event
         return "".join(text_parts), done_event
+
+    async def test_legacy_variant_configuration_reuses_session_with_resolved_effort(self):
+        settings = Settings(auth_bridge=False, thought_level="low")
+        runtime = Runtime(settings, self.root / "rt")
+        self.addAsyncCleanup(runtime.close)
+        model = "gemini-4-hydrogen-high"
+        req1 = normalize([], "first", "system", [], settings.history_bytes)
+        with (
+            patch.dict(os.environ, {"AGY_TEST_LOG": str(self.log_path)}),
+            patch("agy_provider.sessions.discover", AsyncMock(return_value=LaunchInfo("fake", "agy 1.5.25", False))),
+            patch("agy_provider.sessions.launch_args", return_value=[sys.executable, str(FIXTURE), "variant-catalog"]),
+        ):
+            answer, _ = await self._run_turn(runtime, req1, model=model, effort="default")
+            req2 = normalize([*req1.messages, {"role": "assistant", "content": answer}],
+                             "second", "system", [], settings.history_bytes)
+            answer2, _ = await self._run_turn(runtime, req2, model=model, effort="default")
+
+        self.assertEqual((answer, answer2), ("reply:1", "reply:2"))
+        session = runtime.sessions["sess-1"]
+        self.assertEqual((session.model, session.effort), (model, "default"))
+        self.assertEqual(session.client.confirmed_model, "gemini-4-hydrogen")
+        self.assertTrue(runtime.telemetry.history[-1]["reused"])
+        self.assertEqual(runtime.telemetry.history[-1]["effort"], "high")
+        row, = session_snapshot(runtime, "acp-test", "test-scope")
+        self.assertEqual((row["selected_model"], row["negotiated_model"]), (model, "gemini-4-hydrogen"))
+        session.client.context_usage.model_known = False
+        self.assertIsNone(session_snapshot(runtime, "acp-test", "test-scope")[0]["negotiated_model"])
+        calls = _read_cli_log(self.log_path)
+        self.assertEqual([(r["option"], r["value"]) for r in calls if r["event"] == "config"], [
+            ("model", "gemini-4-hydrogen"), ("thought_level", "high"),
+        ])
 
     async def test_cancel_during_home_creation_and_cleanup_with_concurrent_shutdown(self):
         runtime = Runtime(Settings(auth_bridge=False), self.root)
@@ -859,6 +894,7 @@ def _minimal_png_data_url() -> str:
 
 class SessionImageRebuildTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(fake_cli_controls())
         self.temp = tempfile.TemporaryDirectory(prefix="agy-session-images-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

@@ -1,8 +1,153 @@
 {
-  "views": {
-    "setup": {
-      "title": "Antigravity ACP",
-      "description": "Overview, guided setup, Gemini model routing & management, runtime monitor, and sanitized diagnostics."
+  "metadata": {
+    "display_name": "Antigravity ACP",
+    "short_desc": "Use Gemini in AstrBot through the official Antigravity CLI",
+    "desc": "Connect to Gemini over ACP through the official AGY CLI. Supports thinking effort, tools and image input without a separate API key or reverse proxy."
+  },
+  "config": {
+    "agy_customizations_mode": {
+      "description": "AGY default customizations (experimental)",
+      "hint": "inherit keeps the current behavior. minimal passes --include-default-customizations=false to the default agent for both chat and tool sessions. An unsupported CLI returns UNSUPPORTED. MCP compatibility and token savings have not been fully validated. To roll back, select inherit and reload."
+    },
+    "context_compaction_min_peak": {
+      "description": "Minimum peak for suspected compaction",
+      "hint": "Compare successive valid usage_update.used/size values in the same ACP session and window size. If the previous peak reaches this threshold and occupancy drops sharply, deliver the response normally and retire the session afterward. Range: 16,000–2,000,000. This is a heuristic, not billed tokens."
+    },
+    "context_compaction_drop_percent": {
+      "description": "Suspected compaction threshold (% of previous peak)",
+      "hint": "Flag suspected compaction only when current occupancy is strictly below this percentage of the previous peak (default: 50). Ignore missing, zero or invalid values and changes in window size. Do not infer occupancy from inputTokens. Range: 10–90."
+    },
+    "setup_auto_check": {
+      "description": "Check the environment at startup",
+      "hint": "Open the plugin details and choose Initial setup to check the environment, sign in and add a model, or use /agy setup. This background check does not generate a reply. You can still run it manually if disabled."
+    },
+    "command": {
+      "description": "AGY executable path",
+      "hint": "Leave blank to search PATH and ~/.local/bin. Windows also checks %LOCALAPPDATA%/agy/bin/agy.exe. Otherwise enter the absolute path to the native executable without arguments. Reload after saving."
+    },
+    "auth_bridge": {
+      "description": "Reuse the official CLI sign-in",
+      "hint": "If the official credential file exists, validate its location and link to it without reading or copying its contents. If it is missing, the CLI may try the system keychain; the ACP check is authoritative. Windows file linking requires symlink permission. Disabling this turns off only the file bridge. Reload after saving."
+    },
+    "proxy_mode": {
+      "description": "AGY proxy mode",
+      "hint": "inherit uses the AstrBot environment unchanged. custom uses the URL below, bypassing the proxy only for loopback. direct removes the six HTTP/SOCKS proxy environment variables from the AGY subprocess. Reload after saving."
+    },
+    "proxy_url": {
+      "description": "AGY proxy URL",
+      "hint": "Required for custom mode. Include an explicit port, for example http://127.0.0.1:7890 or socks5h://127.0.0.1:1080. In Docker, loopback refers to the container itself. Applies to the AGY subprocess, not AstrBot or image downloads."
+    },
+    "thought_level": {
+      "description": "Default thinking effort",
+      "hint": "default uses the CLI model default. Other values must be supported by the selected model. Only some models offer xhigh."
+    },
+    "startup_timeout": {
+      "description": "Startup and handshake timeout (seconds)",
+      "hint": "Integer range: 5–300. Invalid values revert to the default and log a warning."
+    },
+    "request_timeout": {
+      "description": "Generation timeout per turn (seconds)",
+      "hint": "Integer range: 10–1800. Invalid values revert to the default and log a warning."
+    },
+    "queue_timeout": {
+      "description": "Queue timeout (seconds)",
+      "hint": "Integer range: 1–300. Invalid values revert to the default and log a warning."
+    },
+    "max_concurrent": {
+      "description": "Maximum concurrent requests per model instance",
+      "hint": "Use 1 on low-memory systems. Integer range: 1–8. Invalid values revert to the default and log a warning."
+    },
+    "max_sessions": {
+      "description": "Maximum retained sessions per model instance",
+      "hint": "Must be at least max_concurrent. Each retained session has its own AGY process. Integer range: 1–16. Invalid values revert to the default and log a warning."
+    },
+    "max_pending": {
+      "description": "Maximum queued requests per model instance",
+      "hint": "Integer range: 1–128. Invalid values revert to the default and log a warning."
+    },
+    "idle_ttl": {
+      "description": "Idle session eviction time (seconds)",
+      "hint": "Integer range: 30–3600. Invalid values revert to the default and log a warning."
+    },
+    "history_bytes": {
+      "description": "History replay byte budget",
+      "hint": "Keeps newer input first and records how many old messages were omitted. Integer range: 4096–160000. Invalid values revert to the default and log a warning."
+    },
+    "max_output_bytes": {
+      "description": "Combined response and thinking byte limit per turn",
+      "hint": "Integer range: 4096–8388608. Invalid values revert to the default and log a warning."
+    },
+    "builtin_read_file": {
+      "description": "Read-only access to top-level .txt files in the isolated workspace",
+      "hint": "Requires the global tool switch and a verified Linux CLI (1.5.17 or 1.5.18). Supports reading by line and can run without MCP. Reload to apply."
+    },
+    "builtin_search_web": {
+      "description": "CLI web search (experimental)",
+      "hint": "Requires the global tool switch and can run without MCP. Reload to apply. CLI searches run automatically without prior approval. When disabled, model guardrails and post-detection cancellation are used; a request may already have been sent when detected."
+    },
+    "enable_tools": {
+      "description": "Enable the global tool switch",
+      "hint": "Controls host MCP and the authorized CLI read/search tools. Tool mode activates when there are host MCP tools or enabled native tools. Native-only mode does not start an extra MCP subprocess. Chat-only sessions have no tool bridge and keep their guardrails. POSIX uses a private Unix socket; Windows uses a per-session authenticated loopback bridge. AstrBot still handles host tool approvals and execution."
+    },
+    "session_reuse_mode": {
+      "description": "Session reuse mode",
+      "hint": "structured requires a host with trusted context layering. Unknown system changes still rebuild the session; persona and permission changes are never ignored."
+    },
+    "cost_log_enabled": {
+      "description": "Log per-turn cost and rebuild reasons",
+      "hint": "Off by default. When enabled, writes one redacted JSON line per turn. /agy cost retains the last 100 turns per instance within 24 hours. Context occupancy is separate from billed tokens; unknown usage is not counted as zero."
+    },
+    "empty_dedupe_ttl": {
+      "description": "Duplicate EMPTY request suppression (seconds)",
+      "hint": "Integer range: 0–300. Invalid values revert to the default and log a warning."
+    },
+    "quota_cooldown": {
+      "description": "Quota and capacity error cooldown (seconds)",
+      "hint": "QUOTA and RATE_LIMIT share a cooldown and a single recovery probe, keeping their distinct error codes. A one-off 503 retry warning does not start cooldown. Range: 0–300; 0 disables it. Invalid values revert to the default and log a warning."
+    },
+    "enable_images": {
+      "description": "Enable PNG/JPEG input",
+      "hint": "Also enable image capability in AstrBot's provider settings and reload. For local files, configure media_roots. Audio, video, PDFs and image generation are not supported."
+    },
+    "tool_max_calls": {
+      "description": "Tool call budget per turn",
+      "hint": "Integer range: 1–128. Invalid values revert to the default and log a warning. Experimental CLI web search counts notifications. Exceeding the budget stops the turn, but a search request may already have been sent."
+    },
+    "tool_max_concurrent": {
+      "description": "Maximum pending tools per turn",
+      "hint": "Integer range: 1–8. Invalid values revert to the default and log a warning."
+    },
+    "tool_approval_timeout": {
+      "description": "Tool handoff and approval budget (seconds)",
+      "hint": "Integer range: 1–300. Invalid values revert to the default and log a warning."
+    },
+    "tool_execution_timeout": {
+      "description": "Host tool execution budget (seconds)",
+      "hint": "Integer range: 1–1800. Invalid values revert to the default and log a warning."
+    },
+    "tool_result_bytes": {
+      "description": "Total tool result byte budget per turn",
+      "hint": "Integer range: 1024–8388608. Invalid values revert to the default and log a warning."
+    },
+    "image_max_count": {
+      "description": "Maximum images per input",
+      "hint": "Integer range: 1–16. Invalid values revert to the default and log a warning."
+    },
+    "image_max_bytes": {
+      "description": "Total image input byte budget",
+      "hint": "Integer range: 1024–33554432. Invalid values revert to the default and log a warning."
+    },
+    "image_max_pixels": {
+      "description": "Maximum pixels per image",
+      "hint": "Integer range: 1–40000000. Invalid values revert to the default and log a warning."
+    },
+    "image_timeout": {
+      "description": "Media read timeout per image (seconds)",
+      "hint": "Integer range: 1–60. Invalid values revert to the default and log a warning."
+    },
+    "media_roots": {
+      "description": "Allowed media directories (absolute paths, no symlinks)",
+      "hint": "Only local images under these absolute directories are allowed, with no symlink in any path component. Leave empty to deny all local and file:// images."
     }
   }
 }

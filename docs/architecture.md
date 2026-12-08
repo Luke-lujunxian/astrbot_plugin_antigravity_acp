@@ -41,7 +41,7 @@ AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。�
 ## MCP 的两层权限与两份 schema
 
 - `AcpClient._permission_option()` 仅在活跃工具 prompt 内，对当前快照严格映射的 `mcp_astrbot_<wire_name>`、已观察到且名称/ID/状态匹配的调用，选择唯一有效、未消费的 `allow_once`。登记早于回包，终态立即关闭窗口。`ToolBroker.dispatch()` 再校验调用、参数、预算和会话，`ToolTurn` 交宿主审批执行并审计回填。
-- [tools.py](../agy_provider/tools.py) 将 `ToolSnapshot.to_host_schema` 与 `tools[].inputSchema` 分开复制，两份皆参与指纹。模型 wire 可为缺失 array `items` 补 string（含组合和联合类型）；桥执行使用原始 schema，保留原本合法数组，显式 string 仍约束元素。
+- [tools.py](../agy_provider/tools.py) 将 `ToolSnapshot.to_host_schema` 与 `tools[].inputSchema` 分开复制，两份皆参与指纹。模型 wire 可为缺失或元组化的 array `items` 补 string（含组合、条件和联合分支）；桥执行使用原始 schema，保留原本合法数组与约束，显式 string 仍约束元素。`pattern` 与 `patternProperties` 由 [schema_regex.py](../agy_provider/schema_regex.py) 编译为受编译与步数预算保护的无回溯 ECMA-262 NFA/懒加载 DFA，超长或高风险特性（反向引用、后行断言、非行首锚定前瞻、超预算量词）在预检拒绝；`format` 由 [schema_formats.py](../agy_provider/schema_formats.py) 按方言区分语义（Draft-04/06/07 或开启 `format-assertion` 时校验已知标准格式，Draft 2019-09/2020-12 默认及未声明方言作标注放行，未知格式始终放行）。未支持结构（如 `$ref`）跳过该工具，`ToolSnapshot.skipped` 与公开报告保持脱敏，仅本地日志输出受控的工具名与结构原因。
 - [builtin_tools.py](../agy_provider/builtin_tools.py) 的 `BUILTIN_SPECS` 是原生工具注册表。`provider.py`、`sessions.py` 和 `process.py` 让纯聊天与受控原生工具统一使用默认 agent + `workspace/AGENTS.md`（避免 `--agent` 自定义智能体在 CLI ≥ 1.5.17 下触发 4 倍额度消耗）；`chat` 或 `tool_choice=none` 不挂载工具桥（`mcpServers: []`，无 relay 子进程），由无工具护栏、严格权限拒绝与 `tool_broker is None` 的即时中止保护（未登记内置工具同样标记 `no_retry` / `no_fallback`）。因默认 agent 会向模型声明原生工具，对 `search_web` 等免事前审批的内置工具同样受限于护栏与事后中止（发现时联网请求可能已发出），不再具备旧版 `tools: []` 声明级隔离。具体版本、许可与共享预算只在[工具策略](api.md#工具策略)维护。
 
 ## system 过滤与 429 的证据边界
@@ -54,13 +54,21 @@ AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。�
 
 - [auth.py](../agy_provider/auth.py) 只核验认证源元数据并链接单文件。源缺失可尝试原生认证，已有不安全文件报 `AUTH_BRIDGE`。[login.py](../agy_provider/login.py) 按发起者返回临时授权信息，将单行 code 交给官方 CLI。登录退出成功后仍需 [probe.py](../agy_provider/probe.py) 验证握手、会话与目录。
 - [onboarding.py](../agy_provider/onboarding.py) 管理检测、缓存和宿主模型保存，[routing.py](../agy_provider/routing.py) 读取及修复路由。端点见[模型管理](api.md#模型管理与路由)。
-- [telemetry.py](../agy_provider/telemetry.py) 区分 `reported`（取得 usage）、`not_sent`（未发模型 prompt，可记零）、`unavailable`（已发出，缺失量保持 `null`）。[monitoring.py](../agy_provider/monitoring.py) 只读本地快照，[quota.py](../agy_provider/quota.py) 是独立的官方 CLI 查询服务。
+- [telemetry.py](../agy_provider/telemetry.py) 区分 `reported`（取得 usage）、`not_sent`（未发模型 prompt，可记零）、`unavailable`（已发出，缺失量保持 `null`）。[monitoring.py](../agy_provider/monitoring.py) 只读本地快照，[quota.py](../agy_provider/quota.py) 是独立的官方 CLI 额度查询服务：CLI ≥ 1.5.22 使用官方子命令 `agy usage --json`，CLI 1.5.17～1.5.21 保留兼容旧版 `-p "/usage"`，统一投影结构并支持 60s 缓存、singleflight 并发合并、指数退避冷却与重置边界复核。
+
+### CLI 子进程环境隔离
+
+每次启动由 [process.py](../agy_provider/process.py) 的 `build_child_env(settings, purpose=...)` 先确定白名单，再读取允许的宿主值。`probe` 用于版本与帮助探测，保留运行路径、用户/配置及临时目录、本地化、代理和 CA 等变量。`login`、`session` 与 `quota` 由 [login.py](../agy_provider/login.py)、[transport.py](../agy_provider/transport.py) 与 [quota.py](../agy_provider/quota.py) 使用，额外允许对应平台的认证会话信息。Windows 的系统和用户配置目录属于各用途的基础环境。`spawn()` 未收到显式环境时与 `taskkill` 降级路径均使用基础白名单。
+
+`proxy_mode=inherit` 只沿用白名单内的宿主代理键。`custom` 仅向 CLI 子进程注入 `proxy_url`，并设置回环例外 `localhost,127.0.0.1,::1`。`direct` 省去代理服务器变量并保留已有的 `NO_PROXY` 例外。POSIX 精确匹配键名，保留允许的代理键大小写变体，Windows 统一为大写键。认证代理 URL 可含凭据，禁止记录或打印。见[安全卫生](security-hygiene.md#cli-子进程环境隔离)。
+
+CLI 发现时，版本与帮助各自的 stdout/stderr 读取上限为每流 64 KiB。版本输出去除首尾空白后取首行的前 120 个字符，经版本语法匹配后才缓存为版本，无法识别时记 `unknown`。
 
 ### 设置页前端模块
 
 [views/setup/](../views/setup/) 直接分发原生 HTML/CSS/JS，无需构建工具。[index.html](../views/setup/index.html) 以 `type="module"` 加载 [app.js](../views/setup/app.js)，由 `mountSetupPage()` 装配模块、协调切页、轮询与页面生命周期。[modules/](../views/setup/modules/) 中的 `state.js`、`dom.js`、`theme.js`、`api.js`、`clipboard.js` 和 `formatters.js` 提供共享状态、DOM、主题、bridge 请求、复制和格式化。功能模块为 `providers.js`、`tool-policy.js`、`environment.js`、`quota.js`、`monitor.js`、`sessions.js`、`turn-history.js`、`daily-usage.js` 和 `diagnostics.js`。语法与交互检查见[定向回归](testing.md#定向回归)。
 
-设置页通过 `AstrBotPluginView` 调用相对接口，不访问父页面 DOM 或 Dashboard token，本地存储仅用于非敏感主题偏好。默认页为运行监控，其余为模型管理、环境与认证、工具权限。受限 iframe 的复制降级见[排障](troubleshooting.md#工具图片与监控)。
+设置页通过 `AstrBotPluginView` 调用相对接口，不访问父页面 DOM 或 Dashboard token，本地存储仅用于非敏感界面偏好（主题、语言及支持新版官方额度查询时的自动刷新开关与间隔）。默认页为运行监控，其余为模型管理、环境与认证、工具权限。受限 iframe 的复制降级见[排障](troubleshooting.md#工具图片与监控)。
 
 ### 单会话受控退役
 
@@ -86,9 +94,10 @@ AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。�
 
 完整默认值和范围见 [_conf_schema.json](../_conf_schema.json)、[Settings.from_dict()](../agy_provider/config.py)。
 
-- `command` 留空自动发现，显式值为原生可执行绝对路径。`proxy_mode=inherit/custom/direct` 中 custom 仅注入 CLI 子进程。隔离 `--gemini-dir`、`--app-data-dir` 和工作目录。POSIX 使用进程组，Windows 用 Job Object 并保留 `taskkill /T` 降级。进程启动与 Job Object 绑定并非原子操作，宿主被强杀后仍可能残留子进程。
+- `command` 留空自动发现，显式值为原生可执行绝对路径。代理和证书变量按[子进程白名单](#cli-子进程环境隔离)传递。隔离 `--gemini-dir`、`--app-data-dir` 和工作目录。POSIX 使用进程组，Windows 用 Job Object 并保留 `taskkill /T` 降级。进程启动与 Job Object 绑定并非原子操作，宿主被强杀后仍可能残留子进程。
 - `enable_tools`、`enable_images` 默认关闭。工具模式 `inherit/chat/tools` 受总闸控制；MCP 需实际 ToolSet、宿主会话身份及取消信号，图片需宿主 `image` 模态及 CLI 能力。当前图片遵守 [media.py](../agy_provider/media.py) 的格式/CRC、根目录、SSRF、大小和像素预算。
-- `agy_thought_level` 调用覆盖优先于实例设置，`default` 继承全局，全局也为 `default` 则使用 CLI 默认。可用模型/选项由 [models.py](../agy_provider/models.py) 核验。`agy_customizations_mode=minimal` 在支持该参数的默认 agent（覆盖纯聊天、工具会话与 `probe` 自检）上附加 `--include-default-customizations=false`，不支持时自检与会话均报 `UNSUPPORTED`，真实 A/B 另验。
+- `agy_thought_level` 调用覆盖优先于实例设置。普通模型的 `default` 继承全局，后缀变体的 `default` 使用变体自带档位。CLI 宣告基础模型后，[models.py](../agy_provider/models.py) 先提交基础模型，再按切换后的 `thought_level` 选项验证档位。仅有旧版模型目录时按原 ID 选择。旧实例保留配置，运行时以请求值核对复用，以 CLI 回执确认协商模型。
+- `agy_customizations_mode=minimal` 在支持该参数的默认 agent（覆盖纯聊天、工具会话与 `probe` 自检）上附加 `--include-default-customizations=false`，不支持时自检与会话均报 `UNSUPPORTED`，真实 A/B 另验。
 
 ## 故障定位索引
 

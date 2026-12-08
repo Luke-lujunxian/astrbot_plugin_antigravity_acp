@@ -1,6 +1,6 @@
 # 计划与历史资料状态索引
 
-2026-12-02 核对基线：main / v0.10.0 `5a290e1`（PR #73 发版，收口审计专项五个 PR），包含 CLI 执行权限细分、认证与网络错误分类、CLI 能力缓存失效修复，以及会话池并发、ACP/MCP 防重放、前端模块化与单会话受控重建；宿主范围放宽为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据仅适用于所述提交、环境和场景。Issue 的关闭与验收是独立状态。
+2026-12-05 发布基线为 main / v0.12.0 `9cfd907`，包含 PR #87 的 CLI 子进程环境白名单和版本探测首行审核。宿主范围为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据仅适用于所述提交、环境和场景。Issue 的关闭与验收是独立状态。
 
 ## 近期已实现及证据范围
 
@@ -20,6 +20,7 @@
 | [#63](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/63) / [#65](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/65) | 深浅主题热力图色阶修正；一键复制脱敏诊断报告与 `.github/ISSUE_TEMPLATE/bug_report.yml` | [发行记录](../CHANGELOG.md#0952026-12-01) 记载 Node 53/53、Python 全量回归与 CI 全绿。诊断报告的真实 iframe 交互（360px、主题切换、HTTP/HTTPS 剪贴板与降级）未在实机执行；报告字段白名单与脱敏由离线回归覆盖。 |
 | [#66](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/66) / [#67](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/67) | POSIX CLI 执行权限细分诊断、`credential` + EOF 归 `TLS` 的分类修正、额度查询同分类、CLI 原子替换后能力缓存重新核对 | [发行记录](../CHANGELOG.md#0962026-12-02) 记载 PR #67 CI 四矩阵全绿；Windows 本地 413 项通过（3.12 注入宿主源码 422 项）、Node 55 项、注入 4.29.4/4.30.0-beta.2 runner/manager 52 项回归通过。真实 CLI 自更新失权、容器卷/ACL/noexec、真实 Google 刷新或代理断流、真实 iframe 与生产部署未验证。 |
 | [#63](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/63) / [#68](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/68) [#70](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/70) [#69](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/69) [#72](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/72) [#71](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/71) 与 [v0.10.0](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.10.0) | 审计专项收口：固定 4.29.4 runner 契约 CI、CLI 变更失效与能力证据刷新；会话池并发/资源生命周期与 ACP/MCP 工具防重放加固；防御性安全边界、路由与配置漂移修复、4.30.0 正式版契约适配；前端零构建模块化与状态竞态修复；单会话脱敏诊断与受控重建。宿主范围放宽至 `>=4.29.4,<4.31` | [发行记录](../CHANGELOG.md#01002026-12-02) 记载五个 PR CI 全绿、Windows/Linux 离线全量回归（413–465 项）与注入 4.29.4 / 4.30.0-beta.2 / 4.30.0 正式版 runner/manager 的定向回归。2026-12-02 `shanghai` 以官方 AstrBot 4.30.0 镜像（Python 3.12.16）+ 生产数据副本完成 staging 冒烟（插件加载、host_compat、CLI 检测 `passed`、CLI 1.5.22、5 个模型）；随后生产升级 AstrBot 4.30.0 并部署插件 0.10.0（旧目录备份），维护者实机验收 WebUI 与消息发送通过。**未验证**：真实 iframe 完整交互矩阵、QQ 端到端工具链、Windows/macOS 实机、长期高并发与生产延迟。 |
+| PR #87 / v0.12.0 | 按探测、登录、会话与额度查询构建 CLI 子进程环境白名单，保留三种代理模式，版本探测对首行做有界审核 | 审查修复提交 `1fcb3b6` 的 CI 全绿。本地 Python 562 项含 24 跳过，Node 96/96。`9cfd907` 已在 `shanghai` 的 AstrBot 4.30.0 容器验证插件加载、状态与额度接口和一轮真实 webchat。Windows/macOS 实机、企业代理/CA、断网容器生产方式、生产 QQ 和长期高并发仍待验证。见[v0.12.0 验收](testing.md#v0120-cli-子进程环境隔离验收)。 |
 
 #45 Issue 正文混合了主 runner 和子 Agent 的步数日志。原线上触发为工具交接后的执行超时，主 runner 的耗尽收尾是另一路。见[维护者的根因更正](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/45#issuecomment-7199090573)。PR #40 已关闭，文档说明随后随 #42 合入。
 

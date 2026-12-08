@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from tests.fixture_env import fake_cli_controls
+
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
 from agy_provider.process import LaunchInfo, launch_args as real_launch_args
@@ -81,6 +83,7 @@ def _load_provider_module(root: Path):
 
 class ToolsModeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(fake_cli_controls())
         self.temp = tempfile.TemporaryDirectory(prefix="agy-tools-mode-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -416,6 +419,155 @@ class ToolsModeTests(unittest.IsolatedAsyncioTestCase):
         for init_event in inits:
             self.assertNotIn("--agent", init_event["argv"])
         self.assertIn("--include-default-customizations=false", inits[-1]["argv"])
+
+    async def test_tool_schema_budget_failure_records_tools_mode_and_allows_fallback(self):
+        stubs = _load_provider_module(self.root)
+        oversized_tools = SimpleNamespace(tools=[_tool(f"private_tool_{i}") for i in range(257)])
+        oversized_tools.tools[0].description = "private_tool_description"
+        oversized_tools.tools[0].parameters["properties"]["private_argument_name"] = {
+            "type": "string",
+        }
+        signal = asyncio.Event()
+        diagnostics = self.root / "diag_74"
+
+        with patch.dict(sys.modules, stubs):
+            from agy_provider.telemetry import failure_snapshot, start_diagnostics, stop_diagnostics
+
+            start_diagnostics(diagnostics)
+            self.addCleanup(stop_diagnostics)
+            sys.modules.pop("agy_provider.provider", None)
+            self.addCleanup(sys.modules.pop, "agy_provider.provider", None)
+            mod = importlib.import_module("agy_provider.provider")
+            mod.configure(Settings(enable_tools=True, auth_bridge=False))
+            self.addCleanup(mod.configure, Settings())
+
+            provider = mod.AgyProvider(
+                {
+                    "id": "agy_tools_over_budget",
+                    "model": "gemini-test",
+                    "custom_extra_body": {"agy_tools_mode": "tools"},
+                },
+                {},
+            )
+            self.addAsyncCleanup(provider.terminate)
+
+            with self.assertRaises(AgyError) as caught:
+                await provider.text_chat(
+                    prompt="private_prompt_content",
+                    session_id="over-budget-s1",
+                    func_tool=oversized_tools,
+                    abort_signal=signal,
+                )
+            self.assertEqual(caught.exception.code, "TOOL_SCHEMA")
+            self.assertFalse(caught.exception.no_fallback)
+            self.assertFalse(caught.exception.no_retry)
+            self.assertIn("257", str(caught.exception))
+            self.assertIn("256", str(caught.exception))
+
+            last = provider.runtime.telemetry.history[-1]
+            self.assertEqual(last["status"], "error")
+            self.assertEqual(last["error_code"], "TOOL_SCHEMA")
+            self.assertEqual(last["mode"], "tools")
+            self.assertFalse(last["request_sent"])
+            self.assertTrue(last["fallback_allowed"])
+            self.assertFalse(last["tool_handed_off"])
+
+            stop_diagnostics()
+            start_diagnostics(diagnostics)
+            event, = failure_snapshot()["failure_events"]
+            self.assertEqual(event["error_code"], "TOOL_SCHEMA")
+            self.assertEqual(event["mode"], "tools")
+            self.assertTrue(event["fallback_allowed"])
+            self.assertFalse(event["tool_handed_off"])
+            public = str(caught.exception) + json.dumps([last, event])
+            for private in ("private_tool_", "private_argument_name", "private_prompt_content",
+                            "over-budget-s1"):
+                self.assertNotIn(private, public)
+
+    async def test_early_chat_failure_leaves_unused_toolset_unread(self):
+        class UnusedToolSet:
+            @property
+            def tools(self):
+                raise AssertionError("an unrelated preflight failure read the unused toolset")
+
+        with patch.dict(sys.modules, _load_provider_module(self.root)):
+            sys.modules.pop("agy_provider.provider", None)
+            self.addCleanup(sys.modules.pop, "agy_provider.provider", None)
+            mod = importlib.import_module("agy_provider.provider")
+            mod.configure(Settings(enable_tools=True, auth_bridge=False))
+            self.addCleanup(mod.configure, Settings())
+            provider = mod.AgyProvider({"id": "agy_chat_early_failure", "model": "gemini-test"}, {})
+            self.addAsyncCleanup(provider.terminate)
+
+            with self.assertRaises(AgyError) as caught:
+                await provider.text_chat(
+                    prompt="hello", audio_urls=["unsupported.wav"],
+                    func_tool=UnusedToolSet(), tool_choice="none",
+                )
+            self.assertEqual(caught.exception.code, "UNSUPPORTED")
+            self.assertEqual(provider.runtime.telemetry.history[-1]["mode"], "chat")
+
+    async def test_skipped_tool_schema_logs_tool_name_and_reason_without_leaking_values(self):
+        warnings = []
+        modules = _load_provider_module(self.root)
+        modules["astrbot.api"].logger = types.SimpleNamespace(
+            warning=lambda msg, *a, **kw: warnings.append(msg % a if a else str(msg)),
+            info=lambda *a, **kw: None,
+        )
+        with (
+            patch.dict(sys.modules, modules),
+            patch(
+                "agy_provider.sessions.discover",
+                AsyncMock(return_value=LaunchInfo("fake", "agy 1.5.9", False)),
+            ),
+            patch(
+                "agy_provider.sessions.launch_args",
+                return_value=[sys.executable, str(FIXTURE), "ok"],
+            ),
+        ):
+            sys.modules.pop("agy_provider.provider", None)
+            self.addCleanup(sys.modules.pop, "agy_provider.provider", None)
+            mod = importlib.import_module("agy_provider.provider")
+            mod.configure(Settings(enable_tools=True, auth_bridge=False))
+            self.addCleanup(mod.configure, Settings())
+            provider = mod.AgyProvider(
+                {
+                    "id": "agy_skip_diag",
+                    "model": "gemini-test",
+                    "custom_extra_body": {"agy_tools_mode": "tools"},
+                },
+                {},
+            )
+            self.addAsyncCleanup(provider.terminate)
+
+            bad_tool = SimpleNamespace(
+                active=True,
+                name="mcp__demo__broken_tool",
+                description="SECRET_DESC_TOKEN",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "param1": {"$ref": "#/defs/Foo", "default": "SECRET_DEFAULT_VAL"},
+                    },
+                },
+            )
+            good_tool = _tool("mcp__demo__ok_tool")
+            signal = asyncio.Event()
+            response = await provider.text_chat(
+                prompt="hello",
+                session_id="skip-diag-s1",
+                func_tool=SimpleNamespace(tools=[bad_tool, good_tool]),
+                abort_signal=signal,
+            )
+            self.assertTrue(response.completion_text)
+            skip_logs = [w for w in warnings if "AGY 工具桥跳过" in w]
+            self.assertEqual(len(skip_logs), 1)
+            self.assertIn("mcp__demo__broken_tool", skip_logs[0])
+            self.assertIn("TOOL_SCHEMA", skip_logs[0])
+            self.assertIn("unsupported_keyword=$ref", skip_logs[0])
+            self.assertIn("properties.param1", skip_logs[0])
+            self.assertNotIn("SECRET_DESC_TOKEN", skip_logs[0])
+            self.assertNotIn("SECRET_DEFAULT_VAL", skip_logs[0])
 
 
 if __name__ == "__main__":

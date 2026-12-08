@@ -273,12 +273,23 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.service.handle())["status_code"], 403)
 
     async def test_quota_and_daily_get_are_local_and_admin_only(self):
-        from agy_provider.quota import QuotaService
+        from agy_provider import quota
         from agy_provider.telemetry import start_diagnostics, stop_diagnostics
         start_diagnostics(Path(self.temp.name))
         self.addCleanup(stop_diagnostics)
-        self.service.quota = QuotaService(Settings())
+        self.enterContext(patch.object(quota, "_environment", return_value=(("FAKE-PRIVATE",), True)))
+        capture = self.enterContext(patch.object(quota, "capture", new_callable=AsyncMock))
+        spawn = self.enterContext(patch.object(quota, "spawn", new_callable=AsyncMock))
+        self.service.quota = quota.QuotaService(Settings())
+        self.addAsyncCleanup(self.service.quota.close)
         self.service.quota.refresh = AsyncMock()
+        self.service.quota._sync()
+        self.service.quota.data = {
+            "cli_version": "1.5.25",
+            "query_method": "usage_subcommand",
+            "capability": "supported",
+            "fetched_at": "2026-12-05T09:00:00+00:00",
+        }
         # 会话端点要求明确的单实例查询，复用相同管理员鉴权矩阵。
         inst = self.instance("one")
         self.request.query = types.SimpleNamespace(keys=lambda: ["instance"], getlist=lambda key: [inst.admin_id])
@@ -295,7 +306,20 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
                 if code == 200 and "/daily/" in path:
                     self.assertEqual(response["data"]["days"], [])
                     self.assertEqual(response["data"]["range"]["days"], int(path.rsplit("/", 1)[-1]))
+                if code == 200 and path.endswith("/monitor/quota"):
+                    data = response["data"]
+                    self.assertEqual(data["schema_version"], 1)
+                    self.assertEqual(data["query_method"], "usage_subcommand")
+                    self.assertTrue(data["auto_refresh_supported"])
+                    self.assertEqual(data["cache_ttl_seconds"], 60)
+                    self.assertEqual(data["retry_mode"], "none")
+                    self.assertIsNone(data["retry_after_seconds"])
+                    self.assertEqual(data["consecutive_failures"], 0)
+                    self.assertRegex(data["login_env"], r"^[a-f0-9]{16}$")
+                    self.assertNotIn("FAKE-PRIVATE", json.dumps(data))
         self.service.quota.refresh.assert_not_awaited()
+        capture.assert_not_called()
+        spawn.assert_not_called()
 
     async def test_route_lifecycle_only_removes_owned_get_handler(self):
         self.service.register()

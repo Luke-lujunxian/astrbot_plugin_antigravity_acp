@@ -266,12 +266,15 @@ class ToolTurn:
             self.queue.get_nowait()
         self.queue.put_nowait(exc)
 
-    def accept(self, request, model, effort, snapshot, signal, approver=None):
+    def accept(
+        self, request, model, effort, snapshot, signal, approver=None, *, allow_builtins=False
+    ):
         if self.finished or not self.waiting:
             raise AgyError("TOOL_STALE", "没有可续接的工具请求。")
         client = self.waiting["client"]
         if (
             self.task.cancelling()
+            or (self.signal is not None and self.signal.is_set())
             or not client.alive
             or client.prompt_terminal
             or asyncio.get_running_loop().time() >= client.prompt_deadline
@@ -282,7 +285,7 @@ class ToolTurn:
             or approver is not self.approver
             or model != self.model
             or effort != self.effort
-            or snapshot.fingerprint != self.snapshot.fingerprint
+            or allow_builtins != self.allow_builtins
             or request.system_hash != self.request.system_hash
             or getattr(request, "system_structured", False)
             != getattr(self.request, "system_structured", False)
@@ -294,6 +297,7 @@ class ToolTurn:
             raise AgyError(
                 "TOOL_CONTEXT", "工具续轮身份、人格、上下文版本、模型或许可发生变化。"
             )
+        snapshot.check_continuation(self.snapshot)
         call = self.waiting["call"]
         exchange = _continuation_exchange(
             request.messages, self.request.messages, call, "".join(self.segment)
@@ -306,6 +310,11 @@ class ToolTurn:
             broker.resolve(call.id, exchange[1]["content"], attachments=attachments)
         else:
             broker.resolve(call.id, exchange[1]["content"])
+        # No await between resolving the authenticated result and revoking
+        # removed tools, including calls queued while the host was executing.
+        if snapshot.fingerprint != self.snapshot.fingerprint:
+            broker.narrow(snapshot)
+            self.snapshot = snapshot
         self.request.consumed_text += "".join(self.segment)
         # Record the full host exchange including image identities. Host prefix
         # changes still require a rebuild on the next user turn.
@@ -448,7 +457,10 @@ async def chat_events(
                     )
                 raise AgyError("BUSY", "当前会话存在进行中的工具轮，请稍后再试。")
             try:
-                turn.accept(request, model, effort, snapshot, signal, approver)
+                turn.accept(
+                    request, model, effort, snapshot, signal, approver,
+                    allow_builtins=allow_builtins,
+                )
             except BaseException as exc:
                 if turn.meter is not None:
                     code = exc.code if isinstance(exc, AgyError) else "TOOL_CONTEXT"

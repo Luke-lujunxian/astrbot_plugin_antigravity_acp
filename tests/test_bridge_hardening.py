@@ -13,8 +13,8 @@ from types import SimpleNamespace
 from agy_provider.bridge_transport import BridgeTransport, FRAME_LIMIT, TOKEN_ENV, connect, encode, proof, read_frame
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
-from agy_provider.process import spawn, stop_process
-from agy_provider.tools import ToolBroker, ToolSnapshot
+from agy_provider.process import build_child_env, spawn, stop_process
+from agy_provider.tools import MAX_TOOL_SCHEMA_BYTES, ToolBroker, ToolSnapshot
 from tests.test_b07_b08_regressions import _png_data_url
 
 
@@ -64,7 +64,16 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         for tcp in ((True, False) if os.name == "posix" else (True,)):
             with self.subTest(tcp=tcp):
                 broker, config = await self.make_broker(tcp=tcp)
-                proc = await spawn([config["command"], *config["args"]], env={**os.environ, **config["env"]})
+                canary = secrets.token_urlsafe(24)
+                with patch.dict(os.environ, {"UNRELATED_RELAY_CANARY": canary, TOKEN_ENV: canary}):
+                    child_env = build_child_env(Settings(proxy_mode="direct"), purpose="session")
+                    self.assertNotIn("UNRELATED_RELAY_CANARY", child_env)
+                    self.assertNotIn(TOKEN_ENV, child_env)
+                    # Simulate the CLI carrying the filtered session environment
+                    # into its relay and applying only the explicit MCP env.
+                    self.assertEqual(set(config["env"]), {TOKEN_ENV} if tcp else set())
+                    proc = await spawn([config["command"], *config["args"]],
+                                       env={**child_env, **config["env"]})
                 self.addAsyncCleanup(stop_process, proc)
                 proc.stdin.write(encode({"jsonrpc": "2.0", **self.request()}) + b"\n")
                 await proc.stdin.drain()
@@ -90,6 +99,9 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 broker.resolve(call.id, main["text"], attachments=[label, image])
                 reply = await asyncio.wait_for(read_frame(proc.stdout), 3)
                 self.assertEqual(reply["result"], {"content": [main, label, image], "isError": False})
+                self.assertTrue(canary not in repr(reply)
+                                and (not tcp or config["env"][TOKEN_ENV] not in repr(reply)),
+                                "credential echoed in the relay response")
                 self.assertEqual(broker.result_bytes, len((main["text"] + label["text"]).encode()))
                 proc.stdin.close()
                 await asyncio.wait_for(proc.wait(), 3)
@@ -199,9 +211,78 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         broker = ToolBroker(ToolSnapshot(), Settings())
         self.addAsyncCleanup(broker.close)
         config = await broker.start()
+        self.assertEqual(broker.path.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(broker.path.stat().st_mode & 0o777, 0o600)
         response = await self.rpc(config["args"][-1], "", {"method": "tools/list"})
         self.assertEqual(response, {"result": {"tools": []}})
         path = broker.path
         await broker.close()
         self.assertFalse(path.exists())
+
+    async def test_stdio_relay_lists_and_calls_large_256_tool_catalog(self):
+        tools = [
+            SimpleNamespace(
+                name=f"tool_{i:03d}",
+                active=True,
+                description=f"工具 {i}",
+                parameters={
+                    "type": "object",
+                    "properties": {"arg": {"type": "string"}},
+                    "additionalProperties": False,
+                },
+            )
+            for i in range(256)
+        ]
+        toolset = SimpleNamespace(tools=tools)
+        room = MAX_TOOL_SCHEMA_BYTES - ToolSnapshot(toolset).schema_bytes
+        repeats = room // (len(tools) * len("说明".encode("utf-8")))
+        for tool in tools:
+            tool.description += "说明" * repeats
+        snapshot = ToolSnapshot(toolset)
+        self.assertGreater(snapshot.schema_bytes, MAX_TOOL_SCHEMA_BYTES - 2048)
+
+        for tcp in ((True, False) if os.name == "posix" else (True,)):
+            with self.subTest(tcp=tcp):
+                broker = ToolBroker(snapshot, Settings(tool_approval_timeout=5, tool_execution_timeout=5))
+                self.addAsyncCleanup(broker.close)
+                broker.session_id, broker.turn_active = "session", True
+                broker.transport = BridgeTransport(tcp=tcp)
+                config = await broker.start()
+                proc = await asyncio.create_subprocess_exec(
+                    config["command"], *config["args"],
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    limit=16 * FRAME_LIMIT,
+                    env={**os.environ, **config["env"]},
+                )
+                self.addAsyncCleanup(stop_process, proc)
+
+                async def send(request):
+                    proc.stdin.write(encode({"jsonrpc": "2.0", **request}) + b"\n")
+                    await proc.stdin.drain()
+
+                await send({"id": 1, "method": "initialize"})
+                reply = await asyncio.wait_for(read_frame(proc.stdout), 5)
+                self.assertEqual(reply["result"]["capabilities"], {"tools": {}})
+                await send({"method": "notifications/initialized"})
+                await send({"id": 2, "method": "tools/list"})
+                reply = await asyncio.wait_for(read_frame(proc.stdout, 16 * FRAME_LIMIT), 5)
+                self.assertEqual(reply["id"], 2)
+                self.assertEqual(reply["result"], {"tools": snapshot.tools})
+
+                request = self.request(3)
+                request["params"].update(name="tool_255", arguments={"arg": "中文"})
+                await send(request)
+                call = await asyncio.wait_for(broker.ready.get(), 5)
+                self.assertEqual((call.name, call.arguments), ("tool_255", {"arg": "中文"}))
+                broker.handoff(call)
+                broker.resolve(call.id, "中文结果")
+                reply = await asyncio.wait_for(read_frame(proc.stdout), 5)
+                self.assertEqual(reply["id"], 3)
+                self.assertEqual(reply["result"], {
+                    "content": [{"type": "text", "text": "中文结果"}], "isError": False,
+                })
+                proc.stdin.close()
+                await asyncio.wait_for(proc.wait(), 5)
+                self.assertEqual(proc.returncode, 0)

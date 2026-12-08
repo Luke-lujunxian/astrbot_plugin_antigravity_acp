@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ._version import PLUGIN_VERSION
 from .builtin_tools import (
@@ -22,6 +23,9 @@ from .context_usage import ContextUsage
 from .errors import AgyError, classified_error, remote_error
 from .notices import RetryNoticeGuard, TerminalNoticeGuard
 from .process import build_child_env, spawn, stop_process
+
+if TYPE_CHECKING:
+    from .models import ModelSelection
 
 _COMMAND_NAME = re.compile(r"[a-z0-9][a-z0-9._:-]{0,63}")
 _MAX_ADVERTISED_COMMANDS = 256
@@ -146,6 +150,7 @@ class AcpClient:
         self.permission_denial_count = 0
         self.terminal_reason = None
         self.confirmed_model = None
+        self.model_selection: ModelSelection | None = None
         self.permission_errors: list[PermissionDenial] = []
         self.permission_grants: set[str] = set()
         self.prompt_deadline = 0
@@ -175,7 +180,7 @@ class AcpClient:
         async with self.close_lock:
             if self.closed:
                 raise AgyError("CLOSED", "AGY 连接已关闭。")
-            self.proc = await spawn(argv, cwd, env=build_child_env(self.settings))
+            self.proc = await spawn(argv, cwd, env=build_child_env(self.settings, purpose="session"))
             self.reader = asyncio.create_task(self._read(), name="agy:stdout")
             self.stderr_reader = asyncio.create_task(
                 self._drain_stderr(), name="agy:stderr"
@@ -495,7 +500,7 @@ class AcpClient:
                     or broker.count >= broker.settings.tool_max_calls):
                 return None
         else:
-            name = broker.snapshot.notification_name(call.get("name"))
+            name = broker.active_snapshot.notification_name(call.get("name"))
             observed = broker.notifications.get(ident)
             if (name is None or not observed or observed[0] != name
                     or observed[1] not in ("pending", "in_progress")

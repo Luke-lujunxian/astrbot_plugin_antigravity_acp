@@ -10,6 +10,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from tests import astrbot_stub  # noqa: F401
+from tests.fixture_env import fake_cli_controls
+
 from agy_provider.config import Settings
 from agy_provider.context_usage import ContextUsage
 from agy_provider.errors import AgyError, remote_error
@@ -122,6 +124,7 @@ class ErrorStateTests(unittest.TestCase):
 
 class HardeningIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(fake_cli_controls())
         self.temp = tempfile.TemporaryDirectory(prefix="acp-hardening-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

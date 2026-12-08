@@ -903,7 +903,8 @@ class Runtime:
                     finally:
                         local_meter.bind_session(session)
                     assert session.client
-                    await select(session.client, result, model, effort)
+                    await select(session.client, result, model, effort,
+                                 fallback_effort=self.settings.thought_level)
                     session.system_hash = request.system_hash
                     session.system_structured = request.system_structured
                     session.model, session.effort = model, effort
@@ -914,6 +915,9 @@ class Runtime:
                 # select() validated this id against the CLI catalog, including on
                 # the retained session's initial negotiation.
                 local_meter.model = model
+                selection = getattr(session.client, "model_selection", None)
+                if selection is not None:
+                    local_meter.effort = selection.effective_effort
                 prompt = attach_transient_data(
                     prompt,
                     context,
@@ -1095,6 +1099,7 @@ class Runtime:
                     local_meter.observe_client(client)
                     local_meter.auto_builtin_possible |= getattr(client, "auto_builtin_possible", False)
                     if broker:
+                        broker.active_snapshot = broker.snapshot
                         broker.on_builtin_call = None
                         broker.read_calls.clear()
                         broker.read_args.clear()

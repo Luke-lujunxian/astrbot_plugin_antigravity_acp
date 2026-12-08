@@ -7,9 +7,9 @@ import os
 import tempfile
 from pathlib import Path
 
-from .config import Settings
+from .config import EXPLICIT_THOUGHT_LEVELS, Settings
 from .errors import AgyError, PERMISSION_HINTS
-from .models import catalog_names, choices, find_option, options, select
+from .models import catalog_names, choices, find_option, model_variant, options, select
 from .paths import plugin_data_root, windows_long_path
 from .process import (
     _join_owned,
@@ -44,6 +44,7 @@ async def probe(
     details: bool = False,
     model: str = "",
     effort: str = "default",
+    fallback_effort: str = "default",
     progress=None,
     on_discovery=None,
 ) -> dict:
@@ -73,7 +74,8 @@ async def probe(
 
     try:
         async with asyncio.timeout(settings.startup_timeout):
-            await _run_probe(settings, root, report, details, model, effort, progress, discovered)
+            await _run_probe(settings, root, report, details, model, effort,
+                             fallback_effort, progress, discovered)
     except TimeoutError:
         report.setdefault("error_code", "TIMEOUT")
     except AgyError as exc:
@@ -92,7 +94,8 @@ async def probe(
         for key in (
             "cli_version", "cli_flags", "minimal_tools_status", "process_supervision",
             "protocol_version", "verified_read", "advertised_capabilities", "models",
-            "model_count", "selected_model", "efforts", "exit_code", "permission_detail",
+            "model_count", "selected_model", "resolved_model", "resolved_effort",
+            "efforts", "exit_code", "permission_detail",
         ):
             report.pop(key, None)
         report.update(status="blocked", stage="discovery", error_code="CLI_CHANGED",
@@ -101,7 +104,7 @@ async def probe(
 
 
 async def _run_probe(
-    settings, root, report, details, model, effort, progress, discovered
+    settings, root, report, details, model, effort, fallback_effort, progress, discovered
 ):
     info = None
 
@@ -161,23 +164,33 @@ async def _run_probe(
             report["model_count"] = len(names)
             report["model_catalog"] = "available"
             if details:
-                report["models"] = [
-                    {"id": key, "name": name} for key, name in names.items()
-                ]
                 config = options(result)
-                current = (find_option(config, "model") or {}).get("currentValue") or (
+                model_option = find_option(config, "model")
+                option_models = choices(model_option)
+                report["models"] = []
+                for key, name in names.items():
+                    base, suffix = model_variant(key, option_models, names)
+                    row = {"id": key, "name": name}
+                    if suffix:
+                        row.update(base_model=base, effort=suffix)
+                    report["models"].append(row)
+                current = (model_option or {}).get("currentValue") or (
                     result.get("models") or {}
                 ).get("currentModelId")
+                current, _ = model_variant(current if isinstance(current, str) else "", option_models, names)
                 if model:
                     stage("model_selection")
-                    config = await select(client, result, model, effort)
-                    if client.confirmed_model == model:
+                    config = await select(client, result, model, effort,
+                                          fallback_effort=fallback_effort, strict_conflict=True)
+                    selection = client.model_selection
+                    report.update(resolved_model=selection.model, resolved_effort=selection.effort)
+                    current = client.confirmed_model
+                    if current == selection.model:
                         report["verified_checks"]["model_selection"] = True
-                    current = model
                 report["selected_model"] = current if current in names else ""
                 report["efforts"] = [
                     value for value in choices(find_option(config, "thought_level"))
-                    if value in {"low", "medium", "high"}
+                    if value in EXPLICIT_THOUGHT_LEVELS
                 ]
         except asyncio.CancelledError:
             # The total budget cancels a pending RPC before its own timeout

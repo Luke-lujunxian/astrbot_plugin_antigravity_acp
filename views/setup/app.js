@@ -1,3 +1,4 @@
+import {getLanguage, mountLanguage, t} from "./modules/i18n.js";
 import {parseBridgeError, isAuthDeniedError, formatPanelError, createApi} from "./modules/api.js";
 import {createSetupStore} from "./modules/state.js";
 import {createDom} from "./modules/dom.js";
@@ -27,7 +28,7 @@ export async function mountSetupPage({
   const environment = mountEnvironment({window, dom, store, action, copy, copyText, toast});
   const providers = mountProviders({document, Option, dom, store, api, action, showError, recover, copyText});
   const policy = mountToolPolicy({Option, dom, store, api, recover, toast});
-  const quota = mountQuota({dom, store, api, setTimeout, clearTimeout, recover});
+  const quota = mountQuota({window, dom, store, api, setTimeout, clearTimeout, recover});
   const daily = mountDailyUsage({Option, dom, store, api, recover});
   const sessions = mountSessions({dom, store, api, recover});
   const monitor = mountMonitor({
@@ -44,15 +45,20 @@ export async function mountSetupPage({
   const history = mountTurnHistory({window, Option, dom, store, api, readMonitor: () => monitor.snapshot, recover});
   const readReport = () => buildDiagnosticReport({
     setup: store.setup, monitor: monitor.snapshot, monitorStale: monitor.stale,
-    policy: policy.snapshot, quota: quota.diagnostic, now: new Date(),
+    policy: policy.snapshot, quota: quota.diagnostic, now: new Date(), language: getLanguage(),
   });
   const diagnostics = mountDiagnosticCopy({$, copyText, store, readReport});
 
   let pollTimer, pollRead, pollFailures = 0, recoveryQueued = false, connecting;
   const errors = {action: "", poll: ""};
 
+  let connectionLabel;
+  function repaintConnection() {
+    if (connectionLabel !== undefined) $("connection").textContent = t(connectionLabel);
+  }
   function setConnection(text, kind) {
-    $("connection").textContent = text;
+    connectionLabel = text;
+    repaintConnection();
     $("connection").dataset.state = kind;
   }
 
@@ -106,16 +112,16 @@ export async function mountSetupPage({
     }
   }
 
-  function repaint({cliChanged = false} = {}) {
+  function repaint({cliChanged = false, preserveConnection = false} = {}) {
     const data = store.setup;
     if (!data) return;
     const busy = store.actionPending || store.resyncing || data.busy || data.login.busy;
-    setConnection(busy ? "正在同步…" : "已连接 AstrBot", busy ? "busy" : "ok");
+    if (!preserveConnection) setConnection(busy ? "正在同步…" : "已连接 AstrBot", busy ? "busy" : "ok");
     environment.renderEnvironment({...data, providers: data.providers ?? []}, busy);
     providers.renderProviders({...data, providers: data.providers ?? []}, busy, {cliChanged});
     policy.renderToolPolicy();
     monitor.syncSetup(data);
-    if (data.action_error) showError(`${data.action_error}：${data.action_hint || "请核对设置。"}`);
+    if (data.action_error) showError(`${data.action_error}：${data.action_hint || t("请核对设置。")}`);
   }
 
   function render(data, quotaRequest = quota.nextRequest()) {
@@ -138,12 +144,14 @@ export async function mountSetupPage({
       monitor.invalidate({clear: true});
       history.invalidateHistory({clear: true});
       daily.invalidateDaily({clear: true});
-      showError("插件已重载，请核对最新状态后重新确认操作。");
+      showError(t("插件已重载，请核对最新状态后重新确认操作。"));
     }
-    if (rotated || loginChanged) {
+    if (rotated || (loginChanged && quota.canInvalidateForLogin(data.quota_diagnostic, quotaRequest))) {
       if (!rotated) clearFeedback();
       quota.invalidateQuota({clearDiagnostic: true, detachPost: rotated, resetCliRevision: rotated});
       quotaRequest = quota.nextRequest();
+    } else if (loginChanged) {
+      clearFeedback();
     }
     policy.syncToolPolicyFromServer(data.tool_policy);
     quota.acceptSetupDiagnostic(data.quota_diagnostic, quotaRequest);
@@ -177,7 +185,7 @@ export async function mountSetupPage({
     } catch (error) {
       if (!store.finishAction(write)) return;
       repaint();
-      showError(formatPanelError(error, "请求失败，请刷新页面。"));
+      showError(formatPanelError(error, t("请求失败，请刷新页面。")));
       if (providerWrite) monitor.finishProviderWrite();
       recover(error);
       return;
@@ -187,7 +195,7 @@ export async function mountSetupPage({
       render(result, quotaRequest);
     } catch {
       repaint();
-      showError("操作结果未知，正在重新读取状态，请核对后再操作。");
+      showError(t("操作结果未知，正在重新读取状态，请核对后再操作。"));
       recover({code: "WRITE_TIMEOUT"});
     } finally {
       if (providerWrite) monitor.finishProviderWrite();
@@ -232,7 +240,7 @@ export async function mountSetupPage({
       }
       pollFailures = Math.min(pollFailures + 1, 4);
       setConnection("连接中断，正在重试…", "error");
-      showError(formatPanelError(error, "无法读取状态。"), "poll");
+      showError(formatPanelError(error, t("无法读取状态。")), "poll");
     } finally {
       if (pollRead === read) {
         pollRead = null;
@@ -294,11 +302,13 @@ export async function mountSetupPage({
     daily.invalidateDaily({clear: !persisted});
     quota.invalidateQuota({clearDiagnostic: !persisted, detachPost: true, repaint: false, resetCliRevision: !persisted});
     if (!persisted) {
+      quota.dispose();
       providers.invalidateCatalog();
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pageshow", onPageShow);
+      language.dispose();
     }
   }
 
@@ -337,9 +347,9 @@ export async function mountSetupPage({
     } catch (error) {
       if (connecting !== request || !store.isLive()) return;
       setConnection("面板连接失败", "error");
-      showError(formatPanelError(error, "面板连接失败。"));
-      badge("monitor-badge", "不可用", "error");
-      $("monitor-message").textContent = "面板连接失败，请刷新页面。";
+      showError(formatPanelError(error, t("面板连接失败。")));
+      badge("monitor-badge", t("不可用"), "error");
+      $("monitor-message").textContent = t("面板连接失败，请刷新页面。");
     } finally {
       if (connecting === request) connecting = null;
     }
@@ -358,15 +368,35 @@ export async function mountSetupPage({
   window.addEventListener("pagehide", onPageHide);
   window.addEventListener("pageshow", onPageShow);
 
-  if (bridge) await connect();
-  else {
+  function renderNoBridge() {
+
     setConnection("未连接 AstrBot", "error");
-    showError("请从 AstrBot WebUI 侧边栏或插件详情打开 Antigravity ACP 面板。");
-    badge("monitor-badge", "不可用");
-    $("monitor-message").textContent = "请从 AstrBot 管理面板打开运行监控。";
-    badge("quota-badge", "不可用");
-    $("quota-body").replaceChildren(el("div", "quota-empty", "请从 AstrBot 管理面板打开后查看账号额度。"));
+    showError(t("请从 AstrBot WebUI 侧边栏或插件详情打开 Antigravity ACP 面板。"));
+    badge("monitor-badge", t("不可用"));
+    $("monitor-message").textContent = t("请从 AstrBot 管理面板打开运行监控。");
+    badge("quota-badge", t("不可用"));
+    $("quota-auto-switch").disabled = true;
+    for (const sec of [60, 120, 300]) $(`quota-interval-${sec}`).disabled = true;
+    $("quota-body").replaceChildren(el("div", "quota-empty", t("请从 AstrBot 管理面板打开后查看账号额度。")));
   }
+  const language = mountLanguage({window, document, navigator, onChange: () => {
+    if (!store.isLive()) return;
+    theme.applyTheme();
+    // Language is a presentation preference: do not refresh the API, close dialogs,
+    // discard drafts, or change account credentials when it changes.
+    if (!bridge) { renderNoBridge(); return; }
+    repaint({preserveConnection: true});
+    repaintConnection();
+    environment.refreshLocale();
+    providers.refreshLocale();
+    sessions.refreshLocale();
+    policy.renderToolPolicy();
+    quota.renderQuota();
+    daily.renderDaily();
+    history.renderTurnHistory();
+  }});
+  if (bridge) await connect();
+  else renderNoBridge();
 
   return {
     dispose: () => onPageHide(),

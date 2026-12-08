@@ -1,0 +1,65 @@
+# AstrBot Antigravity ACP
+
+[简体中文](README.md) | English
+
+Connect AstrBot to the official Google Antigravity CLI (`agy`) over ACP. The plugin uses the account signed in to the local CLI and does not require a separate API key, reverse proxy, or third-party relay.
+
+[Latest release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/latest) · [Changelog (Chinese)](CHANGELOG.md) · [Troubleshooting (Chinese)](docs/troubleshooting.md)
+
+<p align="center">
+  <img src="docs/assets/dashboard-en.png" width="100%" alt="Antigravity ACP dashboard in English, showing the environment and sign-in tab" />
+</p>
+
+<sub>English dashboard preview with sample data.</sub>
+
+## What it does
+
+- Connects to the official `agy acp` process over stdio and uses the models available to your signed-in account. Supports thinking effort, images sent directly by a user, and host-managed MCP tools.
+- Provides a dashboard for provider setup, session monitoring and controlled rebuilds, account quota (with visibility-aware auto-refresh on CLI ≥ 1.5.22), and local usage history. There is no Node.js build step for deployment.
+- Keeps the CLI's built-in terminal, write-file and browser tools disabled. Other built-in tools are denied by default. See the [Chinese README](README.md#features) for the narrow, version-specific exceptions.
+
+This is not a way to share a subscription, rotate accounts, bypass quotas, or impersonate a first-party client. The official CLI owns authentication; AstrBot controls approvals for its own tools.
+
+> [!WARNING]
+> Account limits still apply. This integration can encounter throttling, loss of access, or account restrictions. Use it for personal use, avoid public sharing or high concurrency, and review Google's [additional terms](https://antigravity.google/terms) and [FAQ](https://antigravity.google/docs/faq/). See [#62](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/62) for community reports.
+
+## Quick start
+
+**Requirements:** AstrBot `>=4.29.4,<4.31`, Python 3.11+, and the official Antigravity CLI on the machine or container that runs AstrBot.
+
+1. Install the [official CLI](https://antigravity.google/docs/getting-started) as the same OS user that runs AstrBot. Run `agy --version` and `agy acp --help` to confirm it is reachable. Windows requires the native `agy.exe`, not a `.cmd` or `.bat` wrapper. The plugin does not install or update the CLI for you.
+2. Upload the plugin package from the [latest release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/latest) via AstrBot's plugin manager, then reload the plugin. You can also [install from source](README.md#quick-start).
+3. Open **Antigravity ACP → Initial setup** in AstrBot WebUI, or send `/agy setup` as an administrator. Use the language selector for English if needed. In **Environment & sign-in**, check the environment and complete official browser sign-in. If prompted for a callback code, paste it in the panel, never in a public chat. Under **Models**, choose **Add model**, select an available model, choose an effort and instance mode, then save. **Chat only** is a good first choice. Set the instance as the global default if you want AstrBot to route new chats to it.
+
+### Configuration notes
+
+- **Proxy**: Set the plugin's `proxy_mode=custom` and `proxy_url` if the CLI cannot reach Google directly. This affects the AGY subprocess only. In Docker, use a proxy address reachable **from the container**, not the host's loopback address.
+- **Tools and images**: Enable `enable_tools` / `enable_images` here **and** `tool_use` / `image` on the AstrBot provider, then reload the plugin. Instance modes remain `chat`, `tools`, and `inherit`.
+- **Local attachments**: For images written to disk by other plugins, allow the host path via `media_roots`, then reload. The usual Docker path is `/AstrBot/data/temp`.
+
+> An environment allowlist passes user and runtime paths, proxy settings, and CA paths to the official CLI. Login, ACP, and quota checks also receive platform authentication context. The CLI receives the complete URL for authenticated proxies. In Docker, use a proxy and CA paths accessible inside the container. See [subprocess environment isolation](docs/security-hygiene.md#cli-子进程环境隔离) for details.
+
+## Administrator commands
+
+| Command | What it does |
+| --- | --- |
+| `/agy setup` | Open the dashboard |
+| `/agy models` | List configured instances |
+| `/agy use <provider_id>` | Switch the current chat to an instance |
+| `/agy doctor`, `/agy status` | Check the runtime or show loaded instances |
+| `/agy cost` | Show 24-hour token, reuse and session-pool statistics |
+| `/agy quota [refresh]` | Read account quota from the official CLI |
+| `/agy usage [30\|90\|365]` | Read local usage and the text heatmap |
+| `/agy help` | Show command help |
+
+## Troubleshooting and limits
+
+- A `429` by itself is not proof of a ban. If the upstream client reports a clear account restriction, stop using the integration and check the official guidance.
+- The environment check, sign-in, model-catalog refresh, and controlled session rebuild do not generate a model response. AstrBot's provider connectivity test does and may consume quota.
+- Account quota uses the official standalone `agy usage --json` subcommand on CLI ≥ 1.5.22 (with compatibility preserved for legacy `-p "/usage"` on 1.5.17–1.5.21), rather than an ACP method. When `agy usage` is supported, the monitoring tab enables visibility-aware auto-refresh by default (60s / 120s / 300s configurable; pauses when hidden or off-tab) and performs a single check when a quota reset countdown elapses. There is no background polling when no dashboard view is open. The local usage heatmap is not your Google account allowance.
+- Images sent directly by users and images returned by MCP tools take different paths. AGY CLI 1.5.22 may turn tool-returned images into file paths the model cannot read. See [#78](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/78); the plugin does not work around that upstream limitation.
+- If a tool disappears after use and the next turn returns `TOOL_CONTEXT`, update to v0.10.3 or newer. A completed result can be forwarded without allowing the removed tool to run again. Other cases are in the [troubleshooting guide](docs/troubleshooting.md#tool_context-after-tool).
+
+For a bug report, open **Environment & sign-in → Advanced diagnostics** and copy the redacted report. Use the [English bug report form](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/new?template=bug_report_en.yml) and review the report before submitting. Do not post credentials, authorization codes, or private logs. The report headings follow the plugin dashboard language; diagnostic field names and error codes stay unchanged. The host configuration follows AstrBot's own interface language, independently of the plugin dashboard.
+
+Independent project, not affiliated with Google. [MIT License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

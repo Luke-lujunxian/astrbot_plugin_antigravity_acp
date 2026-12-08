@@ -37,6 +37,33 @@ jobs:
       - name: Setup view interaction regressions
         run: node --test tests/setup.test.mjs
 
+  child-env-platforms:
+    name: CLI environment isolation (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macOS
+            os: macos-latest
+          - target: Docker
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        if: matrix.target == 'macOS'
+        with:
+          python-version: "3.12"
+      - name: Synthetic CLI and relay on macOS
+        if: matrix.target == 'macOS'
+        run: python -m unittest tests.test_child_env tests.test_bridge_hardening tests.test_auth_config -v
+      - name: Synthetic CLI and relay in Docker
+        if: matrix.target == 'Docker'
+        run: |
+          docker run --rm --network=none -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$PWD:/repo:ro" -w /repo python:3.12-slim \
+            python -m unittest tests.test_child_env tests.test_bridge_hardening tests.test_auth_config -v
+
   astrbot-runner-contract:
     name: AstrBot v4.29.4 runner contract
     runs-on: ubuntu-latest

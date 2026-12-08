@@ -19,6 +19,8 @@ from tests.test_b07_b08_regressions import _png_data_url
 from tests.test_host_replay import Response, runner_type
 from tests.test_media import _baseline_jpeg
 from tests.test_tools_mode import _load_provider_module
+from tests.fixture_env import fake_cli_controls
+
 from agy_provider import sessions
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
@@ -33,6 +35,7 @@ from agy_provider.transport import PermissionDenial
 
 class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(fake_cli_controls())
         self.temp = tempfile.TemporaryDirectory(prefix="mcp-pipeline-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -47,7 +50,7 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch("agy_provider.sessions.launch_args", return_value=[sys.executable, str(Path(__file__).with_name("fake_tool_cli.py"))]))
 
     async def prepare_tool_runner(
-        self, *, builtins=False, execution_timeout=2, initial_user=None, native_step_budget=False, **settings,
+        self, *, builtins=False, execution_timeout=2, initial_user=None, native_step_budget=False, step=None, finish_run=None, **settings,
     ):
         class RunnerResponse(Response):
             is_chunk = False
@@ -109,6 +112,10 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await stream.aclose()
 
+        if step is not None:
+            Runner.step = step
+        if finish_run is not None:
+            Runner._finish_run = finish_run
         install_host_compat(Runner, owner=module.OWNER, logger=Mock())
         self.addCleanup(uninstall_host_compat, Runner)
         runner = Runner()
@@ -128,6 +135,123 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         if not native_step_budget:
             runner.MAX_STEPS_REACHED_PROMPT = "Step budget exhausted. Summarize the results."
         return runner, provider, fallback, launches, self.log
+
+    async def test_direct_step_preserves_handoff_until_next_step(self):
+        async def step(runner):
+            response = (await self.run_step(runner))[-1]
+            if getattr(response, "tools_call_ids", None):
+                runner.run_context.messages.extend(self.exchange(
+                    response.tools_call_ids[0], response.tools_call_args[0], "completed tool result",
+                ))
+            else:
+                runner.finished = True
+            yield response
+
+        runner, provider, fallback, launches, _ = await self.prepare_tool_runner(step=step)
+        runner.finished = False
+        runner.done = lambda: runner.finished
+        replies = []
+        while not runner.done():
+            replies.extend([response async for response in runner.step()])
+            if not runner.done():
+                self.assertEqual(len(replies), 1)
+                self.assertEqual(len(provider.runtime.turns), 1)
+                self.assertEqual(provider.runtime.active_leases, 1)
+        self.assertEqual(replies[-1].completion_text, "completed tool result")
+        self.assertEqual((len(replies), launches.call_count, fallback.calls), (2, 1, 0))
+
+    async def test_direct_step_releases_handed_off_turn_on_exit(self):
+        for reason in ("no_result", "error", "aclose", "cancel"):
+            with self.subTest(reason=reason):
+                waiting = asyncio.Event()
+
+                async def step(runner):
+                    yield (await self.run_step(runner))[-1]
+                    if reason == "no_result":
+                        runner.finished = True  # Native tool sent its own reply.
+                    elif reason == "error":
+                        raise RuntimeError("tool failed")
+                    else:
+                        waiting.set()
+                        await asyncio.Future()
+
+                runner, provider, fallback, _, _ = await self.prepare_tool_runner(
+                    step=step, execution_timeout=60, max_concurrent=1,
+                )
+                runner.finished = False
+                runner.done = lambda: runner.finished
+                runtime = provider.runtime
+                stream = runner.step()
+                async with aclosing(stream), asyncio.timeout(5):
+                    call_id = (await anext(stream)).tools_call_ids[0]
+                    key, turn = next(iter(runtime.turns.items()))
+                    self.assertEqual(runtime.active_leases, 1)
+                    if reason == "no_result":
+                        with self.assertRaises(StopAsyncIteration):
+                            await anext(stream)
+                    elif reason == "error":
+                        with self.assertRaisesRegex(RuntimeError, "tool failed"):
+                            await anext(stream)
+                    elif reason == "cancel":
+                        task = asyncio.create_task(anext(stream))
+                        await waiting.wait()
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        await stream.aclose()
+                    self.assertTrue(turn.task.done())
+                    self.assertFalse(runtime.turns)
+                    self.assertEqual(runtime.active_leases, 0)
+                    self.assertEqual(runtime.tool_outcomes[call_id], "unknown")
+                    async with runtime.lease(key, temporary=False):
+                        pass  # Both the same session and the only slot are available.
+                self.assertEqual(fallback.calls, 0)
+
+    async def test_host_finish_run_releases_turn_on_cancellation_between_steps(self):
+        async def step(runner):
+            yield (await self.run_step(runner))[-1]
+
+        async def finish_run(runner):
+            runner.finished = True
+
+        runner, provider, fallback, launches, _ = await self.prepare_tool_runner(
+            step=step, finish_run=finish_run, execution_timeout=60, max_concurrent=1,
+        )
+        runner.finished = False
+        runner.done = lambda: runner.finished
+        runtime = provider.runtime
+        between_steps = asyncio.Event()
+        replies = []
+
+        async def drive():
+            replies.extend([reply async for reply in runner.step()])
+            try:
+                between_steps.set()
+                await asyncio.Future()
+            finally:
+                await runner._finish_run()
+
+        task = asyncio.create_task(drive())
+        async with asyncio.timeout(5):
+            try:
+                await between_steps.wait()
+                call_id = replies[0].tools_call_ids[0]
+                key, turn = next(iter(runtime.turns.items()))
+                self.assertEqual(runtime.active_leases, 1)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertTrue(runner.done())
+            self.assertFalse(runner._abort_signal.is_set())
+            self.assertTrue(turn.task.done())
+            self.assertFalse(runtime.turns)
+            self.assertEqual(runtime.active_leases, 0)
+            self.assertEqual(runtime.tool_outcomes[call_id], "unknown")
+            async with runtime.lease(key, temporary=False):
+                pass
+        self.assertEqual((launches.call_count, fallback.calls), (1, 0))
 
     async def tool_runner(self, **settings):
         state = await self.prepare_tool_runner(**settings)
@@ -454,6 +578,72 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cli_events(log, "tool_result")[0]["types"], ["text"])
         self.assertEqual(fallback.calls, 0)
         self.assertEqual(launches.call_count, 1)
+
+    async def test_self_removed_tool_result_resumes_and_blocks_queued_and_fresh_calls(self):
+        with self.tool_cli(), patch.dict(os.environ, {"AGY_TEST_REPEAT_REMOVED_TOOL": "1"}):
+            runner, provider, fallback, launches, _ = await self.tool_runner(tool_max_concurrent=2)
+            turn = next(iter(provider.runtime.turns.values()))
+            broker = turn.waiting["broker"]
+            queued = asyncio.Event()
+            dispatch = asyncio.create_task(broker.dispatch({
+                "id": "queued", "method": "tools/call",
+                "params": {"name": "echo", "arguments": {"value": "queued"}, "_meta": {
+                    "antigravity.google/conversation_id": broker.session_id,
+                    "antigravity.google/root_conversation_id": broker.session_id,
+                }},
+            }, registered=lambda call: queued.set()))
+            try:
+                async with asyncio.timeout(5):
+                    await queued.wait()
+                    runner.req.func_tool.tools.clear()
+                    final = (await self.run_step(runner))[-1]
+                    rejected = await dispatch
+            finally:
+                dispatch.cancel()
+                await asyncio.gather(dispatch, return_exceptions=True)
+        self.assertEqual(final.completion_text, "completed tool result")
+        self.assertEqual(rejected, {
+            "content": [{"type": "text", "text": "TOOL_UNKNOWN"}], "isError": True,
+        })
+        self.assertEqual(list(broker.audit.values()).count("completed"), 1)
+        self.assertEqual(launches.call_count, 1)
+        self.assertEqual(fallback.calls, 0)
+
+    async def test_continuation_rejects_added_tools_and_changed_contracts(self):
+        for mutation in ("addition", "description", "raw_schema"):
+            with self.subTest(mutation=mutation):
+                runner, _, fallback, launches, _ = await self.prepare_tool_runner()
+                tools = runner.req.func_tool.tools
+                properties = tools[0].parameters["properties"]
+                properties["tags"] = {"type": "array"}
+                await self.append_text_result(runner)
+                if mutation == "addition":
+                    new_tool = copy.deepcopy(tools[0])
+                    new_tool.name = "added"
+                    tools.append(new_tool)
+                elif mutation == "description":
+                    tools[0].description = "changed"
+                else:
+                    # Gemini already sees these items, so only the host schema changes.
+                    properties["tags"]["items"] = {"type": "string"}
+                await self.assert_direct_error(runner, "TOOL_CONTEXT")
+                self.assertEqual(launches.call_count, 1)
+                self.assertEqual(fallback.calls, 0)
+
+    async def test_continuation_rejects_reintroduced_tool(self):
+        with self.tool_cli(2):
+            runner, _, fallback, launches, _ = await self.prepare_tool_runner()
+            tools = runner.req.func_tool.tools
+            extra = copy.deepcopy(tools[0])
+            extra.name = "other"
+            tools.append(extra)
+            await self.append_text_result(runner)
+            tools.remove(extra)
+            await self.append_text_result(runner)
+            tools.append(extra)
+            await self.assert_direct_error(runner, "TOOL_CONTEXT")
+        self.assertEqual(launches.call_count, 1)
+        self.assertEqual(fallback.calls, 0)
 
     async def test_tool_image_without_cli_capability_submits_only_text_labels(self):
         for capability in (None, False):
