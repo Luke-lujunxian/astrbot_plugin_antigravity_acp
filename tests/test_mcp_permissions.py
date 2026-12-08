@@ -290,3 +290,38 @@ class McpPermissionTests(unittest.IsolatedAsyncioTestCase):
             reader.cancel()
             generation.cancel()
             await asyncio.gather(reader, generation, return_exceptions=True)
+
+    async def test_wrapped_call_mcp_tool_allows_astrbot_and_rejects_foreign(self):
+        client, broker = self.client()
+        wrapped_args = {"ServerName": "astrbot", "ToolName": "echo", "Arguments": {}}
+        client._on_update({"sessionId": "session", "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "call-wrap-1",
+            "name": "call_mcp_tool", "status": "pending", "args": wrapped_args,
+        }})
+        self.assertEqual(broker.notifications["call-wrap-1"][0], "echo")
+        request = self.permission()
+        request["params"]["toolCall"] = {
+            "toolCallId": "call-wrap-1", "name": "call_mcp_tool",
+            "status": "pending", "rawInput": wrapped_args,
+        }
+        self.assertEqual(await self.outcome(client, request), {"outcome": "selected", "optionId": "once-17"})
+        client._on_update({"sessionId": "session", "update": {
+            "sessionUpdate": "tool_call_update", "toolCallId": "call-wrap-1",
+            "name": "call_mcp_tool", "status": "completed",
+        }})
+        self.assertEqual(broker.notifications["call-wrap-1"][1], "completed")
+
+        for bad_args in (
+            {"ServerName": "foreign", "ToolName": "echo", "Arguments": {}},
+            {"ServerName": "astrbot", "ToolName": "unknown", "Arguments": {}},
+            {"ToolName": "echo", "Arguments": {}},
+            {"ServerName": "astrbot", "ToolName": "echo", "Arguments": {}, "Extra": 1},
+            {"ServerName": "astrbot", "ToolName": "echo", "Arguments": "bad"},
+        ):
+            with self.subTest(bad_args=bad_args):
+                with self.assertRaises(AgyError) as ctx:
+                    client._on_update({"sessionId": "session", "update": {
+                        "sessionUpdate": "tool_call", "toolCallId": "call-wrap-bad",
+                        "name": "call_mcp_tool", "status": "pending", "args": bad_args,
+                    }})
+                self.assertEqual(ctx.exception.code, "TOOL_PERMISSION")

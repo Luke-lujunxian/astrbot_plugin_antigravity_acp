@@ -500,8 +500,12 @@ class AcpClient:
                     or broker.count >= broker.settings.tool_max_calls):
                 return None
         else:
-            name = broker.active_snapshot.notification_name(call.get("name"))
             observed = broker.notifications.get(ident)
+            call_name = call.get("name")
+            if call_name == "call_mcp_tool" and "args" not in call and "rawInput" not in call:
+                name = observed[0] if observed and ident in broker.wrapped_mcp_calls else None
+            else:
+                name = broker.active_snapshot.notification_name(call_name, call)
             if (name is None or not observed or observed[0] != name
                     or observed[1] not in ("pending", "in_progress")
                     or not broker.permission_args_match(ident, call)):
