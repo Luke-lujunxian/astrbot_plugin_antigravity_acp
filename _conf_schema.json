@@ -329,6 +329,12 @@
     },
     "hint": "合法整数范围 1–60；非法数值在加载时恢复为默认值并告警。"
   },
+  "eager_mcp_tools": {
+    "description": "常驻直出参数表的 MCP 工具名列表",
+    "type": "list",
+    "default": [],
+    "hint": "填需要跳过 AGY CLI 懒加载、每轮直出完整参数 schema 的宿主工具名；填 * 表示全部工具常驻直出，留空则保持 AGY 默认懒加载。"
+  },
   "media_roots": {
     "description": "允许读取的媒体目录（绝对路径，不含符号链接）",
     "type": "list",
