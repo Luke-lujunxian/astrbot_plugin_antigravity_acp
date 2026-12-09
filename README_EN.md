@@ -37,6 +37,8 @@ This is not a way to share a subscription, rotate accounts, bypass quotas, or im
 - **Tools and images**: Enable `enable_tools` / `enable_images` here **and** `tool_use` / `image` on the AstrBot provider, then reload the plugin. Instance modes remain `chat`, `tools`, and `inherit`.
 - **Local attachments**: For images written to disk by other plugins, allow the host path via `media_roots`, then reload. The usual Docker path is `/AstrBot/data/temp`.
 
+With tools enabled, list host tool names in `eager_mcp_tools` to load their full parameter definitions up front, or use `*` for all tools. Reload the plugin to apply the change. An empty list uses the CLI default. Selective loading was verified with AGY CLI 1.5.26.
+
 > An environment allowlist passes user and runtime paths, proxy settings, and CA paths to the official CLI. Login, ACP, and quota checks also receive platform authentication context. The CLI receives the complete URL for authenticated proxies. In Docker, use a proxy and CA paths accessible inside the container. See [subprocess environment isolation](docs/security-hygiene.md#cli-子进程环境隔离) for details.
 
 ## Administrator commands

@@ -314,3 +314,187 @@ class McpPermissionTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(AgyError):
             Settings.from_dict({"eager_mcp_tools": [" "]})
+
+    async def test_lazy_call_mcp_tool_wrapper_allows_authorized_host_tool(self):
+        client, broker = self.client()
+        payload = {"ServerName": "astrbot", "ToolName": "echo", "Arguments": {"q": "hi"}}
+        client._on_update({"sessionId": "session", "update": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-lazy",
+            "name": "call_mcp_tool",
+            "status": "pending",
+            "args": payload,
+            "rawInput": payload,
+        }})
+        self.assertEqual(broker.notifications["call-lazy"][0], "echo")
+        self.assertTrue(broker.notifications["call-lazy"][3])
+
+        # Status-only update for an already-verified wrapped call is accepted.
+        client._on_update({"sessionId": "session", "update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-lazy",
+            "name": "call_mcp_tool",
+            "status": "in_progress",
+        }})
+
+        request = self.permission()
+        request["params"]["toolCall"] = {
+            "toolCallId": "call-lazy",
+            "name": "call_mcp_tool",
+            "status": "in_progress",
+            "rawInput": payload,
+        }
+        self.assertEqual(
+            await self.outcome(client, request),
+            {"outcome": "selected", "optionId": "once-17"},
+        )
+        # Repeated permission for the same call_mcp_tool ID is rejected.
+        self.assertEqual(await self.outcome(client, request), {"outcome": "cancelled"})
+
+        # Status-only permission frame works when wrapped call is observed and active.
+        client2, _ = self.client()
+        payload_no_args = {"ServerName": "astrbot", "ToolName": "other"}
+        client2._on_update({"sessionId": "session", "update": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-lazy-2",
+            "name": "call_mcp_tool",
+            "status": "pending",
+            "rawInput": payload_no_args,
+        }})
+        req2 = self.permission()
+        req2["params"]["toolCall"] = {
+            "toolCallId": "call-lazy-2",
+            "name": "call_mcp_tool",
+            "status": "in_progress",
+        }
+        self.assertEqual(
+            await self.outcome(client2, req2),
+            {"outcome": "selected", "optionId": "once-17"},
+        )
+
+    async def test_lazy_call_mcp_tool_with_null_arguments_reaches_host(self):
+        client, broker = self.client()
+        payload = {"ServerName": "astrbot", "ToolName": "other", "Arguments": None}
+        call = {
+            "toolCallId": "call-lazy-null", "name": "call_mcp_tool", "status": "pending",
+            "args": payload, "rawInput": payload,
+        }
+        client._on_update({"sessionId": "session", "update": {
+            "sessionUpdate": "tool_call", **call,
+        }})
+        request = self.permission()
+        request["params"]["toolCall"] = call
+        self.assertEqual(await self.outcome(client, request), {
+            "outcome": "selected", "optionId": "once-17",
+        })
+
+        dispatch = asyncio.create_task(broker.dispatch({
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "other", "arguments": None, "_meta": {
+                "antigravity.google/conversation_id": "session",
+                "antigravity.google/root_conversation_id": "session",
+            }},
+        }))
+        try:
+            pending = await asyncio.wait_for(broker.ready.get(), 2)
+            self.assertEqual((pending.name, pending.arguments), ("other", {}))
+            broker.handoff(pending)
+            broker.resolve(pending.id, "ok")
+            self.assertFalse((await dispatch)["isError"])
+        finally:
+            dispatch.cancel()
+            await asyncio.gather(dispatch, return_exceptions=True)
+
+    async def test_lazy_call_mcp_tool_rejects_unauthorized_or_mutated_calls(self):
+        invalid_updates = [
+            {"ServerName": "other", "ToolName": "echo", "Arguments": {}},
+            {"ServerName": "astrbot", "ToolName": "unknown", "Arguments": {}},
+            {"ServerName": "astrbot", "ToolName": "echo", "Arguments": {}, "Extra": 1},
+            {"ServerName": "astrbot", "ToolName": "echo", "Arguments": "not-a-dict"},
+            "not-a-dict",
+        ]
+        for idx, bad_payload in enumerate(invalid_updates):
+            with self.subTest(bad_payload=idx):
+                _, broker = self.client()
+                with self.assertRaises(AgyError) as ctx:
+                    broker.observe({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": f"bad-{idx}",
+                        "name": "call_mcp_tool",
+                        "status": "pending",
+                        "rawInput": bad_payload,
+                    })
+                self.assertEqual(ctx.exception.code, "TOOL_PERMISSION")
+
+        # Mismatched args vs rawInput must fail closed.
+        _, broker = self.client()
+        with self.assertRaises(AgyError) as ctx:
+            broker.observe({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "bad-mismatch",
+                "name": "call_mcp_tool",
+                "status": "pending",
+                "args": {"ServerName": "astrbot", "ToolName": "echo", "Arguments": {"q": "a"}},
+                "rawInput": {"ServerName": "astrbot", "ToolName": "echo", "Arguments": {"q": "b"}},
+            })
+        self.assertEqual(ctx.exception.code, "TOOL_PERMISSION")
+
+        # Wrapper-mode flip, mutated args, and mid-turn narrow() rejections.
+        client, broker = self.client()
+        payload = {"ServerName": "astrbot", "ToolName": "echo", "Arguments": {"q": "hi"}}
+        broker.observe({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-lazy",
+            "name": "call_mcp_tool",
+            "status": "pending",
+            "rawInput": payload,
+        })
+        with self.assertRaises(AgyError) as ctx:
+            broker.observe({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-lazy",
+                "name": "mcp_astrbot_echo",
+                "status": "in_progress",
+            })
+        self.assertEqual(ctx.exception.code, "TOOL_PROTOCOL")
+
+        flip_req = self.permission()
+        flip_req["params"]["toolCall"] = {
+            "toolCallId": "call-lazy",
+            "name": "mcp_astrbot_echo",
+            "status": "in_progress",
+        }
+        self.assertEqual(await self.outcome(client, flip_req), {"outcome": "cancelled"})
+
+        mutated_req = self.permission()
+        mutated_req["params"]["toolCall"] = {
+            "toolCallId": "call-lazy",
+            "name": "call_mcp_tool",
+            "status": "in_progress",
+            "rawInput": {"ServerName": "astrbot", "ToolName": "echo", "Arguments": {"q": "mutated"}},
+        }
+        self.assertEqual(await self.outcome(client, mutated_req), {"outcome": "cancelled"})
+
+        # Also prevent flipping from eager mcp_astrbot_echo to call_mcp_tool.
+        eager_flip_req = self.permission()
+        eager_flip_req["params"]["toolCall"] = {
+            "toolCallId": "call-1",
+            "name": "call_mcp_tool",
+            "status": "in_progress",
+            "rawInput": {"ServerName": "astrbot", "ToolName": "echo"},
+        }
+        self.assertEqual(await self.outcome(client, eager_flip_req), {"outcome": "cancelled"})
+
+        narrowed = ToolSnapshot(SimpleNamespace(tools=[
+            SimpleNamespace(name="other", active=True, description="other",
+                            parameters={"type": "object", "properties": {}})
+        ]))
+        broker.narrow(narrowed)
+        for tc in (
+            {"toolCallId": "call-lazy", "name": "call_mcp_tool", "status": "in_progress"},
+            {"toolCallId": "call-lazy", "name": "call_mcp_tool", "status": "in_progress", "rawInput": payload},
+        ):
+            req = self.permission()
+            req["params"]["toolCall"] = tc
+            self.assertEqual(await self.outcome(client, req), {"outcome": "cancelled"})

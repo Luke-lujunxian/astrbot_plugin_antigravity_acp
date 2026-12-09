@@ -43,6 +43,7 @@ from .schema_regex import (
 )
 
 SERVER_NAME = "astrbot"
+CALL_MCP_TOOL_NAME = "call_mcp_tool"
 FRAME_LIMIT = 1048576
 MAX_TOOL_COUNT = 256
 # The catalog is a tools/list response. FRAME_LIMIT bounds incoming requests.
@@ -828,13 +829,31 @@ class ToolSnapshot:
             parts.append(f"等共 {len(self.skipped_details)} 个")
         return "；".join(parts)
 
-    def notification_name(self, name):
+    def notification_name(self, name, frame=None):
         prefix = f"mcp_{SERVER_NAME}_"
-        return (
-            self.to_host.get(name[len(prefix) :])
-            if isinstance(name, str) and name.startswith(prefix)
-            else None
-        )
+        if isinstance(name, str) and name.startswith(prefix):
+            return self.to_host.get(name[len(prefix) :])
+        if name == CALL_MCP_TOOL_NAME and isinstance(frame, dict):
+            payloads = [frame[k] for k in ("args", "rawInput") if k in frame]
+            if not payloads:
+                return None
+            if len(payloads) > 1 and digest(payloads[0]) != digest(payloads[1]):
+                return None
+            payload = payloads[0]
+            if not isinstance(payload, dict):
+                return None
+            if not set(payload).issubset({"ServerName", "ToolName", "Arguments"}):
+                return None
+            if payload.get("ServerName") != SERVER_NAME:
+                return None
+            tool_name = payload.get("ToolName")
+            if not isinstance(tool_name, str):
+                return None
+            arguments = payload.get("Arguments")
+            if arguments is not None and not isinstance(arguments, dict):
+                return None
+            return self.to_host.get(tool_name)
+        return None
 
 
 @dataclass
@@ -1054,6 +1073,9 @@ class ToolBroker:
         if not isinstance(name, str) or name not in self.active_snapshot.to_host:
             raise AgyError("TOOL_UNKNOWN", "工具不在当前宿主许可集合。")
         arguments = params.get("arguments", {})
+        if arguments is None:
+            # AGY forwards Arguments: null from a lazy call as an empty argument map.
+            arguments = {}
         if not isinstance(arguments, dict):
             raise AgyError("TOOL_ARGUMENTS", "工具参数必须为对象。")
         validate_json(arguments, "TOOL_ARGUMENTS")
@@ -1294,8 +1316,19 @@ class ToolBroker:
             return
         if is_known_builtin(raw_name):
             raise BuiltinDenied()
-        name = self.snapshot.notification_name(raw_name)
         previous = self.notifications.get(ident)
+        previous_wrapped = bool(previous[3]) if previous and len(previous) >= 4 else False
+        if previous and raw_name is not None and (raw_name == CALL_MCP_TOOL_NAME) != previous_wrapped:
+            raise AgyError("TOOL_PROTOCOL", "工具通知包装形式发生变化。")
+        name = self.snapshot.notification_name(raw_name, update)
+        if (
+            name is None
+            and raw_name == CALL_MCP_TOOL_NAME
+            and previous_wrapped
+            and "args" not in update
+            and "rawInput" not in update
+        ):
+            name = previous[0]
         if name is None and ("name" in update or previous is None):
             raise AgyError("TOOL_PERMISSION", "AGY 尝试调用未授权的工具。",
                            no_retry=True, no_fallback=True)
@@ -1316,7 +1349,8 @@ class ToolBroker:
             raise AgyError("TOOL_PROTOCOL", "工具通知状态无效。")
         if previous and previous[1] in {"completed", "failed"}:
             return
-        self.notifications[ident] = (name or previous[0], status, args_key or (previous[2] if previous else None))
+        wrapped = previous_wrapped if previous else (raw_name == CALL_MCP_TOOL_NAME)
+        self.notifications[ident] = (name or previous[0], status, args_key or (previous[2] if previous else None), wrapped)
 
     def permission_args_match(self, ident, call):
         observed = self.notifications[ident]

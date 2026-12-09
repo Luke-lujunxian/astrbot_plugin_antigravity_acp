@@ -145,6 +145,10 @@
       "description": "Media read timeout per image (seconds)",
       "hint": "Integer range: 1–60. Invalid values revert to the default and log a warning."
     },
+    "eager_mcp_tools": {
+      "description": "MCP tools whose full parameter definitions load up front",
+      "hint": "Enter the host tool names to load up front, or enter * for all tools. Leave empty to use the AGY CLI default."
+    },
     "media_roots": {
       "description": "Allowed media directories (absolute paths, no symlinks)",
       "hint": "Only local images under these absolute directories are allowed, with no symlink in any path component. Leave empty to deny all local and file:// images."
