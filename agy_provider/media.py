@@ -589,7 +589,16 @@ class _Images:
         self.history[key] = part
         return part
 
-    async def parts(self, value, *, allow_images=True, historical=False, dedupe=True):
+    async def recent_block(self, source, declared=None):
+        """Best-effort loader for retained historical user turns; never hits remote URLs."""
+        if declared is None and isinstance(source, str) and source.startswith(("http://", "https://")):
+            return await self.historical(source, declared)
+        try:
+            return await self.block(source, declared)
+        except AgyError:
+            return await self.historical(source, declared)
+
+    async def parts(self, value, *, allow_images=True, historical=False, best_effort=False, dedupe=True):
         if not isinstance(value, list):
             return value
         result, seen = [], set()
@@ -605,11 +614,20 @@ class _Images:
             if kind == "image_url":
                 item = part.get("image_url")
                 source = item.get("url") if isinstance(item, dict) else None
-                part = await self.historical(source, None) if historical else await self.block(source)
+                if historical:
+                    part = await self.historical(source, None)
+                elif best_effort:
+                    part = await self.recent_block(source, None)
+                else:
+                    part = await self.block(source)
             elif kind == "image":
                 if not isinstance(part.get("mimeType"), str):
                     raise _error("IMAGE_MIME", "图片块缺少 MIME。")
-                load = self.historical if historical else self.block
+                load = (
+                    self.historical
+                    if historical
+                    else (self.recent_block if best_effort else self.block)
+                )
                 part = await load(part.get("data"), part["mimeType"])
             elif kind not in {"text", "think"}:
                 raise _error("UNSUPPORTED", "音频、视频、PDF 及未知内容块尚未支持。")
@@ -661,7 +679,34 @@ async def prepare_media(contexts, prompt, extra_parts, image_urls, settings, *, 
         and raw_list[index - 1].get("role") == "tool"
         and tool_continuation_tail(raw_list[index - 2 : index + 1], stage="raw") is not None
     }
+    user_indices = [
+        i for i, m in enumerate(raw_list)
+        if m.get("role") == "user" and i not in tool_image_indices
+    ]
+    current_index = len(raw_list) - 1 if (prompt is None and raw_list) else None
+    keep_turns = getattr(settings, "keep_recent_image_turns", 0)
+    prior_user_indices = [i for i in user_indices if i != current_index]
+    retained_history_indices = (
+        set(prior_user_indices[-keep_turns:])
+        if keep_turns > 0 and settings.enable_images
+        else set()
+    )
+    history_images = _Images(settings, cache, scope) if retained_history_indices else None
+    # Load retained historical turns newest-first on a separate budget so
+    # earlier history cannot starve current-turn images, and failures degrade
+    # gracefully to historical_image placeholders.
+    for index in sorted(retained_history_indices, reverse=True):
+        message = raw_list[index]
+        message["content"] = await history_images.parts(
+            message.get("content"),
+            allow_images=True,
+            historical=False,
+            best_effort=True,
+            dedupe=True,
+        )
     for index, message in enumerate(raw_list):
+        if index in retained_history_indices:
+            continue
         message["content"] = await images.parts(
             message.get("content"), allow_images=message.get("role") == "user",
             historical=prompt is not None or index != len(raw_list) - 1,
@@ -694,7 +739,11 @@ async def prepare_media(contexts, prompt, extra_parts, image_urls, settings, *, 
                 ), None)
                 content = latest_user.get("content") if latest_user else None
                 known = (
-                    {part["image_sha256"] for part in content if part.get("type") == "historical_image"}
+                    {
+                        part["image_sha256"] if part.get("type") == "historical_image" else digest(part)
+                        for part in content
+                        if part.get("type") in {"historical_image", "image"}
+                    }
                     if isinstance(content, list)
                     else set()
                 )

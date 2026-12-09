@@ -20,6 +20,9 @@ _READ_INT_BOUNDS = {
     "ByteOffset": (0, 100_000_000),
 }
 _READ_ALL_ARGS = frozenset({"Path", *_READ_INT_BOUNDS})
+_OFFLOAD_SESSION_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_OFFLOAD_STEP_RE = re.compile(r"[0-9]{1,8}")
+_OFFLOAD_MEDIA_RE = re.compile(r"media_[A-Za-z0-9_-]{1,64}\.(?:png|jpe?g|webp|gif)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -209,3 +212,81 @@ def read_target(call, workspace):
     except (OSError, RuntimeError, ValueError):
         pass
     return None
+
+
+def read_offload_media_target(call, app_dir, session_id):
+    """校验受限的 MCP offload 媒体读取请求，仅放行当前会话 .system_generated/steps/<n>/media_*。"""
+    if (
+        app_dir is None
+        or not isinstance(session_id, str)
+        or not _OFFLOAD_SESSION_RE.fullmatch(session_id)
+        or session_id in {".", ".."}
+    ):
+        return None
+    args = call.get("rawInput")
+    if (
+        call.get("kind") != "read"
+        or not _valid_read_args(args)
+        or not _valid_read_args(call.get("args"))
+        or read_args_digest(call["args"]) != read_args_digest(args)
+    ):
+        return None
+    raw = args["Path"]
+    if not isinstance(raw, str) or len(raw) > 4096 or call.get("locations") != [{"path": raw}]:
+        return None
+    path = Path(raw)
+    if not path.is_absolute() or str(path) != raw:
+        return None
+    base_app_dir = (
+        Path(str(app_dir)[4:])
+        if os.name == "nt" and str(app_dir).startswith("\\\\?\\") and not raw.startswith("\\\\?\\")
+        else app_dir
+    )
+    expected_steps = base_app_dir / "brain" / session_id / ".system_generated" / "steps"
+    if (
+        path.parent.parent != expected_steps
+        or not _OFFLOAD_STEP_RE.fullmatch(path.parent.name)
+        or not _OFFLOAD_MEDIA_RE.fullmatch(path.name)
+    ):
+        return None
+    try:
+        app_stat = base_app_dir.lstat()
+        if not stat.S_ISDIR(app_stat.st_mode) or base_app_dir.is_symlink():
+            return None
+        if os.name == "posix":
+            if (
+                base_app_dir.resolve(strict=True) != base_app_dir
+                or app_stat.st_uid != os.getuid()
+                or app_stat.st_mode & 0o077
+            ):
+                return None
+        current = base_app_dir
+        for component in ("brain", session_id, ".system_generated", "steps", path.parent.name):
+            current = current / component
+            dir_stat = current.lstat()
+            if not stat.S_ISDIR(dir_stat.st_mode) or current.is_symlink():
+                return None
+            if os.name == "posix" and (
+                dir_stat.st_uid != os.getuid() or dir_stat.st_mode & 0o022
+            ):
+                return None
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or path.is_symlink():
+            return None
+        if os.name == "posix":
+            if (
+                info.st_nlink != 1
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o022
+                or path.resolve(strict=True) != path
+            ):
+                return None
+        else:
+            canonical_app = base_app_dir.resolve(strict=True)
+            if path.resolve(strict=True) != (
+                canonical_app / "brain" / session_id / ".system_generated" / "steps" / path.parent.name / path.name
+            ):
+                return None
+        return raw
+    except (OSError, RuntimeError, ValueError):
+        return None

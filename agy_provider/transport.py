@@ -15,6 +15,7 @@ from .builtin_tools import (
     builtin_notice,
     is_known_builtin,
     read_args_digest,
+    read_offload_media_target,
     read_target,
     supports_read,
 )
@@ -492,13 +493,21 @@ class AcpClient:
         if call.get("name") == "read_file":
             observed = broker.read_calls.get(ident)
             args_key = read_args_digest(call.get("rawInput"))
-            if (not self.verified_read or not observed or observed[1] != "pending"
+            scope = observed[2] if observed and len(observed) >= 3 else "workspace"
+            if (not observed or observed[1] != "pending"
                     or call.get("status") != "pending"
-                    or not broker.settings.enable_tools or broker.settings.builtin_read_file != "allow_once"
-                    or read_target(call, broker.read_workspace) != observed[0]
+                    or not broker.settings.enable_tools
                     or (ident in broker.read_args and args_key != broker.read_args[ident])
                     or ident in broker.read_decisions or broker.read_ledger_full
                     or broker.count >= broker.settings.tool_max_calls):
+                return None
+            if scope == "offload_media":
+                if (broker.read_offload_root is None
+                        or read_offload_media_target(call, broker.read_offload_root, broker.session_id) != observed[0]):
+                    return None
+            elif (not self.verified_read
+                    or broker.settings.builtin_read_file != "allow_once"
+                    or read_target(call, broker.read_workspace) != observed[0]):
                 return None
         else:
             call_name = call.get("name")

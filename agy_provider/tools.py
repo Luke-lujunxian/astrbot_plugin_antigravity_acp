@@ -23,6 +23,7 @@ from .builtin_tools import (
     BuiltinDenied,
     is_known_builtin,
     read_args_digest,
+    read_offload_media_target,
     read_target,
 )
 from .config import Settings
@@ -899,6 +900,7 @@ class ToolBroker:
         self.tasks = set()
         self.notifications = {}
         self.read_workspace = None
+        self.read_offload_root = None
         self.read_calls = {}
         self.read_args = {}
         self.read_decisions = {}
@@ -1234,7 +1236,7 @@ class ToolBroker:
         return len(self.notifications) + len(self.read_calls) + len(self.search_calls)
 
     def observe_read(self, update, ident, raw_name):
-        if not self.read_workspace:
+        if not self.read_workspace and not self.read_offload_root:
             raise BuiltinDenied()
         previous = self.read_calls.get(ident)
         if not ident or len(ident) > 256 or ident in self.notifications or raw_name not in ("read_file", None):
@@ -1252,16 +1254,29 @@ class ToolBroker:
             raise BuiltinDenied()
         if status == "completed" and not self.read_decisions.get(ident):
             raise BuiltinDenied()
-        target = read_target(update, self.read_workspace)
-        args_key = read_args_digest(update.get("rawInput"))
+        target = None
+        scope = None
         if previous and not any(k in update for k in ("rawInput", "args", "locations")):
             target = previous[0]
+            scope = previous[2] if len(previous) >= 3 else "workspace"
             args_key = self.read_args.get(ident)
-        if target is None or (previous and previous[0] != target):
+        else:
+            if self.read_workspace:
+                ws_target = read_target(update, self.read_workspace)
+                if ws_target is not None:
+                    target, scope = ws_target, "workspace"
+            if target is None and self.read_offload_root:
+                off_target = read_offload_media_target(update, self.read_offload_root, self.session_id)
+                if off_target is not None:
+                    target, scope = off_target, "offload_media"
+            args_key = read_args_digest(update.get("rawInput"))
+        if target is None or (
+            previous and (previous[0] != target or (len(previous) >= 3 and previous[2] != scope))
+        ):
             raise BuiltinDenied()
         if previous and ident in self.read_args and args_key != self.read_args[ident]:
             raise BuiltinDenied()
-        self.read_calls[ident] = (target, status)
+        self.read_calls[ident] = (target, status, scope)
         if args_key is not None:
             self.read_args[ident] = args_key
 

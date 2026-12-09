@@ -735,7 +735,7 @@ def _quoted(tag, payload):
     return f"<{tag}>\n{body}\n</{tag}>"
 
 
-def prompt_blocks(messages, budget, *, protected_tool=None):
+def prompt_blocks(messages, budget, *, protected_tool=None, keep_recent_image_turns=0):
     """Keep the current question/attachments intact. Quote tool results as data."""
     if all(isinstance(m["content"], str) and not m.get("tool_calls")
            and m["role"] != "tool" for m in messages) and messages[-1]["role"] == "user":
@@ -769,6 +769,44 @@ def prompt_blocks(messages, budget, *, protected_tool=None):
     if not history:
         return blocks, 0
 
+    candidate_indices = []
+    if keep_recent_image_turns > 0:
+        user_indices = [
+            i for i in range(len(history))
+            if messages[i]["role"] == "user"
+            and not (
+                i >= 2
+                and messages[i - 1]["role"] == "tool"
+                and tool_continuation_tail(messages[i - 2 : i + 1], allow_historical=True) is not None
+            )
+        ]
+        candidate_indices = user_indices[-keep_recent_image_turns:]
+
+    def retained_for_cut(cut):
+        if not candidate_indices:
+            return [], 0
+        retained = []
+        seen_hist = set()
+        label_bytes = 0
+        for idx in candidate_indices:
+            if idx < cut:
+                continue
+            content = messages[idx].get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "image":
+                    continue
+                sha = digest(part)
+                if sha in seen_hist:
+                    continue
+                seen_hist.add(sha)
+                label = {"type": "text", "text": f"[Historical image image_sha256={sha}]"}
+                label_bytes += len(label["text"].encode())
+                retained.append(label)
+                retained.append(dict(part))
+        return retained, label_bytes
+
     def envelope(cut):
         return _quoted("astrbot_history", {"omitted_messages": cut, "messages": history[cut:]}) + "\n\n"
 
@@ -783,16 +821,20 @@ def prompt_blocks(messages, budget, *, protected_tool=None):
     best = None
     while low <= high:
         mid = (low + high) // 2
-        prefix = envelope(cuts[mid])
-        if len(prefix.encode()) <= remaining:
-            best = (prefix, cuts[mid])
+        cut = cuts[mid]
+        prefix = envelope(cut)
+        hist_blocks, label_bytes = retained_for_cut(cut)
+        if len(prefix.encode()) + label_bytes <= remaining:
+            best = (prefix, cut, hist_blocks)
             high = mid - 1
         else:
             low = mid + 1
     if best is None:
         raise AgyError("INPUT_LIMIT", "当前输入已占满预算，无法附加历史截断标记。")
-    prefix, omitted = best
-    if blocks and blocks[0]["type"] == "text":
+    prefix, omitted, hist_blocks = best
+    if hist_blocks:
+        blocks = [{"type": "text", "text": prefix}, *hist_blocks, *blocks]
+    elif blocks and blocks[0]["type"] == "text":
         blocks[0] = {"type": "text", "text": prefix + blocks[0]["text"]}
     else:
         blocks.insert(0, {"type": "text", "text": prefix})

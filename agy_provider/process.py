@@ -524,10 +524,20 @@ def _guardrails(
     """根据当前会话是否启用 MCP 及受限原生工具生成工作区行为边界约束。"""
     if mcp_tools:
         mcp_active = True if has_mcp is None else bool(has_mcp)
-        read_rule = (
-            "Only when authorized by the adapter, request read_file for a top-level .txt file in the session workspace. "
-            if read_allowed else "Do not use built-in file tools. "
-        )
+        if read_allowed and mcp_active:
+            read_rule = (
+                "Only when authorized by the adapter, request read_file for a top-level .txt file in the session workspace "
+                "or for media files offloaded from AstrBot MCP tool results under .system_generated/steps/. "
+            )
+        elif read_allowed:
+            read_rule = "Only when authorized by the adapter, request read_file for a top-level .txt file in the session workspace. "
+        elif mcp_active:
+            read_rule = (
+                "Do not use built-in file tools, except read_file (with an absolute path) on media files "
+                "offloaded from AstrBot MCP tool results under .system_generated/steps/. "
+            )
+        else:
+            read_rule = "Do not use built-in file tools. "
         mcp_rule = (
             "You may call the session MCP tools exposed by AstrBot when they are relevant to the user's request. "
             if mcp_active else
@@ -624,7 +634,10 @@ def make_home(
     search_allowed: bool | None = None,
     has_mcp: bool | None = None,
 ) -> Path:
-    home = allocate_home(root, canonical=tools_mode and read_allowed)
+    home = allocate_home(
+        root,
+        canonical=tools_mode and (read_allowed or (has_mcp is not False and os.name == "posix")),
+    )
     try:
         populate_home(home, system, tools_mode, settings=settings, read_allowed=read_allowed,
                       search_allowed=search_allowed, has_mcp=has_mcp)

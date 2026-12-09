@@ -149,6 +149,10 @@
       "description": "MCP tools whose full parameter definitions load up front",
       "hint": "Enter the host tool names to load up front, or enter * for all tools. Leave empty to use the AGY CLI default."
     },
+    "keep_recent_image_turns": {
+      "description": "Recent user turns whose images stay attached on rebuild",
+      "hint": "Keep real images for the last N prior user turns when replaying or rebuilding a session (0 attaches current-turn images only and sends hashes for older turns). Reused native sessions always retain prior visual context. Integer range: 0–8."
+    },
     "media_roots": {
       "description": "Allowed media directories (absolute paths, no symlinks)",
       "hint": "Only local images under these absolute directories are allowed, with no symlink in any path component. Leave empty to deny all local and file:// images."
