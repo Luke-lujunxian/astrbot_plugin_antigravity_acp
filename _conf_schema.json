@@ -329,6 +329,12 @@
     },
     "hint": "合法整数范围 1–60；非法数值在加载时恢复为默认值并告警。"
   },
+  "eager_mcp_tools": {
+    "description": "提前加载完整参数表的 MCP 工具名列表",
+    "type": "list",
+    "default": [],
+    "hint": "填写需要提前加载的宿主工具名，或填 * 加载全部工具。留空沿用 AGY CLI 的默认加载方式。"
+  },
   "media_roots": {
     "description": "允许读取的媒体目录（绝对路径，不含符号链接）",
     "type": "list",

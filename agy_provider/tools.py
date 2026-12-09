@@ -1022,7 +1022,19 @@ class ToolBroker:
         if not isinstance(request, dict):
             raise AgyError("TOOL_PROTOCOL", "无效工具请求。")
         if request.get("method") == "tools/list":
-            return {"tools": self.active_snapshot.tools}
+            eager = self.settings.eager_mcp_tools
+            if not eager:
+                return {"tools": self.active_snapshot.tools}
+            eager_set = set(eager)
+            eager_all = "*" in eager_set
+            tools = []
+            for item in self.active_snapshot.tools:
+                host_name = self.active_snapshot.to_host.get(item["name"], item["name"])
+                if eager_all or item["name"] in eager_set or host_name in eager_set:
+                    tools.append({**item, "_meta": {"antigravity/alwaysLoad": True}})
+                else:
+                    tools.append(item)
+            return {"tools": tools}
         if request.get("method") != "tools/call":
             raise AgyError("TOOL_PROTOCOL", "未知工具请求。")
         if not self.turn_active:
