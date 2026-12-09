@@ -107,6 +107,11 @@ git diff --check
 - **生产实机（同日，同宿主）**。替换插件目录前将 0.11.1 备份至 `/opt/astrbot/backups/`。部署 0.12.0 后，插件加载、`host_compat` 安装和 `agy_acp` 注册均成功，`GET setup/status` 与 `GET monitor/quota` 均返回 200。webchat 验收客户端用自签 JWT 接入 `/api/v1/unified-chat/ws`，经 AstrBot 和官方 CLI 收到真实回复，单轮 TTFT 7.34 s、全程 8.52 s。
 - **未验证边界**。Windows/macOS 实机（Windows Job Object 与 `taskkill`、macOS 钥匙串）、企业认证代理与自签 CA、`--network=none` Docker 生产方式、生产 QQ 端到端工具链及长期高并发。真实 iframe 完整交互矩阵和生产延迟分布仍待验证。
 
+### v0.13.0 宿主工具与额度回归
+
+- **官方 CLI 实测（2026-12-09，`xiaoyu` 的 AstrBot 容器，AGY CLI 1.5.26）**。使用隔离会话和两个合成工具对照验证。标记后的工具从懒加载切换为直接调用，未标记的工具仍经懒加载。候选插件的工具桥在同一轮交接了两种调用，无拒绝授权，收到 CLI 转发的空参数后向宿主交付空对象。[#91](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/91) · [#93](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/93)
+- **回归依据**。定向测试覆盖中英文配置、工具权限与额度解析。完整回归与分发包检查见 [发布工作流](../.github/workflows/release.yml) 和 [v0.13.0 Release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.13.0)。
+
 ## 交付报告
 
 按改动范围写基线/交付 SHA、源码和测试依据、命令/退出码及各环境结果，列出仍未知的事项和回滚路径。文档提交可直接 revert。行为回滚保留宿主配置、登录态及统计文件。

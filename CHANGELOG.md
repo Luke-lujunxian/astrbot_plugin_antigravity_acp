@@ -2,6 +2,28 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.13.0（2026-12-09）
+
+### 中文
+
+- 修复新版 AGY CLI 下 AstrBot 宿主工具调用失败的问题。
+- 支持按需提前加载指定 MCP 工具的完整参数表。已在 AGY CLI 1.5.26 验证。
+- 修复新版 AGY CLI 在额度尚未使用时无法显示额度信息的问题。
+
+兼容 AstrBot `>=4.29.4,<4.31`，无需迁移配置。
+
+感谢 @maolbsMd 修复宿主工具调用、@Luke-lujunxian 增加选择性加载，以及 @rainy-rice-moon 修复额度显示。 [#91](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/91) · [#93](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/93) · [#94](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/94)
+
+### English
+
+- Fixed AstrBot host tool calls failing with newer AGY CLI versions.
+- You can now choose which MCP tools load their full parameter definitions up front. Verified with AGY CLI 1.5.26.
+- Fixed missing quota information in newer AGY CLI versions when no quota has been used.
+
+Compatible with AstrBot `>=4.29.4,<4.31`. No configuration migration is required.
+
+Thanks to @maolbsMd for fixing host tool calls, @Luke-lujunxian for adding selective loading, and @rainy-rice-moon for fixing the quota display. [#91](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/91) · [#93](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/93) · [#94](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/94)
+
 ## 0.12.1（2026-12-08）
 
 - 修复带 `-low`、`-medium`、`-high`、`-xhigh` 思考后缀的模型变体无法添加的问题（[#89](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/89)）
