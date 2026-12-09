@@ -1,6 +1,6 @@
 # 计划与历史资料状态索引
 
-2026-12-09 发布基线为 v0.13.0 `0bff229`，宿主范围为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据适用于各自的提交、环境和场景。Issue 的关闭与验收是独立状态。[v0.13.0 Release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.13.0)
+2026-12-09 发布基线为 v0.13.1，宿主范围为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据适用于各自的提交、环境和场景。Issue 的关闭与验收是独立状态。[v0.13.1 Release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.13.1)
 
 ## 近期已实现及证据范围
 

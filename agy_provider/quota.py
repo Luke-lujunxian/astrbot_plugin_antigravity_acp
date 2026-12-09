@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import hmac
 import json
-import logging
 import math
 import os
 import re
@@ -250,7 +249,10 @@ def _environment():
 class QuotaService:
     def __init__(self, settings, *, logger=None, is_login_busy=None):
         self.settings = settings
-        self.logger = logger if logger is not None else logging.getLogger(__name__)
+        if logger is None:
+            from astrbot.api import logger
+
+        self.logger = logger
         self._is_login_busy = is_login_busy if is_login_busy is not None else (lambda: False)
         self.version_cache = None
         self.cli_identity = None

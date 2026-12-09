@@ -2,6 +2,16 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.13.1（2026-12-09）
+
+### 中文
+
+- 修复 AstrBot 插件市场审核指出的日志兼容问题。模型档位和额度诊断统一使用 AstrBot 日志接口。
+
+### English
+
+- Fixed the logging compatibility issue flagged by the AstrBot plugin marketplace. Model effort and quota diagnostics now use AstrBot's logger throughout.
+
 ## 0.13.0（2026-12-09）
 
 ### 中文

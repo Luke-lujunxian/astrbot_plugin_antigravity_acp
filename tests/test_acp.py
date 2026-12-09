@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from tests import astrbot_stub  # noqa: F401
 from tests.fixture_env import fake_cli_controls
 
 from agy_provider.config import Settings
@@ -133,10 +134,11 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         receipt = {"configOptions": [{"id": "model", "currentValue": model},
                                      {"id": "thought_level", "currentValue": "low"}]}
         client.set_option = AsyncMock(return_value=receipt)
-        with self.assertLogs("agy_provider.models", level="WARNING") as logs:
+        with patch("astrbot.api.logger") as logger:
             await select(client, result, model + "-high", "low")
         client.set_option.assert_awaited_once_with("thought_level", "low")
-        self.assertNotIn(model, str(logs.output))
+        logger.warning.assert_called_once()
+        self.assertNotIn(model, str(logger.warning.call_args))
         self.assertEqual(client.confirmed_model, model)
         receipt["configOptions"][0]["currentValue"] = model + "-high"
         with self.assertRaises(AgyError) as caught:

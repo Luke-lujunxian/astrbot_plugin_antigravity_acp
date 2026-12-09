@@ -1,5 +1,6 @@
 """版本一致性、分发归档配置、敏感扫描增强与历史二分裁剪等价性测试。"""
 
+import ast
 import json
 import os
 import re
@@ -103,6 +104,23 @@ def _linear_replay_reference(messages: list[dict], budget: int) -> tuple[str, in
 
 
 class ReleaseHygieneTests(unittest.TestCase):
+    def test_runtime_uses_astrbot_logger_instead_of_stdlib_logging(self):
+        sources = [REPO_ROOT / "__init__.py", REPO_ROOT / "main.py",
+                   *sorted((REPO_ROOT / "agy_provider").rglob("*.py"))]
+        for path in sources:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imports = [item.name for item in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                    imports = [node.module]
+                else:
+                    continue
+                self.assertFalse(
+                    any(name.split(".")[0] == "logging" for name in imports),
+                    f"{path.relative_to(REPO_ROOT)}:{node.lineno} must import logger from astrbot.api",
+                )
+
     def test_setup_view_static_dependencies_are_safe_and_archived(self):
         if not shutil.which("git") or not (REPO_ROOT / ".git").exists():
             self.skipTest("需要 Git 工作树以验证真实分发归档")
