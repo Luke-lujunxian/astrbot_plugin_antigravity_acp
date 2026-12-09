@@ -26,7 +26,7 @@
 | #45 超时回填、收尾、防重放 | `python -m unittest tests.test_tool_pipeline tests.test_host_replay tests.test_b06_side_effects -v` |
 | #33 会话和持久历史 | `python -m unittest tests.test_tools_mode tests.test_tool_pipeline tests.test_sessions -v` |
 | #14 / #19 告警与定点 system 兼容 | `python -m unittest tests.test_system_prompt tests.test_safe_mode_rule tests.test_content_429 tests.test_notices tests.test_failure_guard -v` |
-| #24 / #32 当前图片与历史占位 | `python -m unittest tests.test_prompt_images tests.test_media tests.test_b07_b08_regressions -v` |
+| #24 / #32 当前图片与历史占位 | `python -m unittest tests.test_prompt_images tests.test_media tests.test_b07_b08_regressions tests.test_recent_images_and_offload_read -v` |
 | AstrBot 日志与插件市场分发 | `python -m unittest tests.test_acp tests.test_issue38_quota tests.test_release_hygiene -v` |
 | CLI、登录与无生成检测 | `python -m unittest tests.test_acp tests.test_child_env tests.test_process_hardening tests.test_auth_config tests.test_login tests.test_diagnostics tests.test_onboarding tests.test_issue38_quota -v` |
 
@@ -120,6 +120,11 @@ git diff --check
 ### v0.13.1 日志兼容验收
 
 - 模型档位告警与额度诊断使用 AstrBot 日志接口。已用宿主替身验证日志来源，并检查独立预检与 MCP relay 的导入。发布提交 `b807668` 的主分支回归、发布工作流和下载包 SHA-256 校验均通过。[main CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/48301560250) · [发布 CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/48302511781)
+
+### v0.14.0 历史图片回放验收
+
+- **官方 CLI 实测（2026-12-09）**。在 Linux AstrBot 容器用官方 CLI 1.5.27 和候选提交 `ac2b86f` 验证历史图片重建回放。一次生成附带一张仅存在于宿主历史中的合成图片，无历史裁剪。Gemini 4 Hydrogen 正确读出了仅在图中的校验码。发布收尾沿用该历史图片实现。
+- **权限边界**。以同版官方 CLI 在空白隔离目录核对 ACP v1 握手，无生成请求。已验证的协议能力与贡献者实测记录未提供可验证的 MCP 图片到落盘文件关联，本版维持默认拒绝。定向回归覆盖 MCP 单次授权、内嵌返图、文件读取拒绝、扫描错误隔离和关闭时清理。[PR #95](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/95)
 
 ## 交付报告
 

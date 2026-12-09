@@ -11,7 +11,6 @@ from .errors import AgyError
 from .process import cli_version
 
 VERIFIED_READ_VERSIONS = frozenset({"1.5.17", "1.5.18"})
-VERIFIED_OFFLOAD_READ_VERSIONS = frozenset({"1.5.27"})
 SEARCH_ABORTED_NOTICE = "检测到 CLI 联网搜索，已中止本轮；该搜索请求可能已经发出。"
 NON_SEARCH_ABORTED_NOTICE = "检测到 CLI 尝试调用未授权的内置工具，已中止本轮。"
 
@@ -21,9 +20,6 @@ _READ_INT_BOUNDS = {
     "ByteOffset": (0, 100_000_000),
 }
 _READ_ALL_ARGS = frozenset({"Path", *_READ_INT_BOUNDS})
-_OFFLOAD_SESSION_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
-_OFFLOAD_STEP_RE = re.compile(r"[0-9]{1,8}")
-_OFFLOAD_MEDIA_RE = re.compile(r"media_[A-Za-z0-9_-]{1,64}\.(?:png|jpe?g|webp|gif)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -127,11 +123,6 @@ def supports_read(version):
     return sys.platform == "linux" and cli_version(version) in VERIFIED_READ_VERSIONS
 
 
-def supports_offload_read(version):
-    """仅对已实测验证 MCP offload 媒体前置权限协议的 Linux CLI 版本开放。"""
-    return sys.platform == "linux" and cli_version(version) in VERIFIED_OFFLOAD_READ_VERSIONS
-
-
 def builtin_tools_configured(settings) -> bool:
     """判断总闸开启后是否存在可脱离宿主 MCP 独立激活的原生工具。"""
     if not getattr(settings, "enable_tools", False):
@@ -218,70 +209,3 @@ def read_target(call, workspace):
     except (OSError, RuntimeError, ValueError):
         pass
     return None
-
-
-def read_offload_media_target(call, app_dir, session_id):
-    """校验受限的 MCP offload 媒体读取请求，仅放行已验证 Linux 环境下当前会话 .system_generated/steps/<n>/media_*。"""
-    if (
-        sys.platform != "linux"
-        or app_dir is None
-        or not isinstance(session_id, str)
-        or not _OFFLOAD_SESSION_RE.fullmatch(session_id)
-        or session_id in {".", ".."}
-    ):
-        return None
-    args = call.get("rawInput")
-    if (
-        call.get("kind") != "read"
-        or not _valid_read_args(args)
-        or not _valid_read_args(call.get("args"))
-        or read_args_digest(call["args"]) != read_args_digest(args)
-    ):
-        return None
-    raw = args["Path"]
-    if not isinstance(raw, str) or len(raw) > 4096 or call.get("locations") != [{"path": raw}]:
-        return None
-    path = Path(raw)
-    if not path.is_absolute() or str(path) != raw:
-        return None
-    expected_steps = app_dir / "brain" / session_id / ".system_generated" / "steps"
-    if (
-        path.parent.parent != expected_steps
-        or not _OFFLOAD_STEP_RE.fullmatch(path.parent.name)
-        or not _OFFLOAD_MEDIA_RE.fullmatch(path.name)
-    ):
-        return None
-    try:
-        app_stat = app_dir.lstat()
-        if (
-            not stat.S_ISDIR(app_stat.st_mode)
-            or app_dir.is_symlink()
-            or app_dir.resolve(strict=True) != app_dir
-            or app_stat.st_uid != os.getuid()
-            or app_stat.st_mode & 0o077
-        ):
-            return None
-        current = app_dir
-        for component in ("brain", session_id, ".system_generated", "steps", path.parent.name):
-            current = current / component
-            dir_stat = current.lstat()
-            if (
-                not stat.S_ISDIR(dir_stat.st_mode)
-                or current.is_symlink()
-                or dir_stat.st_uid != os.getuid()
-                or dir_stat.st_mode & 0o022
-            ):
-                return None
-        info = path.lstat()
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or path.is_symlink()
-            or info.st_nlink != 1
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o022
-            or path.resolve(strict=True) != path
-        ):
-            return None
-        return raw
-    except (OSError, RuntimeError, ValueError):
-        return None

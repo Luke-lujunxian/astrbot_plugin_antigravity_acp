@@ -167,7 +167,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 - **带图消息报 `IMAGE_PATH 图片不在已授权媒体目录内`**：宿主落盘图片默认在 `data/temp`（Docker 为 `/AstrBot/data/temp`），加入 `media_roots` 后重载插件即可；QQ 直传 HTTP 图片不受此限（[#50](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/50)）。
 - **工具耗时久后报 `TOOL_STALE` / `TOOL_TIMEOUT`**：确认版本 ≥ `v0.8.6`。满足同运行与历史前缀校验的迟到结果将重建一次无工具总结，禁止重复执行工具。详见[宿主工具执行超时后的回填](docs/troubleshooting.md#宿主工具执行超时后的回填)。
 - **同一会话连续出现 `history_rewrite`**：确认版本 ≥ `v0.8.2` 并检查续聊轮是否 `reused=true`；真实历史编辑仍会触发重建。详见[会话复用与历史重写](docs/troubleshooting.md#会话复用与历史重写)。
-- <a id="mcp-image-output"></a>**工具回看图片报 `TOOL_HISTORY`，或模型看不到 MCP 工具返回的图片**：从 `v0.9.0` 起，插件支持 `assistant / tool / user(图片)` 续轮校验及 MCP 图片回传。但在 AGY CLI `1.5.22` 上，已有工具返回的图片被 CLI 转成文件路径、模型看不到图的反馈（[#78](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/78)）。正在验收的读取例外仅面向 Linux 上的官方 AGY CLI `1.5.27`，要求 ACP v1 握手确认服务端身份和版本，并且当前 MCP 轮次已经返回图片。产物归属校验待完成，这项例外尚未发布。用户直接发图走独立链路。
+- <a id="mcp-image-output"></a>**工具回看图片报 `TOOL_HISTORY`，或模型看不到 MCP 工具返回的图片**：从 `v0.9.0` 起，插件支持 `assistant / tool / user(图片)` 续轮校验及 MCP 图片回传。CLI 可能将工具返图保存为本地文件。这些文件仍受原生读取权限限制，模型可能无法看到图片。用户直接发图走独立链路。[#78](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/78)
 - **回复被 `/learn`、`/plan` 等指令块劫持或死循环**：升级至 `v0.9.3+`，已对历史 JSON 包装体转义 `/` 并隔离纯文本命中的注册命令（已知边界见 [`CHANGELOG 0.9.3`](CHANGELOG.md#0932026-11-30)）。
 - **QQ 私聊发送 `/agy cost` 被当成普通聊天**：请在该会话实际使用的 AstrBot 配置「可用插件」中勾选 `astrbot_plugin_antigravity_acp` 并保存后再试。
 

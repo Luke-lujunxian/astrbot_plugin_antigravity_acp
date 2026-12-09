@@ -1,4 +1,4 @@
-"""近期历史图片保留窗口与受限 MCP offload 媒体只读放行测试。"""
+"""近期历史图片回放与 MCP 返图的文件读取边界回归。"""
 
 import asyncio
 import base64
@@ -16,13 +16,12 @@ from unittest.mock import AsyncMock, patch
 from tests import astrbot_stub  # noqa: F401
 from tests.fixture_env import fake_cli_controls
 
-from agy_provider import builtin_tools
-from agy_provider.builtin_tools import BuiltinDenied, read_offload_media_target, supports_offload_read
+from agy_provider.builtin_tools import BuiltinDenied
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
-from agy_provider.media import ImageFingerprints, prepare_media, validate_image
+from agy_provider.media import prepare_media, validate_image
 from agy_provider.messages import digest, normalize, prompt_blocks
-from agy_provider.process import LaunchInfo, _guardrails, launch_args as real_launch_args
+from agy_provider.process import LaunchInfo, launch_args as real_launch_args
 from agy_provider.sessions import Runtime, Session
 from agy_provider.tools import PendingCall, ToolBroker, ToolSnapshot
 from agy_provider.transport import AcpClient
@@ -53,326 +52,124 @@ def _tool(name: str = "echo"):
     )
 
 
-class GuardrailsAndCapabilityOffloadTests(unittest.TestCase):
-    def test_guardrails_copy_requires_verified_offload_flag(self):
-        default_mcp = _guardrails(True, read_allowed=False, search_allowed=False, has_mcp=True)
-        self.assertTrue(default_mcp.startswith("Do not use built-in file tools. "))
-        self.assertNotIn(".system_generated/steps/", default_mcp)
-
-        mcp_offload = _guardrails(
-            True, read_allowed=False, search_allowed=False, has_mcp=True, offload_read_allowed=True
-        )
-        self.assertIn("Do not use built-in file tools", mcp_offload)
-        self.assertIn(".system_generated/steps/", mcp_offload)
-        self.assertIn("newly offloaded media files", mcp_offload)
-
-        mcp_both = _guardrails(
-            True, read_allowed=True, search_allowed=False, has_mcp=True, offload_read_allowed=True
-        )
-        self.assertIn("request read_file for a top-level .txt file", mcp_both)
-        self.assertIn(".system_generated/steps/", mcp_both)
-
-        no_mcp = _guardrails(
-            True, read_allowed=True, search_allowed=False, has_mcp=False, offload_read_allowed=True
-        )
-        self.assertNotIn(".system_generated/steps/", no_mcp)
-
-        no_tools = _guardrails(False, read_allowed=True, has_mcp=True, offload_read_allowed=True)
-        self.assertNotIn(".system_generated/steps/", no_tools)
-        self.assertIn("No tools are available in this session.", no_tools)
-
-    def test_supports_offload_read_gates_platform_and_verified_versions(self):
-        with patch.object(builtin_tools.sys, "platform", "linux"):
-            self.assertTrue(supports_offload_read("1.5.27"))
-            self.assertTrue(supports_offload_read("agy 1.5.27"))
-            self.assertFalse(supports_offload_read("1.5.18"))
-            self.assertFalse(supports_offload_read("1.5.26"))
-            self.assertFalse(supports_offload_read("1.5.28"))
-            self.assertFalse(supports_offload_read("unknown"))
-        for plat in ("win32", "darwin"):
-            with self.subTest(platform=plat), patch.object(builtin_tools.sys, "platform", plat):
-                self.assertFalse(supports_offload_read("1.5.27"))
-                with tempfile.TemporaryDirectory() as tmp:
-                    app_dir = Path(tmp) / "agy"
-                    media = app_dir / "brain" / "sess" / ".system_generated" / "steps" / "1" / "media_0.png"
-                    media.parent.mkdir(parents=True)
-                    media.write_bytes(b"png")
-                    call = {
-                        "kind": "read",
-                        "args": {"Path": str(media)},
-                        "rawInput": {"Path": str(media)},
-                        "locations": [{"path": str(media)}],
-                    }
-                    self.assertIsNone(read_offload_media_target(call, app_dir, "sess"))
-
-
-@unittest.skipUnless(sys.platform == "linux", "Scoped offload media reads are verified only on Linux")
-class OffloadMediaReadPermissionLinuxTests(unittest.IsolatedAsyncioTestCase):
+class McpImageReadBoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="agy-offload-read-")
-        self.addCleanup(self.temp.cleanup)
-        self.home = Path(self.temp.name).resolve()
-        self.app_dir = self.home / "agy"
-        self.app_dir.mkdir(mode=0o700)
-        self.app_dir.chmod(0o700)
-        self.session_id = "sess-offload-1"
-        self.step_dir = self.app_dir / "brain" / self.session_id / ".system_generated" / "steps" / "5"
-        self.step_dir.mkdir(parents=True)
-        self.preexisting_jpg = self.step_dir / "media_preexisting.jpg"
-        self.preexisting_jpg.write_bytes(b"preexisting-bytes")
-        self.preexisting_jpg.chmod(0o644)
-
-        settings = Settings(enable_tools=True, builtin_read_file="deny", tool_max_calls=4, auth_bridge=False)
-        snapshot = ToolSnapshot(SimpleNamespace(tools=[_tool("echo")]))
-        self.broker = ToolBroker(snapshot, settings)
-        self.broker.session_id = self.session_id
-        self.broker.read_offload_root = self.app_dir
-        self.broker.turn_active = True
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        settings = Settings(auth_bridge=False, enable_tools=True, enable_images=True)
+        runtime = Runtime(settings, root)
+        self.addAsyncCleanup(runtime.close)
+        self.session = Session()
+        self.enterContext(patch("agy_provider.transport.stop_process", AsyncMock()))
+        self.addAsyncCleanup(self.session.close)
 
         self.client = AcpClient(settings)
-        self.client.verified_read = False
-        self.client.verified_offload_read = True
-        self.client.tool_broker = self.broker
-        self.client.proc = SimpleNamespace(returncode=None)
-        self.client.active = True
-        self.client.session_id = self.session_id
-        self.client.prompt_deadline = asyncio.get_running_loop().time() + 30
         self.client._write = AsyncMock()
+        with (
+            patch("agy_provider.sessions.discover", AsyncMock(return_value=LaunchInfo("fake", "1.5.27", False))),
+            patch("agy_provider.sessions.AcpClient", return_value=self.client),
+            patch("agy_provider.transport.spawn", AsyncMock(return_value=SimpleNamespace(returncode=None))),
+            patch.object(self.client, "_read", AsyncMock()),
+            patch.object(self.client, "_drain_stderr", AsyncMock()),
+            patch.object(self.client, "request", AsyncMock(side_effect=[
+                {
+                    "protocolVersion": 1,
+                    "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.27"},
+                    "agentCapabilities": {"promptCapabilities": {"image": True}},
+                },
+                {"sessionId": "session"},
+            ])),
+            patch.object(ToolBroker, "start", AsyncMock(return_value={"name": "astrbot"})),
+        ):
+            await runtime.open(self.session, "system", ToolSnapshot(SimpleNamespace(tools=[_tool()])))
+        self.broker = self.session.broker
+        self.image = validate_image(_png_bytes(), "image/png", settings)
+        self.media = self.session.home / "agy" / "brain" / "session" / ".system_generated" / "steps" / "1" / "media_0.png"
+        self.media.parent.mkdir(parents=True)
 
-    def _call(self, path: Path | str, *, ident: str = "read-off-1", status: str = "pending", locations=None, args=None, raw_input=None):
-        raw = str(path)
-        raw_in = {"Path": raw} if raw_input is None else raw_input
-        ar = {"Path": raw} if args is None else args
+    def _update(self, call):
+        self.client._on_update({
+            "sessionId": self.client.session_id,
+            "update": {"sessionUpdate": "tool_call", **call},
+        })
+
+    async def _permission(self, call):
+        await self.client._reject_request({
+            "id": "permission",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": self.client.session_id,
+                "toolCall": call,
+                "options": [{"optionId": "once", "kind": "allow_once"}],
+            },
+        })
+        return self.client._write.call_args.args[0]["result"]["outcome"]
+
+    def _read_call(self):
+        path = str(self.media)
         return {
-            "toolCallId": ident,
-            "name": "read_file",
-            "kind": "read",
-            "status": status,
-            "args": ar,
-            "rawInput": raw_in,
-            "locations": [{"path": raw}] if locations is None else locations,
+            "toolCallId": "read-1", "name": "read_file", "kind": "read", "status": "pending",
+            "args": {"Path": path}, "rawInput": {"Path": path}, "locations": [{"path": path}],
         }
 
-    def _resolve_mcp_image(self, call_id: str):
-        call = PendingCall(call_id, "echo", {}, asyncio.get_running_loop().create_future(), delivered=True)
-        self.broker.pending[call_id] = call
-        png_b64 = base64.b64encode(_png_bytes()).decode("ascii")
-        self.broker.resolve(
-            call_id,
-            "Image cached",
-            attachments=[{"type": "image", "mimeType": "image/png", "data": png_b64}],
-        )
+    def _handed_off_image_call(self):
+        call = PendingCall("mcp-1", "echo", {}, asyncio.get_running_loop().create_future(), delivered=True)
+        self.broker.pending[call.id] = call
+        return call
 
-    async def test_offload_denied_before_mcp_image_and_denies_preexisting_files(self):
-        # 1. Before any MCP image result, offload read must be denied immediately
-        with self.assertRaises(BuiltinDenied):
-            self.client._on_update({
-                "sessionId": self.session_id,
-                "update": {"sessionUpdate": "tool_call", **self._call(self.preexisting_jpg, ident="early-1", status="in_progress")},
-            })
+    async def test_inline_delivery_grants_mcp_transit_but_keeps_media_read_denied(self):
+        agents = (self.session.home / "workspace" / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("You may call the session MCP tools", agents)
+        self.assertIn("Do not use built-in file tools.", agents)
+        self.assertNotIn(".system_generated", agents)
+        self.assertIsNone(self.broker.read_workspace)
 
-        # 2. MCP image result arrives -> captures preexisting snapshot baseline and arms 1 grant
-        self._resolve_mcp_image("mcp-1")
-        self.assertEqual(self.broker.offload_media_remaining, 1)
+        denied = {"outcome": "cancelled"}
+        read = self._read_call()
+        mcp = {"toolCallId": "mcp-1", "name": "mcp_astrbot_echo", "status": "pending"}
 
-        # Pre-existing compliant file created BEFORE MCP image result stays denied
-        with self.assertRaises(BuiltinDenied):
-            self.client._on_update({
-                "sessionId": self.session_id,
-                "update": {"sessionUpdate": "tool_call", **self._call(self.preexisting_jpg, ident="old-1", status="in_progress")},
-            })
+        async def complete_prompt(method, params, timeout):
+            self.assertEqual(method, "session/prompt")
+            self.assertEqual(await self._permission(read), denied)
+            self._update(mcp)
+            self.assertEqual(await self._permission(mcp), {"outcome": "selected", "optionId": "once"})
+            self.assertFalse(self.broker.pending)
+            call = self._handed_off_image_call()
+            self.broker.resolve(call.id, "image result", attachments=[self.image])
+            self.assertEqual(call.future.result()["content"][1:], [self.image])
+            self.broker.pending.pop(call.id)
 
-        # 3. Newly created offload media AFTER MCP image result succeeds once
-        media_new = self.step_dir / "media_0.jpg"
-        media_new.write_bytes(b"new-offloaded-image")
-        media_new.chmod(0o644)
-        self.client._on_update({
-            "sessionId": self.session_id,
-            "update": {"sessionUpdate": "tool_call", **self._call(media_new, ident="new-1", status="in_progress")},
-        })
-        self.client._on_update({
-            "sessionId": self.session_id,
-            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "new-1", "name": "read_file", "status": "pending"},
-        })
-        await self.client._reject_request({
-            "jsonrpc": "2.0",
-            "id": "perm-new-1",
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": self.session_id,
-                "toolCall": self._call(media_new, ident="new-1", status="pending"),
-                "options": [{"optionId": "allow-once", "kind": "allow_once"}],
-            },
-        })
-        self.assertEqual(
-            self.client._write.call_args.args[0]["result"],
-            {"outcome": {"outcome": "selected", "optionId": "allow-once"}},
-        )
-        self.assertEqual(self.broker.count, 1)
-        self.assertEqual(self.broker.offload_media_remaining, 0)
+            self.media.write_bytes(_png_bytes())
+            with self.assertRaises(BuiltinDenied):
+                self._update(read)
+            self.assertEqual(await self._permission(read), denied)
+            self.assertEqual(await self._permission(mcp), denied)
+            return {"stopReason": "end_turn"}
 
-        # Post-grant status updates (completed) for granted ID succeed even when remaining == 0
-        self.client._on_update({
-            "sessionId": self.session_id,
-            "update": {"sessionUpdate": "tool_call_update", **self._call(media_new, ident="new-1", status="completed")},
-        })
-
-        # 4. A second offload file without another MCP image return is denied (quota exhausted)
-        media_extra = self.step_dir / "media_1.png"
-        media_extra.write_bytes(b"extra-img")
-        media_extra.chmod(0o644)
-        with self.assertRaises(BuiltinDenied):
-            self.client._on_update({
-                "sessionId": self.session_id,
-                "update": {"sessionUpdate": "tool_call", **self._call(media_extra, ident="extra-1", status="in_progress")},
-            })
-
-        # 5. Another MCP image return arms remaining again and requires verified_offload_read
-        self._resolve_mcp_image("mcp-2")
-        self.client.verified_offload_read = False
-        self.client._on_update({
-            "sessionId": self.session_id,
-            "update": {"sessionUpdate": "tool_call", **self._call(media_extra, ident="unverified-1", status="pending")},
-        })
-        await self.client._reject_request({
-            "jsonrpc": "2.0",
-            "id": "perm-unverified",
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": self.session_id,
-                "toolCall": self._call(media_extra, ident="unverified-1", status="pending"),
-                "options": [{"optionId": "allow-once", "kind": "allow_once"}],
-            },
-        })
-        self.assertEqual(
-            self.client._write.call_args.args[0]["result"],
-            {"outcome": {"outcome": "cancelled"}},
-        )
-
-    async def test_rejects_unauthorized_paths_symlinks_hardlinks_and_tampered_args(self):
-        self._resolve_mcp_image("mcp-sec")
-        oauth = self.app_dir / "antigravity-oauth-token"
-        oauth.write_text("SECRET", encoding="utf-8")
-        transcript = self.app_dir / "brain" / self.session_id / ".system_generated" / "logs" / "transcript.jsonl"
-        transcript.parent.mkdir(parents=True, exist_ok=True)
-        transcript.write_text("{}", encoding="utf-8")
-        other_sess_media = self.app_dir / "brain" / "other-session" / ".system_generated" / "steps" / "1" / "media_0.png"
-        other_sess_media.parent.mkdir(parents=True, exist_ok=True)
-        other_sess_media.write_bytes(b"png")
-        bad_step_media = self.app_dir / "brain" / self.session_id / ".system_generated" / "steps" / "abc" / "media_0.png"
-        bad_step_media.parent.mkdir(parents=True, exist_ok=True)
-        bad_step_media.write_bytes(b"png")
-        non_media_in_step = self.step_dir / "notes.txt"
-        non_media_in_step.write_text("hi", encoding="utf-8")
-        outside = self.home / "outside.png"
-        outside.write_bytes(b"png")
-        sym_media = self.step_dir / "media_sym.png"
-        sym_media.symlink_to(outside)
-        link_media = self.step_dir / "media_link.png"
-        os.link(outside, link_media)
-
-        media_ok = self.step_dir / "media_ok.png"
-        media_ok.write_bytes(b"png")
-        media_ok.chmod(0o644)
-
-        for bad_path in (
-            oauth,
-            self.app_dir / "settings.json",
-            transcript,
-            other_sess_media,
-            bad_step_media,
-            non_media_in_step,
-            outside,
-            sym_media,
-            link_media,
-            f"file://{media_ok}",
-            str(self.step_dir / ".." / "5" / "media_ok.png"),
-        ):
-            with self.subTest(bad_path=str(bad_path)):
-                self.assertIsNone(
-                    read_offload_media_target(self._call(bad_path), self.app_dir, self.session_id)
-                )
-                with self.assertRaises(BuiltinDenied):
-                    self.broker.observe({"sessionUpdate": "tool_call", **self._call(bad_path)})
-
-        self.step_dir.chmod(0o777)
-        try:
-            self.assertIsNone(read_offload_media_target(self._call(media_ok), self.app_dir, self.session_id))
-        finally:
-            self.step_dir.chmod(0o755)
-
-        self.client._on_update({
-            "sessionId": self.session_id,
-            "update": {"sessionUpdate": "tool_call", **self._call(media_ok, ident="tamper", status="pending")},
-        })
-        await self.client._reject_request({
-            "jsonrpc": "2.0",
-            "id": "perm-tamper",
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": self.session_id,
-                "toolCall": self._call(
-                    media_ok,
-                    ident="tamper",
-                    status="pending",
-                    args={"Path": str(media_ok), "ByteOffset": 0},
-                    raw_input={"Path": str(media_ok), "ByteOffset": 0},
-                ),
-                "options": [{"optionId": "allow", "kind": "allow_once"}],
-            },
-        })
-        self.assertEqual(self.client._write.call_args.args[0]["result"], {"outcome": {"outcome": "cancelled"}})
+        with patch.object(self.client, "request", side_effect=complete_prompt):
+            self.assertEqual([event.kind async for event in self.client.generate("test")], ["done"])
+        self.assertFalse(self.broker.turn_active)
+        self.assertEqual(await self._permission(read), denied)
+        self.assertFalse(self.broker.read_calls)
         self.assertEqual(self.broker.count, 0)
 
-    async def test_runtime_open_gates_offload_root_by_version_verified_and_mcp(self):
-        settings = Settings(enable_tools=True, builtin_read_file="deny", auth_bridge=False)
-        runtime = Runtime(settings, self.home / "rt")
-        self.addAsyncCleanup(runtime.close)
+    async def test_image_delivery_ignores_offload_scan_errors(self):
+        call = self._handed_off_image_call()
+        with patch("agy_provider.tools.os.scandir", side_effect=OSError("synthetic")) as scan:
+            self.broker.resolve(call.id, "image result", attachments=[self.image])
+        scan.assert_not_called()
+        self.assertEqual(call.future.result()["content"][1:], [self.image])
 
-        for cli_ver, verified_offload, with_mcp, expect_root in (
-            ("1.5.27", True, True, True),
-            ("1.5.27", False, True, False),
-            ("1.5.18", False, True, False),
-            ("1.5.26", False, True, False),
-            ("1.5.27", True, False, False),
-        ):
-            with self.subTest(cli_ver=cli_ver, verified_offload=verified_offload, with_mcp=with_mcp):
-                session = Session()
-                fake_client = SimpleNamespace(
-                    verified_read=False,
-                    verified_offload_read=verified_offload,
-                    session_id="sess-gate",
-                    start=AsyncMock(),
-                    new_session=AsyncMock(return_value={"models": {"availableModels": []}}),
-                    close=AsyncMock(),
-                )
-                rt = (
-                    runtime
-                    if with_mcp
-                    else Runtime(Settings(enable_tools=True, builtin_search_web="allow", auth_bridge=False), self.home / "rt-nomcp")
-                )
-                if not with_mcp:
-                    self.addAsyncCleanup(rt.close)
-                with (
-                    patch("agy_provider.sessions.discover", AsyncMock(return_value=LaunchInfo("fake", cli_ver, False))),
-                    patch("agy_provider.sessions.AcpClient", return_value=fake_client),
-                    patch.object(ToolBroker, "start", AsyncMock(return_value={"name": "astrbot"})),
-                ):
-                    await rt.open(
-                        session,
-                        "sys",
-                        ToolSnapshot(SimpleNamespace(tools=[_tool("echo")])) if with_mcp else ToolSnapshot(None),
-                        allow_builtins=not with_mcp,
-                    )
-                agents_md = (session.home / "workspace" / "AGENTS.md").read_text(encoding="utf-8")
-                if expect_root:
-                    self.assertEqual(session.broker.read_offload_root, (session.home / "agy").resolve())
-                    self.assertIn(".system_generated/steps/", agents_md)
-                else:
-                    self.assertIsNone(session.broker.read_offload_root)
-                    if cli_ver != "1.5.27" or not with_mcp:
-                        self.assertNotIn(".system_generated/steps/", agents_md)
-                await session.close()
+    async def test_closed_session_rejects_late_image_and_removes_private_media(self):
+        call = self._handed_off_image_call()
+        home = self.session.home
+        self.media.write_bytes(_png_bytes())
+        await self.session.close()
+        self.assertFalse(home.exists())
+        self.assertTrue(call.future.cancelled())
+        with self.assertRaises(AgyError) as caught:
+            self.broker.resolve(call.id, "late image", attachments=[self.image])
+        self.assertEqual(caught.exception.code, "TOOL_STALE")
+        self.assertEqual(await self._permission(self._read_call()), {"outcome": "cancelled"})
 
 
 class RecentHistoricalImagesTests(unittest.IsolatedAsyncioTestCase):

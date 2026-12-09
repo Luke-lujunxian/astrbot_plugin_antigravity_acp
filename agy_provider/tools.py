@@ -23,7 +23,6 @@ from .builtin_tools import (
     BuiltinDenied,
     is_known_builtin,
     read_args_digest,
-    read_offload_media_target,
     read_target,
 )
 from .config import Settings
@@ -900,10 +899,6 @@ class ToolBroker:
         self.tasks = set()
         self.notifications = {}
         self.read_workspace = None
-        self.read_offload_root = None
-        self.offload_media_remaining = 0
-        self.offload_preexisting: dict[str, tuple[int, int, int, int]] = {}
-        self._offload_baseline_captured = False
         self.read_calls = {}
         self.read_args = {}
         self.read_decisions = {}
@@ -1195,59 +1190,8 @@ class ToolBroker:
             raise AgyError("TOOL_STALE", "工具结果迟到或重复。")
         blocks, text_size = self.build_result_blocks(content, attachments=attachments)
         self.result_bytes += text_size
-        image_count = sum(1 for block in blocks if block.get("type") == "image")
-        if image_count:
-            self.arm_offload_media(image_count)
         call.state = "completed"
         call.future.set_result({"content": blocks, "isError": False})
-
-    def reset_offload_media(self) -> None:
-        self.offload_media_remaining = 0
-        self.offload_preexisting.clear()
-        self._offload_baseline_captured = False
-
-    def _snapshot_offload_steps(self) -> dict[str, tuple[int, int, int, int]]:
-        snapshot: dict[str, tuple[int, int, int, int]] = {}
-        if self.read_offload_root is None or not isinstance(self.session_id, str) or not self.session_id:
-            return snapshot
-        steps_dir = self.read_offload_root / "brain" / self.session_id / ".system_generated" / "steps"
-        try:
-            with os.scandir(steps_dir) as step_entries:
-                for step_entry in step_entries:
-                    if not step_entry.name.isdigit() or not step_entry.is_dir(follow_symlinks=False):
-                        continue
-                    with os.scandir(step_entry.path) as media_entries:
-                        for media_entry in media_entries:
-                            if not media_entry.is_file(follow_symlinks=False):
-                                continue
-                            st = media_entry.stat(follow_symlinks=False)
-                            snapshot[media_entry.path] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-                            if len(snapshot) >= 512:
-                                return snapshot
-        except OSError:
-            pass
-        return snapshot
-
-    def arm_offload_media(self, count: int) -> None:
-        if count > 0 and self.read_offload_root is not None:
-            if not self._offload_baseline_captured:
-                self.offload_preexisting = self._snapshot_offload_steps()
-                self._offload_baseline_captured = True
-            self.offload_media_remaining += count
-
-    def offload_media_allowed(self, target: str) -> bool:
-        if self.offload_media_remaining <= 0:
-            return False
-        try:
-            st = Path(target).lstat()
-        except OSError:
-            return False
-        stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-        return self.offload_preexisting.get(target) != stamp
-
-    def consume_offload_media_grant(self) -> None:
-        if self.offload_media_remaining > 0:
-            self.offload_media_remaining -= 1
 
     def build_result_blocks(self, content, *, attachments: list[dict] | None = None):
         blocks = [{"type": "text", "text": content}]
@@ -1290,7 +1234,7 @@ class ToolBroker:
         return len(self.notifications) + len(self.read_calls) + len(self.search_calls)
 
     def observe_read(self, update, ident, raw_name):
-        if not self.read_workspace and not self.read_offload_root:
+        if not self.read_workspace:
             raise BuiltinDenied()
         previous = self.read_calls.get(ident)
         if not ident or len(ident) > 256 or ident in self.notifications or raw_name not in ("read_file", None):
@@ -1308,31 +1252,16 @@ class ToolBroker:
             raise BuiltinDenied()
         if status == "completed" and not self.read_decisions.get(ident):
             raise BuiltinDenied()
-        target = None
-        scope = None
+        target = read_target(update, self.read_workspace)
+        args_key = read_args_digest(update.get("rawInput"))
         if previous and not any(k in update for k in ("rawInput", "args", "locations")):
             target = previous[0]
-            scope = previous[2] if len(previous) >= 3 else "workspace"
             args_key = self.read_args.get(ident)
-        else:
-            if self.read_workspace:
-                ws_target = read_target(update, self.read_workspace)
-                if ws_target is not None:
-                    target, scope = ws_target, "workspace"
-            if target is None and self.read_offload_root:
-                off_target = read_offload_media_target(update, self.read_offload_root, self.session_id)
-                if off_target is not None and (
-                    self.read_decisions.get(ident) or self.offload_media_allowed(off_target)
-                ):
-                    target, scope = off_target, "offload_media"
-            args_key = read_args_digest(update.get("rawInput"))
-        if target is None or (
-            previous and (previous[0] != target or (len(previous) >= 3 and previous[2] != scope))
-        ):
+        if target is None or (previous and previous[0] != target):
             raise BuiltinDenied()
         if previous and ident in self.read_args and args_key != self.read_args[ident]:
             raise BuiltinDenied()
-        self.read_calls[ident] = (target, status, scope)
+        self.read_calls[ident] = (target, status)
         if args_key is not None:
             self.read_args[ident] = args_key
 
