@@ -488,10 +488,11 @@ def _inline_history_digest(encoded):
 
 
 class _Images:
-    def __init__(self, settings, cache, scope):
+    def __init__(self, settings, cache, scope, *, deadline: float | None = None):
         self.settings = settings
         self.cache = cache
         self.scope = scope
+        self.deadline = deadline
         self.history = {}
         self.sources = {}
         self.unique = {}
@@ -539,14 +540,16 @@ class _Images:
         else:
             data, stamp = await _worker(_local, _local_source(source), self.settings)
             cache_key = (cache_key, stamp)
-        block = await _worker(validate_image, data, declared, self.settings)
         identity = hashlib.sha256(data).digest()
-        if identity not in self.unique:
+        is_new = identity not in self.unique
+        if is_new:
             if len(self.unique) >= self.settings.image_max_count:
                 raise _error("IMAGE_COUNT", "图片数量超过预算。")
-            self.byte_count += len(data)
-            if self.byte_count > self.settings.image_max_bytes:
+            if self.byte_count + len(data) > self.settings.image_max_bytes:
                 raise _error("IMAGE_BYTES", "图片总量超过字节预算。")
+        block = await _worker(validate_image, data, declared, self.settings)
+        if is_new:
+            self.byte_count += len(data)
             self.unique[identity] = block
         block = self.unique[identity]
         self.cache.remember(cache_key, digest(block))
@@ -555,13 +558,6 @@ class _Images:
 
     def _key(self, source, declared):
         return (self.scope, declared, hashlib.sha256(source.encode("utf-8", "surrogatepass")).digest())
-
-    async def historical(self, source, declared):
-        try:
-            async with asyncio.timeout(self.settings.image_timeout):
-                return await self._historical(source, _declared_mime(declared))
-        except TimeoutError:
-            raise _error("IMAGE_TIMEOUT", "图片元数据读取超时。") from None
 
     async def _historical(self, source, declared):
         if not isinstance(source, str):
@@ -592,10 +588,77 @@ class _Images:
         self.history[key] = part
         return part
 
-    async def parts(self, value, *, allow_images=True, historical=False, dedupe=True):
+    async def _historical_safe(self, source, declared):
+        if not isinstance(source, str):
+            raise _error()
+        declared_norm = None
+        try:
+            declared_norm = _declared_mime(declared)
+        except AgyError:
+            pass
+        key = self._key(source, declared_norm)
+        if key in self.history:
+            return self.history[key]
+        timeout_budget = self.settings.image_timeout
+        if self.deadline is not None:
+            timeout_budget = min(timeout_budget, self.deadline - asyncio.get_running_loop().time())
+        if timeout_budget > 0:
+            try:
+                async with asyncio.timeout(timeout_budget):
+                    return await self._historical(source, declared_norm)
+            except (TimeoutError, AgyError, OSError, ValueError):
+                pass
+        identity = self.cache.entries.get(key)
+        try:
+            if identity is None and len(source) <= self.settings.image_max_bytes * 4 // 3 + 256:
+                if declared_norm is not None:
+                    identity = _inline_history_digest(source)
+                elif source.startswith("data:"):
+                    meta, sep, encoded = source.partition(",")
+                    if sep and meta.endswith(";base64") and meta[5:-7] in MIMES:
+                        identity = _inline_history_digest(encoded)
+        except (ValueError, binascii.Error):
+            identity = None
+        identity = identity or digest(["reference", key[-1].hex(), declared_norm, None])
+        part = {"type": "historical_image", "image_sha256": identity}
+        self.history[key] = part
+        return part
+
+    async def recent_block(self, source, declared=None):
+        """Best-effort loader for retained historical user turns; never hits remote URLs or fails the current turn."""
+        if not isinstance(source, str):
+            raise _error()
+        try:
+            declared_norm = _declared_mime(declared)
+        except AgyError:
+            return await self._historical_safe(source, declared)
+        key = (source, declared_norm)
+        if key in self.sources:
+            return self.sources[key]
+        if declared_norm is None and source.startswith(("http://", "https://")):
+            return await self._historical_safe(source, declared)
+        if (
+            len(self.unique) >= self.settings.image_max_count
+            or self.byte_count >= self.settings.image_max_bytes
+            or len(self.sources) >= self.settings.image_max_count * 4
+        ):
+            return await self._historical_safe(source, declared)
+        timeout_budget = self.settings.image_timeout
+        if self.deadline is not None:
+            timeout_budget = self.deadline - asyncio.get_running_loop().time()
+            if timeout_budget <= 0:
+                return await self._historical_safe(source, declared)
+            timeout_budget = min(timeout_budget, self.settings.image_timeout)
+        try:
+            async with asyncio.timeout(timeout_budget):
+                return await self._block(source, declared_norm)
+        except (TimeoutError, AgyError, OSError, ValueError):
+            return await self._historical_safe(source, declared)
+
+    async def parts(self, value, *, allow_images=True, historical=False, best_effort=False, dedupe=True):
         if not isinstance(value, list):
             return value
-        result, seen = [], set()
+        result, seen = [], {}
         for raw in value:
             part = raw.model_dump() if hasattr(raw, "model_dump") else raw
             if not isinstance(part, dict):
@@ -608,19 +671,38 @@ class _Images:
             if kind == "image_url":
                 item = part.get("image_url")
                 source = item.get("url") if isinstance(item, dict) else None
-                part = await self.historical(source, None) if historical else await self.block(source)
+                if historical:
+                    part = await self._historical_safe(source, None)
+                elif best_effort:
+                    part = await self.recent_block(source, None)
+                else:
+                    part = await self.block(source)
             elif kind == "image":
                 if not isinstance(part.get("mimeType"), str):
                     raise _error("IMAGE_MIME", "图片块缺少 MIME。")
-                load = self.historical if historical else self.block
+                load = (
+                    self._historical_safe
+                    if historical
+                    else (self.recent_block if best_effort else self.block)
+                )
                 part = await load(part.get("data"), part["mimeType"])
             elif kind not in {"text", "think"}:
                 raise _error("UNSUPPORTED", "音频、视频、PDF 及未知内容块尚未支持。")
             if dedupe and part.get("type") in {"image", "historical_image"}:
-                identity = part.get("image_sha256") or part["data"]
+                identity = (
+                    part["image_sha256"]
+                    if part.get("type") == "historical_image"
+                    else digest(part)
+                )
                 if identity in seen:
+                    prev_index = seen[identity]
+                    if (
+                        result[prev_index].get("type") == "historical_image"
+                        and part.get("type") == "image"
+                    ):
+                        result[prev_index] = dict(part)
                     continue
-                seen.add(identity)
+                seen[identity] = len(result)
             result.append(dict(part))
         return result
 
@@ -664,11 +746,44 @@ async def prepare_media(contexts, prompt, extra_parts, image_urls, settings, *, 
         and raw_list[index - 1].get("role") == "tool"
         and tool_continuation_tail(raw_list[index - 2 : index + 1], stage="raw") is not None
     }
+    user_indices = [
+        i for i, m in enumerate(raw_list)
+        if m.get("role") == "user" and i not in tool_image_indices
+    ]
+    current_index = len(raw_list) - 1 if (prompt is None and raw_list) else None
+    keep_turns = getattr(settings, "keep_recent_image_turns", 0)
+    prior_user_indices = [i for i in user_indices if i != current_index]
+    retained_history_indices = (
+        set(prior_user_indices[-keep_turns:])
+        if keep_turns > 0 and settings.enable_images
+        else set()
+    )
+    history_images = _Images(
+        settings,
+        cache,
+        scope,
+        deadline=asyncio.get_running_loop().time() + settings.image_timeout,
+    )
+    # Load retained historical turns newest-first on a separate budget so
+    # earlier history cannot starve current-turn images, and failures degrade
+    # gracefully to historical_image placeholders.
+    for index in sorted(retained_history_indices, reverse=True):
+        message = raw_list[index]
+        message["content"] = await history_images.parts(
+            message.get("content"),
+            allow_images=True,
+            historical=False,
+            best_effort=True,
+            dedupe=True,
+        )
     for index, message in enumerate(raw_list):
-        message["content"] = await images.parts(
+        if index in retained_history_indices:
+            continue
+        historical = index != current_index
+        loader = history_images if historical else images
+        message["content"] = await loader.parts(
             message.get("content"), allow_images=message.get("role") == "user",
-            historical=prompt is not None or index != len(raw_list) - 1,
-            dedupe=index not in tool_image_indices,
+            historical=historical, dedupe=index not in tool_image_indices,
         )
     extra_images = _Images(settings, cache, scope) if raw_tail is not None else images
     extras = await extra_images.parts(extra_parts or [])
@@ -697,7 +812,11 @@ async def prepare_media(contexts, prompt, extra_parts, image_urls, settings, *, 
                 ), None)
                 content = latest_user.get("content") if latest_user else None
                 known = (
-                    {part["image_sha256"] for part in content if part.get("type") == "historical_image"}
+                    {
+                        part["image_sha256"] if part.get("type") == "historical_image" else digest(part)
+                        for part in content
+                        if part.get("type") in {"historical_image", "image"}
+                    }
                     if isinstance(content, list)
                     else set()
                 )

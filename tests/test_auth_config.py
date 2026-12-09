@@ -196,9 +196,14 @@ class ConfigTests(unittest.TestCase):
             {"quota_cooldown": -1},
             {"quota_cooldown": 301},
             {"quota_cooldown": False},
+            {"keep_recent_image_turns": -1},
+            {"keep_recent_image_turns": 9},
+            {"keep_recent_image_turns": True},
         ):
             with self.assertRaises(AgyError):
                 Settings.from_dict(bad)
+        self.assertEqual(Settings().keep_recent_image_turns, 2)
+        self.assertEqual(Settings.from_dict({"keep_recent_image_turns": 0}).keep_recent_image_turns, 0)
 
     def test_schema_sliders_match_runtime_limits(self):
         schema = json.loads(
@@ -211,7 +216,7 @@ class ConfigTests(unittest.TestCase):
             for key, item in schema.items()
             if item.get("type") == "int"
         }
-        self.assertEqual(len(sliders), 22)
+        self.assertEqual(len(sliders), 23)
         for key, slider in sliders.items():
             low, high = slider["min"], slider["max"]
             base = {"max_sessions": 16} if key == "max_concurrent" else {}

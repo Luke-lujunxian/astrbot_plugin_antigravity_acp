@@ -875,9 +875,15 @@ class Runtime:
                     replay_bytes = 0
                 else:
                     turn_index = 1
+                    protected = (
+                        protected_tail.tool_index
+                        if protected_tail and (late_tool_result or finalizing)
+                        else None
+                    )
                     prompt, omitted = prompt_blocks(
                         request.messages, self.settings.history_bytes,
-                        protected_tool=protected_tail.tool_index if protected_tail and (late_tool_result or finalizing) else None,
+                        protected_tool=protected,
+                        keep_recent_image_turns=self.settings.keep_recent_image_turns,
                     )
                     sent_start = omitted
                     replay_bytes = sum(
@@ -910,6 +916,39 @@ class Runtime:
                     session.system_structured = request.system_structured
                     session.model, session.effort = model, effort
                     session.had_transient = False
+
+                assert session.client
+                if any(
+                    p.get("type") == "image" for p in prompt
+                ) and not image_capability(session.client.capabilities):
+                    if not decision.reuse and self.settings.keep_recent_image_turns > 0:
+                        protected = (
+                            protected_tail.tool_index
+                            if protected_tail and (late_tool_result or finalizing)
+                            else None
+                        )
+                        fallback_prompt, fallback_omitted = prompt_blocks(
+                            request.messages,
+                            self.settings.history_bytes,
+                            protected_tool=protected,
+                            keep_recent_image_turns=0,
+                        )
+                        if any(p.get("type") == "image" for p in fallback_prompt):
+                            raise AgyError(
+                                "IMAGE_CAPABILITY", "当前 CLI/model 没有声明图片输入能力。"
+                            )
+                        prompt = fallback_prompt
+                        omitted = fallback_omitted
+                        sent_start = omitted
+                        replay_bytes = sum(
+                            len(block.get("text", "").encode())
+                            for block in prompt
+                            if block.get("type") == "text"
+                        )
+                    else:
+                        raise AgyError(
+                            "IMAGE_CAPABILITY", "当前 CLI/model 没有声明图片输入能力。"
+                        )
 
                 local_meter.mode = "tools" if session.broker is not None else "chat"
 
@@ -954,13 +993,6 @@ class Runtime:
                     yield Event("history_trimmed", result={"omitted_messages": omitted})
                     if self.stopped:
                         raise AgyError("CLOSED", "插件已停用。")
-                assert session.client
-                if any(
-                    p.get("type") == "image" for p in prompt
-                ) and not image_capability(session.client.capabilities):
-                    raise AgyError(
-                        "IMAGE_CAPABILITY", "当前 CLI/model 没有声明图片输入能力。"
-                    )
                 client, broker = session.client, session.broker
                 client.on_auto_builtin = local_meter.mark_auto_builtin_possible
                 if broker:

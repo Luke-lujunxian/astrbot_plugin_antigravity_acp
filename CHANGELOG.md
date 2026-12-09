@@ -2,6 +2,18 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.14.0（2026-12-09）
+
+### 中文
+
+- 启用图片输入后，重建会话可在预算内附上近期历史用户消息的图片。默认保留最近 2 轮，设为 0 时历史图片仅保留哈希占位。历史链接不会重新下载，历史文本优先保留。感谢 @maolbsMd 提供实现和回归测试。[#95](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/95)
+- CLI 落盘的 MCP 工具图片继续受默认拒绝的文件读取策略保护。
+
+### English
+
+- With image input enabled, rebuilt sessions can replay images from recent user messages when the budget allows. The default window is two turns. Set it to 0 to keep only image hashes in replayed history. Historical URLs are never downloaded, and text history takes priority. Thanks to @maolbsMd for the implementation and regression tests. [#95](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/95)
+- The default-deny file-read policy continues to protect MCP images saved to disk by the CLI.
+
 ## 0.13.3（2026-12-09）
 
 ### 中文

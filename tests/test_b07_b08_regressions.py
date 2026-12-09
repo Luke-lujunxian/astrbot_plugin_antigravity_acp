@@ -60,7 +60,7 @@ class MediaB07Tests(unittest.IsolatedAsyncioTestCase):
         return Settings(**base)
 
     async def test_b07_9_historical_with_0_current_passes_but_9_current_rejects(self):
-        settings = self._settings(image_max_count=8)
+        settings = self._settings(image_max_count=8, keep_recent_image_turns=0)
         contexts = []
         for idx in range(9):
             url = _png_data_url(rgb=(idx + 1, 20, 30))
@@ -145,7 +145,7 @@ class MediaB07Tests(unittest.IsolatedAsyncioTestCase):
     async def test_b07_image_fingerprints_cache_hit_rewrite_invalidation_and_restart(self):
         if sys.platform == "win32" or not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
             self.skipTest("本地媒体读取需要 O_NOFOLLOW/dir_fd 安全接口，Windows 上产品按设计 fail-closed")
-        settings = self._settings()
+        settings = self._settings(keep_recent_image_turns=0)
         img_file = self.media_dir / "photo.png"
         bytes_v1 = _png_bytes(width=2, height=2, rgb=(1, 2, 3))
         img_file.write_bytes(bytes_v1)
@@ -182,7 +182,7 @@ class MediaB07Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(extras_resent[0]["type"], "image")
 
     async def test_b07_continuation_marker_smuggling_rejected_but_known_resend_allowed(self):
-        settings = self._settings()
+        settings = self._settings(keep_recent_image_turns=0)
         url_cur = _png_data_url(rgb=(11, 22, 33))
         url_smuggled = _png_data_url(rgb=(44, 55, 66))
         call = {"id": "c-1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}

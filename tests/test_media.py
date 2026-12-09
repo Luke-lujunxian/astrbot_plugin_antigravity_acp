@@ -235,7 +235,7 @@ class PngMediaTests(unittest.TestCase):
 
 class DeclaredMimeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.settings = Settings(enable_images=True, image_max_count=1)
+        self.settings = Settings(enable_images=True, image_max_count=1, keep_recent_image_turns=0)
 
     async def test_inline_mislabels_dedupe_and_keep_historical_identity(self):
         for data, actual, declared in (

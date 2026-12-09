@@ -744,7 +744,7 @@ def _bounded_history_prefix(
     return f"{start}{omitted}{middle}{body}{end}", omitted
 
 
-def prompt_blocks(messages, budget, *, protected_tool=None):
+def prompt_blocks(messages, budget, *, protected_tool=None, keep_recent_image_turns=0):
     """Keep the current question/attachments intact. Quote tool results as data."""
     if all(isinstance(m["content"], str) and not m.get("tool_calls")
            and m["role"] != "tool" for m in messages) and messages[-1]["role"] == "user":
@@ -765,6 +765,9 @@ def prompt_blocks(messages, budget, *, protected_tool=None):
                 if identity in seen:
                     continue
                 seen.add(identity)
+            elif part["type"] == "historical_image" and current < len(messages) - 1:
+                # A tool result can follow a user turn whose image is unavailable.
+                continue
             elif part["type"] != "text":
                 raise AgyError("INPUT", "当前附件必须通过媒体校验。")
             blocks.append(part)
@@ -789,7 +792,48 @@ def prompt_blocks(messages, budget, *, protected_tool=None):
     if result is None:
         raise AgyError("INPUT_LIMIT", "当前输入已占满预算，无法附加历史截断标记。")
     prefix, omitted = result
-    if blocks and blocks[0]["type"] == "text":
+
+    # 裁剪先保完整文本历史；仅用剩余字节余量从新到旧补回近期历史图片及标注。
+    hist_blocks = []
+    if keep_recent_image_turns > 0:
+        user_indices = [
+            i for i in range(omitted, len(history))
+            if messages[i]["role"] == "user"
+            and not (
+                i >= 2
+                and messages[i - 1]["role"] == "tool"
+                and tool_continuation_tail(messages[i - 2 : i + 1], allow_historical=True) is not None
+            )
+        ]
+        slack = remaining - len(prefix.encode())
+        seen_hist = set()
+        chosen_rev = []
+        for idx in reversed(user_indices[-keep_recent_image_turns:]):
+            content = messages[idx].get("content")
+            if not isinstance(content, list):
+                continue
+            turn_parts = []
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "image":
+                    continue
+                sha = digest(part)
+                if sha in seen_hist:
+                    continue
+                seen_hist.add(sha)
+                label = {"type": "text", "text": f"[Historical image image_sha256={sha}]"}
+                cost = len(label["text"].encode())
+                if cost > slack:
+                    continue
+                slack -= cost
+                turn_parts.append((label, dict(part)))
+            for label, img in reversed(turn_parts):
+                chosen_rev.append(img)
+                chosen_rev.append(label)
+        hist_blocks = list(reversed(chosen_rev))
+
+    if hist_blocks:
+        blocks = [{"type": "text", "text": prefix}, *hist_blocks, *blocks]
+    elif blocks and blocks[0]["type"] == "text":
         blocks[0] = {"type": "text", "text": prefix + blocks[0]["text"]}
     else:
         blocks.insert(0, {"type": "text", "text": prefix})

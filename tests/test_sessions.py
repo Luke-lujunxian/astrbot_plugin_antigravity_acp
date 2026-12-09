@@ -948,7 +948,12 @@ class SessionImageRebuildTests(unittest.IsolatedAsyncioTestCase):
         return "".join(text_parts), done_event
 
     async def test_image_turn_then_plain_text_rebuild_drops_historical_image_attachment(self):
-        settings = Settings(auth_bridge=False, enable_images=True, session_reuse_mode="strict")
+        settings = Settings(
+            auth_bridge=False,
+            enable_images=True,
+            session_reuse_mode="strict",
+            keep_recent_image_turns=0,
+        )
         runtime = Runtime(settings, self.root / "rt-rebuild")
         self.addAsyncCleanup(runtime.close)
         png_url = _minimal_png_data_url()
