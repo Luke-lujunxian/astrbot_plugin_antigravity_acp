@@ -27,7 +27,10 @@
 | #33 会话和持久历史 | `python -m unittest tests.test_tools_mode tests.test_tool_pipeline tests.test_sessions -v` |
 | #14 / #19 告警与定点 system 兼容 | `python -m unittest tests.test_system_prompt tests.test_safe_mode_rule tests.test_content_429 tests.test_notices tests.test_failure_guard -v` |
 | #24 / #32 当前图片与历史占位 | `python -m unittest tests.test_prompt_images tests.test_media tests.test_b07_b08_regressions -v` |
+| AstrBot 日志与插件市场分发 | `python -m unittest tests.test_acp tests.test_issue38_quota tests.test_release_hygiene -v` |
 | CLI、登录与无生成检测 | `python -m unittest tests.test_acp tests.test_child_env tests.test_process_hardening tests.test_auth_config tests.test_login tests.test_diagnostics tests.test_onboarding tests.test_issue38_quota -v` |
+
+改动运行时日志或导入时，在未加载宿主依赖的环境运行 `python -S -m agy_provider.probe --help` 和 `python -S -c "import agy_provider.mcp_bridge"`，检查预检命令入口和 relay 模块能否独立导入。
 
 ### 宿主源码离线检查
 
@@ -113,6 +116,10 @@ git diff --check
 
 - **官方 CLI 实测（2026-12-09）**。在 `xiaoyu` 的 Linux AstrBot 容器内，以 AGY CLI 1.5.26 和两个合成工具做隔离 ACP 对照。标记后的工具走直接调用，未标记的工具走 `call_mcp_tool`。完整工具桥复验使用候选提交 `6bfd934`，同一轮完成两种调用与结果回填，授权拒绝为零。CLI 将 `Arguments: null` 转发为 `arguments: null`，桥交付的参数为 `{}`。本次实测范围为 CLI 和插件工具桥，宿主工具执行使用合成回填。[#91](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/91) · [#93](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/93)
 - **离线与 CI**。已检查工具权限、中英文配置及 `reset_time` 缺省的额度样本。发布提交 `0bff229` 的主分支完整回归、标签发布工作流和下载包 SHA-256 校验均通过。[#94](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/94) · [main CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/48249343968) · [发布 CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/48249629615) · [v0.13.0 Release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.13.0)
+
+### v0.13.1 日志兼容验收
+
+- 模型档位告警与额度诊断使用 AstrBot 日志接口。已用宿主替身验证日志来源，并检查独立预检与 MCP relay 的导入。发布提交 `b807668` 的主分支回归、发布工作流和下载包 SHA-256 校验均通过。[main CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/48301560250) · [发布 CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/48302511781)
 
 ## 交付报告
 
