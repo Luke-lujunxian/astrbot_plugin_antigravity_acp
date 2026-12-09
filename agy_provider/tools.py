@@ -1061,6 +1061,9 @@ class ToolBroker:
         if not isinstance(name, str) or name not in self.active_snapshot.to_host:
             raise AgyError("TOOL_UNKNOWN", "工具不在当前宿主许可集合。")
         arguments = params.get("arguments", {})
+        if arguments is None:
+            # AGY forwards Arguments: null from a lazy call as an empty argument map.
+            arguments = {}
         if not isinstance(arguments, dict):
             raise AgyError("TOOL_ARGUMENTS", "工具参数必须为对象。")
         validate_json(arguments, "TOOL_ARGUMENTS")

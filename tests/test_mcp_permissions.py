@@ -348,6 +348,40 @@ class McpPermissionTests(unittest.IsolatedAsyncioTestCase):
             {"outcome": "selected", "optionId": "once-17"},
         )
 
+    async def test_lazy_call_mcp_tool_with_null_arguments_reaches_host(self):
+        client, broker = self.client()
+        payload = {"ServerName": "astrbot", "ToolName": "other", "Arguments": None}
+        call = {
+            "toolCallId": "call-lazy-null", "name": "call_mcp_tool", "status": "pending",
+            "args": payload, "rawInput": payload,
+        }
+        client._on_update({"sessionId": "session", "update": {
+            "sessionUpdate": "tool_call", **call,
+        }})
+        request = self.permission()
+        request["params"]["toolCall"] = call
+        self.assertEqual(await self.outcome(client, request), {
+            "outcome": "selected", "optionId": "once-17",
+        })
+
+        dispatch = asyncio.create_task(broker.dispatch({
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "other", "arguments": None, "_meta": {
+                "antigravity.google/conversation_id": "session",
+                "antigravity.google/root_conversation_id": "session",
+            }},
+        }))
+        try:
+            pending = await asyncio.wait_for(broker.ready.get(), 2)
+            self.assertEqual((pending.name, pending.arguments), ("other", {}))
+            broker.handoff(pending)
+            broker.resolve(pending.id, "ok")
+            self.assertFalse((await dispatch)["isError"])
+        finally:
+            dispatch.cancel()
+            await asyncio.gather(dispatch, return_exceptions=True)
+
     async def test_lazy_call_mcp_tool_rejects_unauthorized_or_mutated_calls(self):
         invalid_updates = [
             {"ServerName": "other", "ToolName": "echo", "Arguments": {}},
