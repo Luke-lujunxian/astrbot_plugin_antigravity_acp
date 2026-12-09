@@ -85,7 +85,7 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
                 data["command"]["data"]["groups"][0]["buckets"][0][field] = value
                 with self.subTest(field=field, value=value), self.assertRaisesRegex(AgyError, "QUOTA_FORMAT"):
                     parse(data)
-        for missing in ("id", "name", "window", "remaining_fraction", "reset_time"):
+        for missing in ("id", "name", "window", "remaining_fraction"):
             data = json.loads(OFFICIAL_SAMPLE.read_bytes())
             del data["command"]["data"]["groups"][0]["buckets"][0][missing]
             with self.subTest(missing=missing), self.assertRaisesRegex(AgyError, "QUOTA_FORMAT"):
@@ -108,6 +108,46 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
             parse(data)
         with self.assertRaisesRegex(AgyError, "QUOTA_FORMAT"):
             quota._groups(b"not json", exit_code=0)
+
+    def test_accepts_omitted_reset_time_from_v1527_usage_buckets(self):
+        payload = json.loads(OFFICIAL_SAMPLE.read_bytes())
+        buckets = payload["command"]["data"]["groups"][0]["buckets"]
+        del buckets[1]["reset_time"]
+        parsed = quota._parse_quota_payload(
+            json.dumps(payload), method="usage_subcommand", exit_code=0
+        )
+        self.assertEqual(parsed[0]["buckets"][0]["reset_time"], "2026-12-08T01:00:00+00:00")
+        self.assertIsNone(parsed[0]["buckets"][1]["reset_time"])
+
+        # Also accept omitted reset_time when remaining_fraction < 1 or in direct envelopes.
+        direct = {
+            "status": "SUCCESS",
+            "num_turns": 0,
+            "groups": [
+                {
+                    "name": "Example Models",
+                    "description": "Models within this group: Example Pro",
+                    "buckets": [
+                        {
+                            "id": "example-weekly",
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": 0.5,
+                        },
+                        {
+                            "id": "example-5h",
+                            "name": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "remaining_fraction": 1,
+                        },
+                    ],
+                }
+            ],
+        }
+        parsed_direct = quota._parse_quota_payload(
+            json.dumps(direct), method="usage_subcommand", exit_code=0
+        )
+        self.assertEqual([b["reset_time"] for b in parsed_direct[0]["buckets"]], [None, None])
 
     def test_sign_in_prompt_without_please_is_auth_on_failed_exit(self):
         with self.assertRaises(AgyError) as caught:
