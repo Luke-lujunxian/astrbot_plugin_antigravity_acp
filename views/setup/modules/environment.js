@@ -58,7 +58,6 @@ export function mountEnvironment({window, dom: {$, badge, dialogs, el, kvItem, s
     $("discovery-hint").textContent = data.environment.discovery_hint || "";
     $("install-hint").textContent = data.environment.install_hint || "";
     setInputValue("install-url", data.environment.install_url);
-    setInputValue("install-command", data.environment.install_command);
 
     $("facts").replaceChildren(...[
       r.cli_version ? `CLI ${r.cli_version}` : null,
@@ -129,7 +128,6 @@ export function mountEnvironment({window, dom: {$, badge, dialogs, el, kvItem, s
   $("open-auth").onclick = openAuthorization;
   $("copy-auth").onclick = () => copy($("auth-url"), $("copy-auth"));
   $("copy-install").onclick = () => copy($("install-url"), $("copy-install"));
-  $("copy-command").onclick = () => copy($("install-command"), $("copy-command"));
 
   $("code-form").onsubmit = async event => {
     event.preventDefault();

@@ -1011,6 +1011,11 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(snap["environment"]["plugin_version"], PLUGIN_VERSION)
         self.assertEqual(snap["environment"]["host_version"], "4.29.4")
+        self.assertNotIn("install_command", snap["environment"])
+        self.assertEqual(
+            snap["environment"]["install_url"],
+            "https://antigravity.google/docs/getting-started/?tab=cli",
+        )
         self.assertEqual(
             snap["quota_diagnostic"],
             {

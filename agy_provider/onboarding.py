@@ -154,8 +154,7 @@ def environment(settings=None):
             if os.name == "nt" else
             "当前默认搜索范围：AstrBot 进程的 PATH、~/.local/bin/agy。"
         ),
-        "install_url": "https://antigravity.google/docs/cli/tutorial",
-        "install_command": "irm https://antigravity.google/cli/install.ps1 | iex" if os.name == "nt" else "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        "install_url": "https://antigravity.google/docs/getting-started/?tab=cli",
         "install_hint": (
             "请在容器内部、以 AstrBot 的运行用户安装并登录 CLI；持久保存官方认证目录。宿主机安装不等于容器可用。"
             if container else

@@ -7,6 +7,7 @@ v0.13.0 在 Linux 容器内用官方 AGY CLI 1.5.26 和隔离会话验证了选�
 ## 必须保持的边界
 
 - 只走官方 CLI，禁止反代、客户端伪造、号池和破限。保持每会话的 CLI 配置、数据和工作目录隔离。认证由官方 CLI 管理，文件桥只核验元数据和建立单文件链接。禁止读取、复制、记录 OAuth 内容，或在日志、报告、聊天中暴露授权材料、代理凭据、原始提示词或敏感工具数据。
+- CLI 安装和更新由用户按 Google 官方文档操作。设置页提供文档链接，禁止内置下载并直接执行的安装命令。
 - CLI 子进程按 `probe`、`login`、`session`、`quota` 的用途只放行所需的运行路径、用户/配置及临时目录、本地化、代理与 CA 等环境变量，禁止回退到全量继承 `os.environ`。认证代理 URL 可含凭据，禁止记录或打印。Windows 保留系统与用户配置目录，键名匹配忽略大小写，传入时统一大写。登录、会话和额度查询另保留 macOS 的 `__CF_USER_TEXT_ENCODING` 或 Linux 的桌面认证定位变量（XDG runtime 目录、D-Bus 地址与图形会话定位），版本与帮助探测不显式传入这些变量。清单以 [process.py](agy_provider/process.py) 的 `build_child_env()` 为准。
 - 内置工具默认拒绝，仅开放[登记的受限能力](docs/api.md#工具策略)，遵守 Linux 验证版本及私有工作区顶层文本读取约束、实验性搜索的事后中止和共享预算。ACP 仅对当前活跃 prompt 中匹配的调用选择唯一有效的 `allow_once`，不得授予 `allow_always`。跨会话、过期、终态后、重复和未知工具请求继续拒绝。终端、写入、浏览器保持拒绝。MCP 仍经宿主审批，执行校验原始 schema，模型适配不得收窄它。
 - 宿主 MCP 同时支持直调 `mcp_astrbot_<wire_name>` 和懒加载 `call_mcp_tool`。两种调用都须核对当前工具清单、已观察的调用和参数。同轮收窄后拒绝已移除的工具。CLI 转发的空参数只在 MCP 执行入口按空对象校验。`eager_mcp_tools` 仅影响工具声明的提前加载标记。见[MCP 权限与 schema](docs/architecture.md#mcp-的两层权限与两份-schema)。

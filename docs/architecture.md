@@ -97,7 +97,7 @@ CLI 发现时，版本与帮助各自的 stdout/stderr 读取上限为每流 64 
 完整默认值和范围见 [_conf_schema.json](../_conf_schema.json)、[Settings.from_dict()](../agy_provider/config.py)。
 
 - `command` 留空自动发现，显式值为原生可执行绝对路径。代理和证书变量按[子进程白名单](#cli-子进程环境隔离)传递。隔离 `--gemini-dir`、`--app-data-dir` 和工作目录。POSIX 使用进程组，Windows 用 Job Object 并保留 `taskkill /T` 降级。进程启动与 Job Object 绑定并非原子操作，宿主被强杀后仍可能残留子进程。
-- `enable_tools`、`enable_images` 默认关闭。工具模式 `inherit/chat/tools` 受总闸控制；MCP 需实际 ToolSet、宿主会话身份及取消信号，图片需宿主 `image` 模态及 CLI 能力。当前图片遵守 [media.py](../agy_provider/media.py) 的格式/CRC、根目录、SSRF、大小和像素预算。
+- `enable_tools`、`enable_images` 默认关闭。工具模式 `inherit/chat/tools` 受总闸控制；MCP 需实际 ToolSet、宿主会话身份及取消信号，图片需宿主 `image` 模态及 CLI 能力。当前图片遵守 [media.py](../agy_provider/media.py) 的格式/CRC、根目录、SSRF、大小和像素预算。远程图片的每次跳转都重新校验目标，HTTPS 链接不得降级为 HTTP。
 - `agy_thought_level` 调用覆盖优先于实例设置。普通模型的 `default` 继承全局，后缀变体的 `default` 使用变体自带档位。CLI 宣告基础模型后，[models.py](../agy_provider/models.py) 先提交基础模型，再按切换后的 `thought_level` 选项验证档位。仅有旧版模型目录时按原 ID 选择。旧实例保留配置，运行时以请求值核对复用，以 CLI 回执确认协商模型。
 - `agy_customizations_mode=minimal` 在支持该参数的默认 agent（覆盖纯聊天、工具会话与 `probe` 自检）上附加 `--include-default-customizations=false`，不支持时自检与会话均报 `UNSUPPORTED`，真实 A/B 另验。
 

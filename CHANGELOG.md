@@ -2,6 +2,18 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.13.2（2026-12-09）
+
+### 中文
+
+- 下载 HTTPS 图片时拒绝跳转到明文 HTTP。
+- 设置页的 CLI 安装指引改为 Google 官方文档链接。
+
+### English
+
+- HTTPS image downloads now reject redirects to unencrypted HTTP.
+- The setup page now links to Google's official CLI installation guide.
+
 ## 0.13.1（2026-12-09）
 
 ### 中文
