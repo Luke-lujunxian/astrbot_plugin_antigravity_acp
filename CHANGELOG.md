@@ -2,6 +2,18 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.13.3（2026-12-09）
+
+### 中文
+
+- 空闲会话回收时间上限提高到 86400 秒（24 小时），历史重放字节预算上限提高到 180224 字节（176 KiB）。默认值仍为 600 秒和 160000 字节。历史上限依据 AGY CLI 实测选定，以降低大请求丢失尾部输入的风险。
+- 大历史重放按完整的最近轮次裁剪，减少组装时的重复序列化。感谢 @lq-259 在 #96 提出的优化建议。
+
+### English
+
+- Raised the idle session eviction limit to 86400 seconds (24 hours) and the history replay budget limit to 180224 bytes (176 KiB). The defaults remain 600 seconds and 160000 bytes. The replay cap is based on AGY CLI tests to reduce the risk of losing text at the end of large requests.
+- Large replays retain complete recent turns and spend less time re-serializing history. Thanks to @lq-259 for the suggestion in #96.
+
 ## 0.13.2（2026-12-09）
 
 ### 中文
@@ -95,7 +107,7 @@ Thanks to @maolbsMd for fixing host tool calls, @Luke-lujunxian for adding selec
 
 ## 0.10.1（2026-12-02）
 
-- 修复大型工具集在生成前被拒绝的问题，插件工具声明预算提高至 256 个工具、2 MiB UTF-8 序列化大小（[#74](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/74)）
+- 修复大型工具集在生成前被拒绝的问题，插件工具声明预算提高至 256 个工具、176 KiB UTF-8 序列化大小（[#74](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/74)）
 - 超预算时明确显示超限维度及数值；未生成正文或交接工具的预检失败仍可使用备用模型
 - 上限是插件声明预算，不代表所有上游模型均能接受相同规模的工具集
 
