@@ -2,6 +2,16 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.13.2（2026-12-09）
+
+### 中文
+
+- 将 v0.13.1 修订包中的 AstrBot 日志兼容、HTTPS 图片下载和官方 CLI 安装指引更新纳入正式版本。
+
+### English
+
+- Packages the AstrBot logging compatibility fix, HTTPS image download protection, and updated official CLI installation guidance from the revised v0.13.1 archive as a formal release.
+
 ## 0.13.1（2026-12-09）
 
 ### 中文
