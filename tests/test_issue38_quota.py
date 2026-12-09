@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+from tests import astrbot_stub  # noqa: F401
+
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError, remote_error
 from agy_provider import quota
@@ -32,6 +34,11 @@ class QuotaTests(unittest.IsolatedAsyncioTestCase):
         self.groups = quota._groups(SAMPLE.read_bytes(), exit_code=0)
         self.usage = quota._usage
         self.query = self.enterContext(patch.object(quota, "_usage", AsyncMock(return_value=self.groups)))
+
+    def test_quota_defaults_to_the_astrbot_logger(self):
+        from astrbot.api import logger
+
+        self.assertIs(self.service.logger, logger)
 
     def test_legacy_sample(self):
         self.assertEqual(len(self.groups[0]["models_shared"]), 8)

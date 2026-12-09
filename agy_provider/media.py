@@ -383,7 +383,10 @@ async def _download(source, settings):
                         location = headers.get("location")
                         if not location:
                             raise _error("IMAGE_DOWNLOAD", "图片跳转目标缺失。")
-                        source = urljoin(source, location)
+                        redirect = urljoin(source, location)
+                        if parsed.scheme == "https" and urlsplit(redirect).scheme == "http":
+                            raise _error("IMAGE_DOWNLOAD", "HTTPS 图片链接不允许跳转到明文 HTTP。")
+                        source = redirect
                         continue
                     if status[1] != "200":
                         raise _error("IMAGE_DOWNLOAD", "图片下载返回非成功状态。")

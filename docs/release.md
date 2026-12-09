@@ -53,6 +53,8 @@ CHANGELOG 和 GitHub Release 面向插件用户，不作为开发交付或验收
 
 ## AstrBot 插件市场兼容性
 
+- 插件运行代码从 `astrbot.api` 导入 `logger`。模型档位告警和额度服务按需导入宿主日志接口，独立预检与 MCP relay 可在宿主外启动。发版 CI 检查运行源码中对标准库 `logging` 的导入。[发布检查](../tests/test_release_hygiene.py)
+
 - AstrBot 4.29.4 从插件根目录的 `metadata.yaml` 读取已安装版本。市场条目有自己的 `version`，规范要求它与包内 `metadata.yaml` 的版本一致，并用两者判断更新。市场发布通过 AstrBot Cloud 提交。核对默认市场数据时，本插件条目带有指向 AstrBot Cloud ZIP 的 `download_url`，市场更新以该条目的目标包为准。见 [AstrBot 4.29.4 元数据读取](https://github.com/AstrBotDevs/AstrBot/blob/v4.29.4/astrbot/core/star/star_manager.py#L490-L540)、[市场规范](https://docs.astrbot.app/en/dev/plugin-market/2026-06-27.html#_12-installation-rules)、[默认市场数据](https://api.soulter.top/astrbot/plugins)和[市场发布文档](https://docs.astrbot.app/dev/star/plugin-publish.html)。
 - 安装时优先使用条目指定的 `download_url`。仅提供 GitHub 仓库 URL 时，AstrBot 下载默认 HEAD 的源码 ZIP（本仓库为 `main`），若 URL 指定分支则下载该分支的 ZIP。市场没有要求 GitHub Release 的 tag 格式或附件命名，只有 `download_url` 显式指向某个附件时才通过该地址下载。见 [AstrBot 4.29.4 安装器](https://github.com/AstrBotDevs/AstrBot/blob/v4.29.4/astrbot/core/star/updater.py#L203-L248)及[仓库归档 URL 解析](https://github.com/AstrBotDevs/AstrBot/blob/v4.29.4/astrbot/core/repository.py#L94-L129)。
 - AstrBot 可读取 ZIP 根目录的插件元数据，也会展开源码归档的一层顶层目录，再从插件根目录读取元数据。发布 ZIP 沿用附件命名和 `astrbot_plugin_antigravity_acp/` 前缀，保留前述运行文件，符合 4.29.4 的归档结构，可继续通过 WebUI 从文件安装。见 [AstrBot 4.29.4 归档元数据识别](https://github.com/AstrBotDevs/AstrBot/blob/v4.29.4/astrbot/core/star/updater.py#L324-L357)及[解包流程](https://github.com/AstrBotDevs/AstrBot/blob/v4.29.4/astrbot/core/star/updater.py#L481-L516)。

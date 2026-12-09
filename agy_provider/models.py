@@ -1,6 +1,5 @@
 """Use real ACP model ids/config options, never a hard-coded model list."""
 
-import logging
 from dataclasses import dataclass
 
 from .config import EXPLICIT_THOUGHT_LEVELS, VALID_THOUGHT_LEVELS
@@ -139,7 +138,10 @@ async def select(
         elif effort != suffix:
             if strict_conflict:
                 raise AgyError("CONFIG", "所选模型变体已指定思考档位，请匹配该档位或改选基础模型。")
-            logging.getLogger(__name__).warning("AGY 使用显式思考档位覆盖模型变体的档位。")
+            # The standalone probe rejects conflicts before reaching the host logger.
+            from astrbot.api import logger
+
+            logger.warning("AGY 使用显式思考档位覆盖模型变体的档位。")
     selection = ModelSelection(model, effort, fallback_effort if effort == "default" else effort)
     effort = selection.effective_effort
     modern = bool(option_models)
