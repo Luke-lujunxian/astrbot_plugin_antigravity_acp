@@ -1,12 +1,15 @@
 # Agent 工作入口
 
-官方 `agy acp` 通过 stdio 接入 AstrBot `agy_acp` Provider。当前版本见 [metadata.yaml](metadata.yaml)，宿主范围 `>=4.29.4,<4.31`，Python 3.11+。v0.12.0 已于 2026-12-05 在 `shanghai` 的 AstrBot 4.30.0 生产容器验收，覆盖插件加载、兼容层安装、Provider 注册、状态与额度接口和一轮真实 webchat。真实 iframe 完整交互矩阵、QQ 端到端工具链、Windows/macOS 实机与长期高并发仍待验证。见[兼容登记](docs/compatibility.md)和[发布验收](docs/testing.md#v0120-cli-子进程环境隔离验收)。以任务基线的实际源码确定契约，测试用于核对，历史 Issue、PR 和交接报告用于追溯。
+官方 `agy acp` 通过 stdio 接入 AstrBot `agy_acp` Provider。宿主范围为 `>=4.29.4,<4.31`，Python 3.11+。以 [metadata.yaml](metadata.yaml) 和任务基线源码确定当前版本与契约。
+
+v0.13.0 在 Linux 容器内用官方 AGY CLI 1.5.26 和隔离会话验证了选择性加载、同轮直调与懒加载，以及无参数工具交接。生产部署与跨平台证据按版本查阅[兼容登记](docs/compatibility.md)和[发布验收](docs/testing.md#v0130-宿主工具与额度回归)。
 
 ## 必须保持的边界
 
 - 只走官方 CLI，禁止反代、客户端伪造、号池和破限。保持每会话的 CLI 配置、数据和工作目录隔离。认证由官方 CLI 管理，文件桥只核验元数据和建立单文件链接。禁止读取、复制、记录 OAuth 内容，或在日志、报告、聊天中暴露授权材料、代理凭据、原始提示词或敏感工具数据。
 - CLI 子进程按 `probe`、`login`、`session`、`quota` 的用途只放行所需的运行路径、用户/配置及临时目录、本地化、代理与 CA 等环境变量，禁止回退到全量继承 `os.environ`。认证代理 URL 可含凭据，禁止记录或打印。Windows 保留系统与用户配置目录，键名匹配忽略大小写，传入时统一大写。登录、会话和额度查询另保留 macOS 的 `__CF_USER_TEXT_ENCODING` 或 Linux 的桌面认证定位变量（XDG runtime 目录、D-Bus 地址与图形会话定位），版本与帮助探测不显式传入这些变量。清单以 [process.py](agy_provider/process.py) 的 `build_child_env()` 为准。
 - 内置工具默认拒绝，仅开放[登记的受限能力](docs/api.md#工具策略)，遵守 Linux 验证版本及私有工作区顶层文本读取约束、实验性搜索的事后中止和共享预算。ACP 仅对当前活跃 prompt 中匹配的调用选择唯一有效的 `allow_once`，不得授予 `allow_always`。跨会话、过期、终态后、重复和未知工具请求继续拒绝。终端、写入、浏览器保持拒绝。MCP 仍经宿主审批，执行校验原始 schema，模型适配不得收窄它。
+- 宿主 MCP 同时支持直调 `mcp_astrbot_<wire_name>` 和懒加载 `call_mcp_tool`。两种调用都须核对当前工具清单、已观察的调用和参数。同轮收窄后拒绝已移除的工具。CLI 转发的空参数只在 MCP 执行入口按空对象校验。`eager_mcp_tools` 仅影响工具声明的提前加载标记。见[MCP 权限与 schema](docs/architecture.md#mcp-的两层权限与两份-schema)。
 - 已输出正文、内置工具已记为使用、交接工具或进入工具结果续轮后失败，必须保留 `no_retry` 和 `no_fallback`。仅思考/进度、未交接且未执行工具的失败才可保留显式 fallback 资格，不得仅凭无正文推断无副作用。校验通过后把已完成的结果用于[一次无工具生成](docs/architecture.md#无工具收尾与超时恢复)，允许总结，禁止重复执行工具或自动重放原请求。
 - 只定点处理已知失实宿主能力声明与 Safe Mode 规则。保留其余人格和历史，禁止通用净化重试。监控只暴露脱敏统计，只读接口不触发生成。监控与验收中缺失 usage、退出码及未观测计数均填未知，不得填成 0 或成功。
 - 修改宿主兼容层须核对声明版本的真实 runner 行为，不能只依赖异常属性。

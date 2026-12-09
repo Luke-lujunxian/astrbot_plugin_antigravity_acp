@@ -1,11 +1,12 @@
 # 计划与历史资料状态索引
 
-2026-12-05 发布基线为 main / v0.12.0 `9cfd907`，包含 PR #87 的 CLI 子进程环境白名单和版本探测首行审核。宿主范围为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据仅适用于所述提交、环境和场景。Issue 的关闭与验收是独立状态。
+2026-12-09 发布基线为 v0.13.0 `0bff229`，宿主范围为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据适用于各自的提交、环境和场景。Issue 的关闭与验收是独立状态。[v0.13.0 Release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.13.0)
 
 ## 近期已实现及证据范围
 
 | Issue / PR | 已实现 | 已验证与仍缺证据 |
 | --- | --- | --- |
+| [#91](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/91) / [#93](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/93) / [#94](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/94) | 兼容懒加载宿主工具调用和空参数，支持指定工具提前加载，保留无重置时间的额度桶 | 官方 AGY CLI 1.5.26 在 Linux 隔离会话通过两种 MCP 调用和空参数交接。额度缺省字段的行为由回归测试覆盖。完整 CI 与实测范围见 [v0.13.0 验收](testing.md#v0130-宿主工具与额度回归)。 |
 | [#36](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/36) / [#37](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/37) | 模型原位编辑、配置漂移修复、受控默认迁移及影响预览 | PR 有离线和 Ubuntu/Windows CI，发行记录有 AstrBot 容器加载。真实 iframe 的主题、剪贴板和交互矩阵未完整记录。 |
 | [#38](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/38) / [#39](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/39) | 工具逐项权限、实验性搜索、官方额度、每日用量和管理员指令 | PR 有离线、CI 和 CLI 搜索观测；事后取消且未收到结果帧的记录不能证明联网请求未发出。QQ 完整端到端覆盖未确认。 |
 | [#41](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/41) / [#42](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/42) | 原生注册表、Linux 只读分页、无宿主 MCP 解耦 | PR 有离线、CI 及 Linux Docker / 官方 CLI 1.5.18 的无生成与无 MCP 分页冒烟。Windows/macOS 的原生读取未验证，其他 CLI 版本按当前能力门槛。写入梯队主动延期，继续拒绝。 |

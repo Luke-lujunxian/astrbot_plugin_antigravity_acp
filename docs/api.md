@@ -63,6 +63,8 @@ GET `setup/status` 的 `tool_policy` 字段与 POST `setup/tool-policy` 的成�
 
 两项可选原生工具都需要 `enable_tools`，受 `agy_tools_mode` 和 `tool_choice` 限制，可在没有宿主 MCP 时独立激活。MCP、读取和搜索共享本轮 `tool_max_calls`。预算及超时配置以 [schema](../_conf_schema.json) 为准。CLI 调查仅用于[追溯实测证据](issue41-builtin-tools-probe.md)。
 
+`eager_mcp_tools` 在 AstrBot 的插件配置中保存，重载后应用。填写宿主工具名或 MCP 暴露名，也可填 `["*"]` 为当前可用的全部工具启用提前加载。省略或填 `[]` 时沿用 CLI 默认加载方式。选择性加载已在官方 AGY CLI 1.5.26 的 ACP 会话中验证。[配置定义](../_conf_schema.json) · [实测记录](testing.md#v0130-宿主工具与额度回归)
+
 ## 官方 CLI 额度
 
 GET `monitor/quota` 仅读内存缓存并核验环境，不启动 CLI。进入监控、页面恢复或登录结束时先 GET，缺失或过期才尝试一次按需 POST。GET 失败、缺少面板就绪条件或登录忙碌时跳过自动 POST。常规监控轮询不触发额度查询；仅在 `query_method="usage_subcommand"`（CLI ≥ 1.5.22）且 `auto_refresh_supported=true` 时，面板会在监控页可见期间按本地偏好（默认开启，60/120/300 秒可调）先 GET 核对缓存新鲜度再按需刷新，并在某额度桶跨过 `fetched_at < reset_time <= now` 时触发一次复核，已过期重置时间不会循环重查。
@@ -72,6 +74,8 @@ POST `setup/quota-refresh` 仅接受 `csrf` 与可选严格布尔值 `force`，�
 管理员可用 `/agy quota refresh` 跳过额度缓存和失败冷却，与 WebUI 手动刷新一样合并正在执行的查询。服务复用同一可执行文件已确认的版本，路径或文件元数据变化后重新探测。查询失败时，插件日志记录方法、阶段、错误分类、可用的退出码和耗时。临时目录删除失败单独告警，已解析的额度仍可返回。
 
 快照为 schema v1，`source="official_cli"`，包含 `login_env`、`cli_revision`、`env_revision`、`cli_version`、`capability`（`unknown/supported/unsupported`）、`query_method`（`usage_subcommand/legacy_slash_usage/unsupported/unknown`）、`auto_refresh_supported`、`cache_ttl_seconds`（60）、`retry_mode`（`none/cooldown/manual`）、`retry_after_seconds`、`consecutive_failures`、`fetched_at`、`stale`、`groups` 与 `error`。`fetched_at` 是实际 UTC 采样时间，初始为 `null`，`groups=[]`、`error=null`。`groups[]` 含 `name`、`models_shared` 和 `buckets`，每个 bucket 有 `id`、`name`、`window`、`remaining_fraction`（0–1）、`reset_time`（UTC 或 `null`）。同组共享额度，不推算绝对额度。
+
+CLI 额度桶的 `reset_time` 缺失、为 `null` 或为空字符串时，快照统一返回 `reset_time: null`，仍显示有效的剩余额度比例。倒计时和跨重置点复核需要有效的时间戳。其余必填字段及已提供时间戳继续校验。[额度解析](../agy_provider/quota.py)
 
 查询失败通过 HTTP 200 快照内的脱敏 `error.code/message` 表达，代码见 [quota.py](../agy_provider/quota.py)。同环境的 `TLS`、`NETWORK`、`TIMEOUT` 等暂态失败可保留上次成功值并标 `stale=true`（HTTP 暂态失败时前端同样保留同认证环境最后一次有效结果并标过期）。登录流程、环境变更及额度查询返回 `AUTH` 时废弃旧值，`login_env` 为服务内匿名标记，`env_revision` 随环境失效递增。CLI 文件变化同时废弃额度和冷却；额度自己的 `cli_revision` 随文件变化递增，旧实例的在途查询结果以 `CLI_CHANGED` 丢弃。不可观察的原生认证环境仅在当次响应中返回额度，后续只复用该环境的失败退避状态。插件停用取消查询并清空缓存。
 
