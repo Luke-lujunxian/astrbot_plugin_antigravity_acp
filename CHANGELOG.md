@@ -2,6 +2,76 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.14.0（2026-12-09）
+
+### 中文
+
+- 启用图片输入后，重建会话可在预算内附上近期历史用户消息的图片。默认保留最近 2 轮，设为 0 时历史图片仅保留哈希占位。历史链接不会重新下载，历史文本优先保留。感谢 @maolbsMd 提供实现和回归测试。[#95](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/95)
+- CLI 落盘的 MCP 工具图片继续受默认拒绝的文件读取策略保护。
+
+### English
+
+- With image input enabled, rebuilt sessions can replay images from recent user messages when the budget allows. The default window is two turns. Set it to 0 to keep only image hashes in replayed history. Historical URLs are never downloaded, and text history takes priority. Thanks to @maolbsMd for the implementation and regression tests. [#95](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/95)
+- The default-deny file-read policy continues to protect MCP images saved to disk by the CLI.
+
+## 0.13.3（2026-12-09）
+
+### 中文
+
+- 空闲会话回收时间上限提高到 86400 秒（24 小时），历史重放字节预算上限提高到 180224 字节（176 KiB）。默认值仍为 600 秒和 160000 字节。历史上限依据 AGY CLI 实测选定，以降低大请求丢失尾部输入的风险。
+- 大历史重放按完整的最近轮次裁剪，减少组装时的重复序列化。感谢 @lq-259 在 #96 提出的优化建议。
+
+### English
+
+- Raised the idle session eviction limit to 86400 seconds (24 hours) and the history replay budget limit to 180224 bytes (176 KiB). The defaults remain 600 seconds and 160000 bytes. The replay cap is based on AGY CLI tests to reduce the risk of losing text at the end of large requests.
+- Large replays retain complete recent turns and spend less time re-serializing history. Thanks to @lq-259 for the suggestion in #96.
+
+## 0.13.2（2026-12-09）
+
+### 中文
+
+- 将 v0.13.1 修订包中的 AstrBot 日志兼容、HTTPS 图片下载和官方 CLI 安装指引更新纳入正式版本。
+
+### English
+
+- Packages the AstrBot logging compatibility fix, HTTPS image download protection, and updated official CLI installation guidance from the revised v0.13.1 archive as a formal release.
+
+## 0.13.1（2026-12-09）
+
+### 中文
+
+- 修复 AstrBot 插件市场审核指出的日志兼容问题。模型档位和额度诊断统一使用 AstrBot 日志接口。
+- 下载 HTTPS 图片时拒绝跳转到明文 HTTP。
+- 设置页的 CLI 安装指引改为 Google 官方文档链接。
+
+### English
+
+- Fixed the logging compatibility issue flagged by the AstrBot plugin marketplace. Model effort and quota diagnostics now use AstrBot's logger throughout.
+- HTTPS image downloads now reject redirects to unencrypted HTTP.
+- The setup page now links to Google's official CLI installation guide.
+
+## 0.13.0（2026-12-09）
+
+### 中文
+
+- 修复新版 AGY CLI 下 AstrBot 宿主工具调用失败的问题。
+- 支持按需提前加载指定 MCP 工具的完整参数表。已在 AGY CLI 1.5.26 验证。
+- 修复新版 AGY CLI 在额度尚未使用时无法显示额度信息的问题。
+
+兼容 AstrBot `>=4.29.4,<4.31`，无需迁移配置。
+
+感谢 @maolbsMd 修复宿主工具调用、@Luke-lujunxian 增加选择性加载，以及 @rainy-rice-moon 修复额度显示。 [#91](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/91) · [#93](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/93) · [#94](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/94)
+
+### English
+
+- Fixed AstrBot host tool calls failing with newer AGY CLI versions.
+- You can now choose which MCP tools load their full parameter definitions up front. Verified with AGY CLI 1.5.26.
+- Fixed missing quota information in newer AGY CLI versions when no quota has been used.
+
+Compatible with AstrBot `>=4.29.4,<4.31`. No configuration migration is required.
+
+Thanks to @maolbsMd for fixing host tool calls, @Luke-lujunxian for adding selective loading, and @rainy-rice-moon for fixing the quota display. [#91](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/91) · [#93](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/93) · [#94](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/94)
+
 ## 0.12.1（2026-12-08）
 
 - 修复带 `-low`、`-medium`、`-high`、`-xhigh` 思考后缀的模型变体无法添加的问题（[#89](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/89)）
@@ -49,7 +119,7 @@
 
 ## 0.10.1（2026-12-02）
 
-- 修复大型工具集在生成前被拒绝的问题，插件工具声明预算提高至 256 个工具、2 MiB UTF-8 序列化大小（[#74](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/74)）
+- 修复大型工具集在生成前被拒绝的问题，插件工具声明预算提高至 256 个工具、176 KiB UTF-8 序列化大小（[#74](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/74)）
 - 超预算时明确显示超限维度及数值；未生成正文或交接工具的预检失败仍可使用备用模型
 - 上限是插件声明预算，不代表所有上游模型均能接受相同规模的工具集
 

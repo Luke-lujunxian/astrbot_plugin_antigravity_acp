@@ -61,6 +61,8 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 
 合法 MCP 被拒时核对活跃 prompt、名称/ID/状态、唯一 `allow_once` 与终态时序。终态后、过期、重复、跨会话、未知工具及永久许可（`allow_always`）继续拒绝。已许可却无 `tools/call` 查 CLI/relay；到宿主后查原始 schema、预算、审批和回填。本轮尚无正文、工具执行及交接时，已识别的内置拒止可由 Provider 本地提示结束；只有搜索通知文案提示请求可能已发出。见[工具策略](api.md#工具策略)。
 
+若名称为 `call_mcp_tool`，先检查服务名为 `astrbot`，目标工具仍在当前轮清单内，再核对观察帧与权限请求的调用 ID 和参数。无参数工具仍报 `TOOL_ARGUMENTS` 时，检查实际插件版本和原始 schema 的必填项。复现使用合成工具及参数。[权限与 schema](architecture.md#mcp-的两层权限与两份-schema)
+
 ## TOOL_ARGUMENTS 与 #13
 
 用合成工具对比 `to_host_schema` 和模型 `inputSchema`，定位错误发生在模型、桥校验还是宿主执行。验证缺失 `items`、显式 string、空/嵌套数组以及源对象不变。两份 schema 变化均应更新指纹。参见[权限与 schema](architecture.md#mcp-的两层权限与两份-schema)。
@@ -95,12 +97,14 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 ## 工具、图片与监控
 
 - 工具总闸、实例模式、宿主 `tool_use` 与 `tool_choice` 分别核对。MCP 另查 ToolSet、身份和取消信号；原生工具可不带 MCP，但仍按版本、策略、当前会话和预算核验。保存权限后重载并读 `effective`。搜索关闭时的取消仅是事后观察。见[工具策略](api.md#工具策略)。
+- 选择性提前加载无预期效果时，重载后新建 ACP 会话，核对配置名称与 `tools/list` 条目。用相同的合成工具分别测试空配置和单个名称，观察直接调用或 `call_mcp_tool`，并记录 CLI 版本。[配置与实测](api.md#工具策略)
 - 图片核对总闸、宿主 `image`、CLI 能力及文件格式。带图续轮遇到 `TOOL_HISTORY` 时，检查闭合交换是否位于尾部、图片标注与缓存段落是否逐一匹配，以及宿主预览是否截掉了缓存段落。报告仅收脱敏数量、来源类型和错误码。
 - iframe 复制在用户手势内尝试 Clipboard API，再同步 `execCommand("copy")`，失败则选中文本。HTTP 或 sandbox 下 Clipboard API 可能缺失，弹窗可能被宿主拦截。轮询勿重写未变化的输入值，避免折叠选区。
 
 ### 额度与统计
 
 - 额度先查 `fetched_at`、`stale`、`query_method`、`retry_mode`、`error.code` 及当前登录环境。登录中等待结束；暂态失败遵循 `60s -> 120s -> 240s -> 300s` 冷却或手动刷新；认证错误与旧版不支持自动刷新的 CLI 均不会自动重试，请按提示完成登录或升级 CLI 至 1.5.22+。重置倒计时仅在首次越过重置点后自动触发一次复核，不会因旧重置时间循环查询。见[额度接口](api.md#官方-cli-额度)。
+- 额度比例可见而缺少重置时间时，检查快照是否为 `reset_time: null`。这是 CLI 省略该字段时的有效结果。若返回 `QUOTA_FORMAT`，用脱敏的合成样本核对插件版本、必填字段和时间戳格式。[额度接口](api.md#官方-cli-额度)
 - 查询失败先看插件日志中的 `AGY quota stage=... method=...` 行：`resolve`/`version` 表示 CLI 定位或版本探测，`usage` 表示官方 `agy usage --json`（≥ 1.5.22）或兼容 `-p "/usage"`（1.5.17～1.5.21）调用，`method=usage_subcommand` 失败不会回退到旧版 `/usage`；`cleanup` 告警只说明临时目录未删净，不影响已解析结果。普通 `/agy quota` 与自动刷新复用 60 秒成功缓存并受失败冷却约束；要绕过缓存和冷却立即重查，用管理员命令 `/agy quota refresh`（并发刷新仍合并）。
 - 「仅内存统计」核对实例身份标记、数据目录和 SQLite 文件/旁路文件的权限、类型及锁。纠正故障后重载再检查，保留统计文件。每日库故障单独呈现。活跃会话池和上下文应从新运行时建立。见[保留上限与降级](architecture.md#监控明细存储)。
 - 401/403 核对 Dashboard 登录及配置中的管理员用户名，聊天管理员和 API key 均不能替代面板身份。见[面板错误](api.md#面板错误)。

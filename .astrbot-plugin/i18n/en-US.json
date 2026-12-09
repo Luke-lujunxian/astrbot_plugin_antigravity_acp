@@ -67,11 +67,11 @@
     },
     "idle_ttl": {
       "description": "Idle session eviction time (seconds)",
-      "hint": "Integer range: 30–3600. Invalid values revert to the default and log a warning."
+      "hint": "Integer range: 30–86400. Invalid values revert to the default and log a warning."
     },
     "history_bytes": {
       "description": "History replay byte budget",
-      "hint": "Keeps newer input first and records how many old messages were omitted. Integer range: 4096–160000. Invalid values revert to the default and log a warning."
+      "hint": "Keeps newer input first and records how many old messages were omitted. Integer range: 4096–180224. Invalid values revert to the default and log a warning."
     },
     "max_output_bytes": {
       "description": "Combined response and thinking byte limit per turn",
@@ -144,6 +144,14 @@
     "image_timeout": {
       "description": "Media read timeout per image (seconds)",
       "hint": "Integer range: 1–60. Invalid values revert to the default and log a warning."
+    },
+    "eager_mcp_tools": {
+      "description": "MCP tools whose full parameter definitions load up front",
+      "hint": "Enter the host tool names to load up front, or enter * for all tools. Leave empty to use the AGY CLI default."
+    },
+    "keep_recent_image_turns": {
+      "description": "User turns eligible for image replay",
+      "hint": "With image input enabled, replay validated local or inline images from the last N prior user turns when space remains after text history. Text-only turns also count. Set 0 to keep only hashes for historical images. Integer range: 0–8."
     },
     "media_roots": {
       "description": "Allowed media directories (absolute paths, no symlinks)",

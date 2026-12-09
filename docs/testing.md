@@ -20,13 +20,17 @@
 | --- | --- |
 | #36 模型、路由、配置漂移和迁移 | `python -m unittest tests.test_onboarding tests.test_routing tests.test_main_init -v` |
 | #38 / #41 原生权限、共享预算、无 MCP、聊天指令 | `python -m unittest tests.test_issue38_permissions tests.test_issue41_readonly_builtins tests.test_mcp_permissions tests.test_permission_attribution tests.test_commands -v` |
+| #91 / #93 / #94 宿主工具直调与懒加载、提前加载配置、额度重置字段 | `python -m unittest tests.test_mcp_permissions tests.test_auth_config tests.test_issue38_quota -v` |
 | #13 / #77 原始与模型 schema、正则与方言 | `python -m unittest tests.test_tool_schemas tests.test_issue77_schema_compat -v` |
 | #38 / #43 额度刷新、每日用量和明细恢复 | `python -m unittest tests.test_issue38_quota tests.test_issue38_daily tests.test_onboarding tests.test_monitoring tests.test_telemetry tests.test_turn_history -v` |
 | #45 超时回填、收尾、防重放 | `python -m unittest tests.test_tool_pipeline tests.test_host_replay tests.test_b06_side_effects -v` |
 | #33 会话和持久历史 | `python -m unittest tests.test_tools_mode tests.test_tool_pipeline tests.test_sessions -v` |
 | #14 / #19 告警与定点 system 兼容 | `python -m unittest tests.test_system_prompt tests.test_safe_mode_rule tests.test_content_429 tests.test_notices tests.test_failure_guard -v` |
-| #24 / #32 当前图片与历史占位 | `python -m unittest tests.test_prompt_images tests.test_media tests.test_b07_b08_regressions -v` |
+| #24 / #32 当前图片与历史占位 | `python -m unittest tests.test_prompt_images tests.test_media tests.test_b07_b08_regressions tests.test_recent_images_and_offload_read -v` |
+| AstrBot 日志与插件市场分发 | `python -m unittest tests.test_acp tests.test_issue38_quota tests.test_release_hygiene -v` |
 | CLI、登录与无生成检测 | `python -m unittest tests.test_acp tests.test_child_env tests.test_process_hardening tests.test_auth_config tests.test_login tests.test_diagnostics tests.test_onboarding tests.test_issue38_quota -v` |
+
+改动运行时日志或导入时，在未加载宿主依赖的环境运行 `python -S -m agy_provider.probe --help` 和 `python -S -c "import agy_provider.mcp_bridge"`，检查预检命令入口和 relay 模块能否独立导入。
 
 ### 宿主源码离线检查
 
@@ -78,6 +82,7 @@ git diff --check
 | --- | --- |
 | 离线与 CI | 分列本地环境/命令、CI run 与提交/矩阵，各自记录跳过 |
 | 官方 CLI 无生成 | 同一服务用户、CLI 版本、阶段、握手/会话/目录。额度另记冷缓存、并发合并、过期/手动、登录切换及真实查询数 |
+| 官方 CLI 工具调用 | 在隔离 ACP 会话使用无副作用的合成 MCP 工具，固定 CLI 版本、模型及工具清单。切换提前加载配置作对照，记录实际调用形式、授权结果、工具交接与终态 |
 | 宿主实机 | AstrBot 版本、部署 SHA 和步骤。真实生成用短文本，工具用无副作用 echo，记录 prompt、工具执行及 fallback 次数，确认正常回填后继续原 prompt。覆盖拒绝、取消、超时、重复/过期/跨会话和已输出后失败不重放 |
 | WebUI | 原生 iframe 核对 360px 窄屏、主题、键盘/读屏、长 URL/模型名、复制及失败降级、重复点击、迟到轮询及操作终态、nonce 过期、登录归属和保存部分成功。验证 `monitor/status` 拒绝匿名/非管理员/API Key 请求、管理员成功、`no-store`、隐私白名单及不启动模型请求 |
 | 认证与跨平台 | 分平台核对 Windows 权限/链接、macOS 钥匙串和 Linux 文件/keyring，并验刷新、并发刷新与长期运行。`minimal`、真实压缩事件及 Windows 桥的实机结果分别记录，不可互相替代 |
@@ -106,6 +111,20 @@ git diff --check
 - **宿主 staging（2026-12-05，`shanghai`，AstrBot 4.30.0 / Python 3.12.16，`astrbot` 容器）**。容器内 staging 回归运行 562 项，结果为 OK，通过和跳过明细未记录。
 - **生产实机（同日，同宿主）**。替换插件目录前将 0.11.1 备份至 `/opt/astrbot/backups/`。部署 0.12.0 后，插件加载、`host_compat` 安装和 `agy_acp` 注册均成功，`GET setup/status` 与 `GET monitor/quota` 均返回 200。webchat 验收客户端用自签 JWT 接入 `/api/v1/unified-chat/ws`，经 AstrBot 和官方 CLI 收到真实回复，单轮 TTFT 7.34 s、全程 8.52 s。
 - **未验证边界**。Windows/macOS 实机（Windows Job Object 与 `taskkill`、macOS 钥匙串）、企业认证代理与自签 CA、`--network=none` Docker 生产方式、生产 QQ 端到端工具链及长期高并发。真实 iframe 完整交互矩阵和生产延迟分布仍待验证。
+
+### v0.13.0 宿主工具与额度回归
+
+- **官方 CLI 实测（2026-12-09）**。在 `xiaoyu` 的 Linux AstrBot 容器内，以 AGY CLI 1.5.26 和两个合成工具做隔离 ACP 对照。标记后的工具走直接调用，未标记的工具走 `call_mcp_tool`。完整工具桥复验使用候选提交 `6bfd934`，同一轮完成两种调用与结果回填，授权拒绝为零。CLI 将 `Arguments: null` 转发为 `arguments: null`，桥交付的参数为 `{}`。本次实测范围为 CLI 和插件工具桥，宿主工具执行使用合成回填。[#91](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/91) · [#93](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/93)
+- **离线与 CI**。已检查工具权限、中英文配置及 `reset_time` 缺省的额度样本。发布提交 `0bff229` 的主分支完整回归、标签发布工作流和下载包 SHA-256 校验均通过。[#94](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/94) · [main CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/48249343968) · [发布 CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/48249629615) · [v0.13.0 Release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.13.0)
+
+### v0.13.1 日志兼容验收
+
+- 模型档位告警与额度诊断使用 AstrBot 日志接口。已用宿主替身验证日志来源，并检查独立预检与 MCP relay 的导入。发布提交 `b807668` 的主分支回归、发布工作流和下载包 SHA-256 校验均通过。[main CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/48301560250) · [发布 CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/48302511781)
+
+### v0.14.0 历史图片回放验收
+
+- **官方 CLI 实测（2026-12-09）**。在 Linux AstrBot 容器用官方 CLI 1.5.27 和候选提交 `ac2b86f` 验证历史图片重建回放。一次生成附带一张仅存在于宿主历史中的合成图片，无历史裁剪。Gemini 4 Hydrogen 正确读出了仅在图中的校验码。发布收尾沿用该历史图片实现。
+- **权限边界**。以同版官方 CLI 在空白隔离目录核对 ACP v1 握手，无生成请求。已验证的协议能力与贡献者实测记录未提供可验证的 MCP 图片到落盘文件关联，本版维持默认拒绝。定向回归覆盖 MCP 单次授权、内嵌返图、文件读取拒绝、扫描错误隔离和关闭时清理。[PR #95](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/95)
 
 ## 交付报告
 

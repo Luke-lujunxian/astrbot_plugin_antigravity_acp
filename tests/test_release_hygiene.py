@@ -1,5 +1,6 @@
 """版本一致性、分发归档配置、敏感扫描增强与历史二分裁剪等价性测试。"""
 
+import ast
 import json
 import os
 import re
@@ -103,6 +104,23 @@ def _linear_replay_reference(messages: list[dict], budget: int) -> tuple[str, in
 
 
 class ReleaseHygieneTests(unittest.TestCase):
+    def test_runtime_uses_astrbot_logger_instead_of_stdlib_logging(self):
+        sources = [REPO_ROOT / "__init__.py", REPO_ROOT / "main.py",
+                   *sorted((REPO_ROOT / "agy_provider").rglob("*.py"))]
+        for path in sources:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imports = [item.name for item in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                    imports = [node.module]
+                else:
+                    continue
+                self.assertFalse(
+                    any(name.split(".")[0] == "logging" for name in imports),
+                    f"{path.relative_to(REPO_ROOT)}:{node.lineno} must import logger from astrbot.api",
+                )
+
     def test_setup_view_static_dependencies_are_safe_and_archived(self):
         if not shutil.which("git") or not (REPO_ROOT / ".git").exists():
             self.skipTest("需要 Git 工作树以验证真实分发归档")
@@ -233,7 +251,7 @@ class ReleaseHygieneTests(unittest.TestCase):
             self.assertNotIn("RealPass987", joined)
             self.assertNotIn(tok_google, joined)
 
-    def test_binary_search_replay_and_prompt_blocks_match_linear_behavior(self):
+    def test_history_replay_matches_linear_reference(self):
         messages = []
         for i in range(12):
             messages.append({"role": "user", "content": f"问题 {i}：" + ("内容" * 20)})
@@ -271,7 +289,7 @@ class ReleaseHygieneTests(unittest.TestCase):
             self.assertIn('"status": "historical"', blocks_900[0]["text"])
             self.assertNotIn("Conversation attachment", blocks_900[0]["text"])
 
-        with self.subTest(budget=1000, scenario="current_turn_image_under_binary_trim"):
+        with self.subTest(budget=1000, scenario="current_turn_image_under_trim"):
             cur_img = {"type": "image", "mimeType": "image/png", "data": "WFla" * 30}
             mm_cur_messages = mm_messages[:-1] + [
                 {"role": "user", "content": [{"type": "text", "text": "当前追问"}, cur_img]}

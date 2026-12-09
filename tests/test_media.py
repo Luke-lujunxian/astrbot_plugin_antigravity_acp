@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
-from agy_provider.media import ImageFingerprints, _jpeg, prepare_media, validate_image
+from agy_provider.media import ImageFingerprints, _download, _jpeg, prepare_media, validate_image
 from agy_provider.messages import digest
 
 SOI = b"\xff\xd8"
@@ -235,7 +235,7 @@ class PngMediaTests(unittest.TestCase):
 
 class DeclaredMimeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.settings = Settings(enable_images=True, image_max_count=1)
+        self.settings = Settings(enable_images=True, image_max_count=1, keep_recent_image_turns=0)
 
     async def test_inline_mislabels_dedupe_and_keep_historical_identity(self):
         for data, actual, declared in (
@@ -297,6 +297,40 @@ class DeclaredMimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(caught.exception.code, "IMAGE_MIME")
                 with self.assertRaises(AgyError):
                     await prepare_media([], "now", None, [f"data:{mime};base64,{encoded}"], self.settings)
+
+    async def test_image_redirects_preserve_https(self):
+        png = _build_png()
+        for origin, location, allowed in (
+            ("https", "http://cdn.example.test/image.png", False),
+            ("https", "https://cdn.example.test/image.png", True),
+            ("https", "/image.png", True),
+            ("http", "https://cdn.example.test/image.png", True),
+        ):
+            with self.subTest(origin=origin, location=location):
+                redirect, success = asyncio.StreamReader(), asyncio.StreamReader()
+                redirect.feed_data(
+                    f"HTTP/1.1 302 Found\r\nLocation: {location}\r\n\r\n".encode("ascii")
+                )
+                success.feed_data(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\n" + png)
+                redirect.feed_eof()
+                success.feed_eof()
+                writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+                with (
+                    patch("agy_provider.media._resolve", return_value="8.8.8.8") as resolve,
+                    patch("asyncio.open_connection", side_effect=[(redirect, writer), (success, writer)]) as connect,
+                ):
+                    download = _download(f"{origin}://images.example.test/start", self.settings)
+                    if allowed:
+                        self.assertEqual(await download, (png, "image/png"))
+                        self.assertEqual(connect.await_count, 2)
+                        hostname = "images.example.test" if location.startswith("/") else "cdn.example.test"
+                        self.assertEqual(connect.await_args.kwargs["server_hostname"], hostname)
+                    else:
+                        with self.assertRaises(AgyError) as caught:
+                            await download
+                        self.assertEqual(caught.exception.code, "IMAGE_DOWNLOAD")
+                        resolve.assert_awaited_once_with("images.example.test", 443)
+                        self.assertEqual(connect.await_count, 1)
 
 
 if __name__ == "__main__":

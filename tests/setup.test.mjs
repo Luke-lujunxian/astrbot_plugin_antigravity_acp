@@ -183,6 +183,8 @@ test("missing CLI enables installation guidance and prevents login/save", async 
   const data = base(); data.report = {status: "blocked", error_code: "NOT_INSTALLED"};
   const ui = await boot(data);
   assert.equal(ui.get("install-details").open, true);
+  assert.equal(ui.get("install-url").value, data.environment.install_url);
+  assert.doesNotMatch(html, /id="(?:install-command|copy-command)"/);
   assert.equal(ui.get("login").disabled, true);
   assert.equal(ui.get("apply").disabled, true);
   assert.equal(ui.get("check-badge").textContent, "未找到 CLI");

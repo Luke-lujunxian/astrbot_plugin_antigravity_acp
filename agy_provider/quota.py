@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import hmac
 import json
-import logging
 import math
 import os
 import re
@@ -149,7 +148,7 @@ def _parse_quota_payload(raw, *, method="legacy_slash_usage", stderr="", exit_co
                 fraction = row["remaining_fraction"]
                 if type(fraction) not in (int, float) or not math.isfinite(fraction) or not 0 <= fraction <= 1:
                     raise ValueError
-                stamp = row["reset_time"]
+                stamp = row.get("reset_time")
                 if stamp is None or stamp == "":
                     stamp = None
                 else:
@@ -250,7 +249,10 @@ def _environment():
 class QuotaService:
     def __init__(self, settings, *, logger=None, is_login_busy=None):
         self.settings = settings
-        self.logger = logger if logger is not None else logging.getLogger(__name__)
+        if logger is None:
+            from astrbot.api import logger
+
+        self.logger = logger
         self._is_login_busy = is_login_busy if is_login_busy is not None else (lambda: False)
         self.version_cache = None
         self.cli_identity = None

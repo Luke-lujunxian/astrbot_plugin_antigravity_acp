@@ -52,6 +52,7 @@ class Settings:
     image_max_bytes: int = 8388608
     image_max_pixels: int = 20000000
     image_timeout: int = 15
+    keep_recent_image_turns: int = 2
 
     @classmethod
     def from_dict(cls, values: dict, *, on_repair=None) -> "Settings":
@@ -72,14 +73,15 @@ class Settings:
             "image_max_bytes": (1024, 33554432),
             "image_max_pixels": (1, 40000000),
             "image_timeout": (1, 60),
+            "keep_recent_image_turns": (0, 8),
             "startup_timeout": (5, 300),
             "request_timeout": (10, 1800),
             "queue_timeout": (1, 300),
             "max_concurrent": (1, 8),
             "max_sessions": (1, 16),
             "max_pending": (1, 128),
-            "idle_ttl": (30, 3600),
-            "history_bytes": (4096, 160000),
+            "idle_ttl": (30, 86400),
+            "history_bytes": (4096, 180224),
             "max_output_bytes": (4096, 8388608),
             "empty_dedupe_ttl": (0, 300),
             "quota_cooldown": (0, 300),

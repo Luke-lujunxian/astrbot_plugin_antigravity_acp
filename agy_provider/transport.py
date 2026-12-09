@@ -23,6 +23,7 @@ from .context_usage import ContextUsage
 from .errors import AgyError, classified_error, remote_error
 from .notices import RetryNoticeGuard, TerminalNoticeGuard
 from .process import build_child_env, spawn, stop_process
+from .tools import CALL_MCP_TOOL_NAME
 
 if TYPE_CHECKING:
     from .models import ModelSelection
@@ -500,13 +501,21 @@ class AcpClient:
                     or broker.count >= broker.settings.tool_max_calls):
                 return None
         else:
-            observed = broker.notifications.get(ident)
             call_name = call.get("name")
-            if call_name == "call_mcp_tool" and "args" not in call and "rawInput" not in call:
-                name = observed[0] if observed and ident in broker.wrapped_mcp_calls else None
-            else:
-                name = broker.active_snapshot.notification_name(call_name, call)
+            name = broker.active_snapshot.notification_name(call_name, call)
+            observed = broker.notifications.get(ident)
+            observed_wrapped = bool(observed[3]) if observed and len(observed) >= 4 else False
+            if (
+                name is None
+                and call_name == CALL_MCP_TOOL_NAME
+                and observed_wrapped
+                and "args" not in call
+                and "rawInput" not in call
+                and observed[0] in broker.active_snapshot.to_wire
+            ):
+                name = observed[0]
             if (name is None or not observed or observed[0] != name
+                    or (call_name == CALL_MCP_TOOL_NAME) != observed_wrapped
                     or observed[1] not in ("pending", "in_progress")
                     or not broker.permission_args_match(ident, call)):
                 return None
