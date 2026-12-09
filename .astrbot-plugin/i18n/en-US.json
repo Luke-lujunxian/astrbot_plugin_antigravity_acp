@@ -150,8 +150,8 @@
       "hint": "Enter the host tool names to load up front, or enter * for all tools. Leave empty to use the AGY CLI default."
     },
     "keep_recent_image_turns": {
-      "description": "Recent user turns whose images stay attached on rebuild",
-      "hint": "Keep real images for the last N prior user turns when replaying or rebuilding a session (0 attaches current-turn images only and sends hashes for older turns). Reused native sessions always retain prior visual context. Integer range: 0–8."
+      "description": "User turns eligible for image replay",
+      "hint": "With image input enabled, replay validated local or inline images from the last N prior user turns when space remains after text history. Text-only turns also count. Set 0 to keep only hashes for historical images. Integer range: 0–8."
     },
     "media_roots": {
       "description": "Allowed media directories (absolute paths, no symlinks)",

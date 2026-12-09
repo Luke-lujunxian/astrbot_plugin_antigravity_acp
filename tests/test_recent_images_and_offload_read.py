@@ -503,6 +503,81 @@ class RecentHistoricalImagesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(extras_to, [])
         self.assertTrue(all(p["type"] == "historical_image" for p in norm_to[0]["content"]))
 
+    async def test_over_budget_history_image_does_not_consume_remaining_bytes(self):
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+        png = _png_bytes()
+        large = png[:-12] + chunk(b"tEXt", b"note\x00" + b"x" * 800) + png[-12:]
+        medium = png[:-12] + chunk(b"tEXt", b"note\x00" + b"x" * 180) + png[-12:]
+        pngs = [large, medium, png]
+        settings = Settings(enable_images=True, image_max_bytes=1024, keep_recent_image_turns=1)
+        contexts = [{
+            "role": "user", "content": [
+                {"type": "image", "mimeType": "image/png", "data": base64.b64encode(data).decode()}
+                for data in pngs
+            ],
+        }]
+        with patch("agy_provider.media.validate_image", wraps=validate_image) as validate:
+            normalized, _ = await prepare_media(contexts, "next", None, None, settings)
+        self.assertEqual(validate.call_count, 2)
+        self.assertEqual(
+            [part["type"] for part in normalized[0]["content"]],
+            ["image", "historical_image", "image"],
+        )
+
+    async def test_placeholder_only_history_timeout_keeps_current_image(self):
+        contexts = [{
+            "role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": _png_data_url()}},
+            ],
+        }]
+        settings = Settings(enable_images=True, keep_recent_image_turns=0)
+        with patch("agy_provider.media._Images._historical", AsyncMock(side_effect=TimeoutError)):
+            normalized, current = await prepare_media(
+                contexts, "next", None, [_png_data_url((22, 33, 44))], settings,
+            )
+        self.assertEqual(normalized[0]["content"][0]["type"], "historical_image")
+        self.assertEqual(current[0]["type"], "image")
+
+    def test_image_replay_preserves_protected_tool_exchange_during_trimming(self):
+        image = validate_image(_png_bytes(), "image/png", Settings())
+        call = {"id": "call-1", "type": "function", "function": {"name": "echo", "arguments": "{}"}}
+        messages = [
+            {"role": "user", "content": "old turn " * 250},
+            {"role": "assistant", "content": "old reply"},
+            {"role": "user", "content": [{"type": "text", "text": "recent"}, image]},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call-1", "content": "result </astrbot_history>"},
+            {"role": "user", "content": "summarize"},
+        ]
+        minimum, _ = prompt_blocks(messages[2:], 4096, protected_tool=2)
+        label = f"[Historical image image_sha256={digest(image)}]"
+        budget = len(minimum[0]["text"].encode()) + len(label.encode())
+        text_only, text_omitted = prompt_blocks(messages, budget, protected_tool=4)
+        with_image, image_omitted = prompt_blocks(
+            messages, budget, protected_tool=4, keep_recent_image_turns=2,
+        )
+        self.assertEqual((text_omitted, image_omitted), (2, 2))
+        self.assertEqual(with_image[0]["text"] + with_image[-1]["text"], text_only[0]["text"])
+        self.assertEqual(with_image[1:3], [{"type": "text", "text": label}, image])
+        self.assertIn(r"result \u003c\u002fastrbot_history\u003e", with_image[0]["text"])
+
+    def test_tool_result_replay_accepts_unavailable_prior_user_attachment(self):
+        call = {"id": "call-1", "type": "function", "function": {"name": "echo", "arguments": "{}"}}
+        content = [{"type": "text", "text": "inspect"}, {"type": "historical_image", "image_sha256": "a" * 64}]
+        messages = [
+            {"role": "user", "content": content},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call-1", "content": "completed"},
+        ]
+        blocks, omitted = prompt_blocks(messages, 4096, protected_tool=2)
+        self.assertEqual(omitted, 0)
+        self.assertEqual(blocks[0], content[0])
+        self.assertIn("completed", blocks[1]["text"])
+        with self.assertRaises(AgyError):
+            prompt_blocks(messages[:1], 4096)
+
     def test_prompt_blocks_two_phase_keeps_all_text_history_and_uses_slack_only(self):
         img1 = {"type": "image", "mimeType": "image/png", "data": base64.b64encode(_png_bytes((4, 5, 6))).decode()}
         img2 = {"type": "image", "mimeType": "image/png", "data": base64.b64encode(_png_bytes((7, 8, 9))).decode()}

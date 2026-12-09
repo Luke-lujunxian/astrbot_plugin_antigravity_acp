@@ -540,14 +540,16 @@ class _Images:
         else:
             data, stamp = await _worker(_local, _local_source(source), self.settings)
             cache_key = (cache_key, stamp)
-        block = await _worker(validate_image, data, declared, self.settings)
         identity = hashlib.sha256(data).digest()
-        if identity not in self.unique:
+        is_new = identity not in self.unique
+        if is_new:
             if len(self.unique) >= self.settings.image_max_count:
                 raise _error("IMAGE_COUNT", "图片数量超过预算。")
-            self.byte_count += len(data)
-            if self.byte_count > self.settings.image_max_bytes:
+            if self.byte_count + len(data) > self.settings.image_max_bytes:
                 raise _error("IMAGE_BYTES", "图片总量超过字节预算。")
+        block = await _worker(validate_image, data, declared, self.settings)
+        if is_new:
+            self.byte_count += len(data)
             self.unique[identity] = block
         block = self.unique[identity]
         self.cache.remember(cache_key, digest(block))
@@ -556,13 +558,6 @@ class _Images:
 
     def _key(self, source, declared):
         return (self.scope, declared, hashlib.sha256(source.encode("utf-8", "surrogatepass")).digest())
-
-    async def historical(self, source, declared):
-        try:
-            async with asyncio.timeout(self.settings.image_timeout):
-                return await self._historical(source, _declared_mime(declared))
-        except TimeoutError:
-            raise _error("IMAGE_TIMEOUT", "图片元数据读取超时。") from None
 
     async def _historical(self, source, declared):
         if not isinstance(source, str):
@@ -657,7 +652,7 @@ class _Images:
         try:
             async with asyncio.timeout(timeout_budget):
                 return await self._block(source, declared_norm)
-        except (TimeoutError, AgyError):
+        except (TimeoutError, AgyError, OSError, ValueError):
             return await self._historical_safe(source, declared)
 
     async def parts(self, value, *, allow_images=True, historical=False, best_effort=False, dedupe=True):
@@ -677,7 +672,7 @@ class _Images:
                 item = part.get("image_url")
                 source = item.get("url") if isinstance(item, dict) else None
                 if historical:
-                    part = await self.historical(source, None)
+                    part = await self._historical_safe(source, None)
                 elif best_effort:
                     part = await self.recent_block(source, None)
                 else:
@@ -686,7 +681,7 @@ class _Images:
                 if not isinstance(part.get("mimeType"), str):
                     raise _error("IMAGE_MIME", "图片块缺少 MIME。")
                 load = (
-                    self.historical
+                    self._historical_safe
                     if historical
                     else (self.recent_block if best_effort else self.block)
                 )
@@ -763,15 +758,11 @@ async def prepare_media(contexts, prompt, extra_parts, image_urls, settings, *, 
         if keep_turns > 0 and settings.enable_images
         else set()
     )
-    history_images = (
-        _Images(
-            settings,
-            cache,
-            scope,
-            deadline=asyncio.get_running_loop().time() + settings.image_timeout,
-        )
-        if retained_history_indices
-        else None
+    history_images = _Images(
+        settings,
+        cache,
+        scope,
+        deadline=asyncio.get_running_loop().time() + settings.image_timeout,
     )
     # Load retained historical turns newest-first on a separate budget so
     # earlier history cannot starve current-turn images, and failures degrade
@@ -788,10 +779,11 @@ async def prepare_media(contexts, prompt, extra_parts, image_urls, settings, *, 
     for index, message in enumerate(raw_list):
         if index in retained_history_indices:
             continue
-        message["content"] = await images.parts(
+        historical = index != current_index
+        loader = history_images if historical else images
+        message["content"] = await loader.parts(
             message.get("content"), allow_images=message.get("role") == "user",
-            historical=prompt is not None or index != len(raw_list) - 1,
-            dedupe=index not in tool_image_indices,
+            historical=historical, dedupe=index not in tool_image_indices,
         )
     extra_images = _Images(settings, cache, scope) if raw_tail is not None else images
     extras = await extra_images.parts(extra_parts or [])

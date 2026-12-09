@@ -1,7 +1,6 @@
 """Bounded native process pool; AstrBot history is the source of truth."""
 
 import asyncio
-import os
 import re
 import secrets
 import time
