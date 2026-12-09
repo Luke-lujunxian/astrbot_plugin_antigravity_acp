@@ -769,44 +769,6 @@ def prompt_blocks(messages, budget, *, protected_tool=None, keep_recent_image_tu
     if not history:
         return blocks, 0
 
-    candidate_indices = []
-    if keep_recent_image_turns > 0:
-        user_indices = [
-            i for i in range(len(history))
-            if messages[i]["role"] == "user"
-            and not (
-                i >= 2
-                and messages[i - 1]["role"] == "tool"
-                and tool_continuation_tail(messages[i - 2 : i + 1], allow_historical=True) is not None
-            )
-        ]
-        candidate_indices = user_indices[-keep_recent_image_turns:]
-
-    def retained_for_cut(cut):
-        if not candidate_indices:
-            return [], 0
-        retained = []
-        seen_hist = set()
-        label_bytes = 0
-        for idx in candidate_indices:
-            if idx < cut:
-                continue
-            content = messages[idx].get("content")
-            if not isinstance(content, list):
-                continue
-            for part in content:
-                if not isinstance(part, dict) or part.get("type") != "image":
-                    continue
-                sha = digest(part)
-                if sha in seen_hist:
-                    continue
-                seen_hist.add(sha)
-                label = {"type": "text", "text": f"[Historical image image_sha256={sha}]"}
-                label_bytes += len(label["text"].encode())
-                retained.append(label)
-                retained.append(dict(part))
-        return retained, label_bytes
-
     def envelope(cut):
         return _quoted("astrbot_history", {"omitted_messages": cut, "messages": history[cut:]}) + "\n\n"
 
@@ -823,15 +785,53 @@ def prompt_blocks(messages, budget, *, protected_tool=None, keep_recent_image_tu
         mid = (low + high) // 2
         cut = cuts[mid]
         prefix = envelope(cut)
-        hist_blocks, label_bytes = retained_for_cut(cut)
-        if len(prefix.encode()) + label_bytes <= remaining:
-            best = (prefix, cut, hist_blocks)
+        if len(prefix.encode()) <= remaining:
+            best = (prefix, cut)
             high = mid - 1
         else:
             low = mid + 1
     if best is None:
         raise AgyError("INPUT_LIMIT", "当前输入已占满预算，无法附加历史截断标记。")
-    prefix, omitted, hist_blocks = best
+    prefix, omitted = best
+
+    # 裁剪先保完整文本历史；仅用剩余字节余量从新到旧补回近期历史图片及标注。
+    hist_blocks = []
+    if keep_recent_image_turns > 0:
+        user_indices = [
+            i for i in range(omitted, len(history))
+            if messages[i]["role"] == "user"
+            and not (
+                i >= 2
+                and messages[i - 1]["role"] == "tool"
+                and tool_continuation_tail(messages[i - 2 : i + 1], allow_historical=True) is not None
+            )
+        ]
+        slack = remaining - len(prefix.encode())
+        seen_hist = set()
+        chosen_rev = []
+        for idx in reversed(user_indices[-keep_recent_image_turns:]):
+            content = messages[idx].get("content")
+            if not isinstance(content, list):
+                continue
+            turn_parts = []
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "image":
+                    continue
+                sha = digest(part)
+                if sha in seen_hist:
+                    continue
+                seen_hist.add(sha)
+                label = {"type": "text", "text": f"[Historical image image_sha256={sha}]"}
+                cost = len(label["text"].encode())
+                if cost > slack:
+                    continue
+                slack -= cost
+                turn_parts.append((label, dict(part)))
+            for label, img in reversed(turn_parts):
+                chosen_rev.append(img)
+                chosen_rev.append(label)
+        hist_blocks = list(reversed(chosen_rev))
+
     if hist_blocks:
         blocks = [{"type": "text", "text": prefix}, *hist_blocks, *blocks]
     elif blocks and blocks[0]["type"] == "text":

@@ -11,6 +11,7 @@ from .errors import AgyError
 from .process import cli_version
 
 VERIFIED_READ_VERSIONS = frozenset({"1.5.17", "1.5.18"})
+VERIFIED_OFFLOAD_READ_VERSIONS = frozenset({"1.5.27"})
 SEARCH_ABORTED_NOTICE = "检测到 CLI 联网搜索，已中止本轮；该搜索请求可能已经发出。"
 NON_SEARCH_ABORTED_NOTICE = "检测到 CLI 尝试调用未授权的内置工具，已中止本轮。"
 
@@ -126,6 +127,11 @@ def supports_read(version):
     return sys.platform == "linux" and cli_version(version) in VERIFIED_READ_VERSIONS
 
 
+def supports_offload_read(version):
+    """仅对已实测验证 MCP offload 媒体前置权限协议的 Linux CLI 版本开放。"""
+    return sys.platform == "linux" and cli_version(version) in VERIFIED_OFFLOAD_READ_VERSIONS
+
+
 def builtin_tools_configured(settings) -> bool:
     """判断总闸开启后是否存在可脱离宿主 MCP 独立激活的原生工具。"""
     if not getattr(settings, "enable_tools", False):
@@ -215,9 +221,10 @@ def read_target(call, workspace):
 
 
 def read_offload_media_target(call, app_dir, session_id):
-    """校验受限的 MCP offload 媒体读取请求，仅放行当前会话 .system_generated/steps/<n>/media_*。"""
+    """校验受限的 MCP offload 媒体读取请求，仅放行已验证 Linux 环境下当前会话 .system_generated/steps/<n>/media_*。"""
     if (
-        app_dir is None
+        sys.platform != "linux"
+        or app_dir is None
         or not isinstance(session_id, str)
         or not _OFFLOAD_SESSION_RE.fullmatch(session_id)
         or session_id in {".", ".."}
@@ -237,12 +244,7 @@ def read_offload_media_target(call, app_dir, session_id):
     path = Path(raw)
     if not path.is_absolute() or str(path) != raw:
         return None
-    base_app_dir = (
-        Path(str(app_dir)[4:])
-        if os.name == "nt" and str(app_dir).startswith("\\\\?\\") and not raw.startswith("\\\\?\\")
-        else app_dir
-    )
-    expected_steps = base_app_dir / "brain" / session_id / ".system_generated" / "steps"
+    expected_steps = app_dir / "brain" / session_id / ".system_generated" / "steps"
     if (
         path.parent.parent != expected_steps
         or not _OFFLOAD_STEP_RE.fullmatch(path.parent.name)
@@ -250,43 +252,36 @@ def read_offload_media_target(call, app_dir, session_id):
     ):
         return None
     try:
-        app_stat = base_app_dir.lstat()
-        if not stat.S_ISDIR(app_stat.st_mode) or base_app_dir.is_symlink():
+        app_stat = app_dir.lstat()
+        if (
+            not stat.S_ISDIR(app_stat.st_mode)
+            or app_dir.is_symlink()
+            or app_dir.resolve(strict=True) != app_dir
+            or app_stat.st_uid != os.getuid()
+            or app_stat.st_mode & 0o077
+        ):
             return None
-        if os.name == "posix":
-            if (
-                base_app_dir.resolve(strict=True) != base_app_dir
-                or app_stat.st_uid != os.getuid()
-                or app_stat.st_mode & 0o077
-            ):
-                return None
-        current = base_app_dir
+        current = app_dir
         for component in ("brain", session_id, ".system_generated", "steps", path.parent.name):
             current = current / component
             dir_stat = current.lstat()
-            if not stat.S_ISDIR(dir_stat.st_mode) or current.is_symlink():
-                return None
-            if os.name == "posix" and (
-                dir_stat.st_uid != os.getuid() or dir_stat.st_mode & 0o022
+            if (
+                not stat.S_ISDIR(dir_stat.st_mode)
+                or current.is_symlink()
+                or dir_stat.st_uid != os.getuid()
+                or dir_stat.st_mode & 0o022
             ):
                 return None
         info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or path.is_symlink():
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or path.is_symlink()
+            or info.st_nlink != 1
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o022
+            or path.resolve(strict=True) != path
+        ):
             return None
-        if os.name == "posix":
-            if (
-                info.st_nlink != 1
-                or info.st_uid != os.getuid()
-                or info.st_mode & 0o022
-                or path.resolve(strict=True) != path
-            ):
-                return None
-        else:
-            canonical_app = base_app_dir.resolve(strict=True)
-            if path.resolve(strict=True) != (
-                canonical_app / "brain" / session_id / ".system_generated" / "steps" / path.parent.name / path.name
-            ):
-                return None
         return raw
     except (OSError, RuntimeError, ValueError):
         return None

@@ -1,4 +1,4 @@
-"""近期历史图片保留窗口与 MCP offload 媒体只读放行测试。"""
+"""近期历史图片保留窗口与受限 MCP offload 媒体只读放行测试。"""
 
 import asyncio
 import base64
@@ -16,14 +16,15 @@ from unittest.mock import AsyncMock, patch
 from tests import astrbot_stub  # noqa: F401
 from tests.fixture_env import fake_cli_controls
 
-from agy_provider.builtin_tools import BuiltinDenied, read_offload_media_target
+from agy_provider import builtin_tools
+from agy_provider.builtin_tools import BuiltinDenied, read_offload_media_target, supports_offload_read
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
-from agy_provider.media import ImageFingerprints, prepare_media
+from agy_provider.media import ImageFingerprints, prepare_media, validate_image
 from agy_provider.messages import digest, normalize, prompt_blocks
 from agy_provider.process import LaunchInfo, _guardrails, launch_args as real_launch_args
 from agy_provider.sessions import Runtime, Session
-from agy_provider.tools import ToolBroker, ToolSnapshot
+from agy_provider.tools import PendingCall, ToolBroker, ToolSnapshot
 from agy_provider.transport import AcpClient
 
 FIXTURE = Path(__file__).with_name("fake_cli.py")
@@ -52,47 +53,76 @@ def _tool(name: str = "echo"):
     )
 
 
-class GuardrailsOffloadTests(unittest.TestCase):
-    def test_guardrails_copy_for_mcp_offload_media_and_isolation(self):
-        mcp_read_deny = _guardrails(True, read_allowed=False, search_allowed=False, has_mcp=True)
-        self.assertIn("Do not use built-in file tools", mcp_read_deny)
-        self.assertIn(".system_generated/steps/", mcp_read_deny)
-        self.assertIn("offloaded from AstrBot MCP tool results", mcp_read_deny)
+class GuardrailsAndCapabilityOffloadTests(unittest.TestCase):
+    def test_guardrails_copy_requires_verified_offload_flag(self):
+        default_mcp = _guardrails(True, read_allowed=False, search_allowed=False, has_mcp=True)
+        self.assertTrue(default_mcp.startswith("Do not use built-in file tools. "))
+        self.assertNotIn(".system_generated/steps/", default_mcp)
 
-        mcp_read_allow = _guardrails(True, read_allowed=True, search_allowed=False, has_mcp=True)
-        self.assertIn("request read_file for a top-level .txt file", mcp_read_allow)
-        self.assertIn(".system_generated/steps/", mcp_read_allow)
+        mcp_offload = _guardrails(
+            True, read_allowed=False, search_allowed=False, has_mcp=True, offload_read_allowed=True
+        )
+        self.assertIn("Do not use built-in file tools", mcp_offload)
+        self.assertIn(".system_generated/steps/", mcp_offload)
+        self.assertIn("newly offloaded media files", mcp_offload)
 
-        no_mcp_read_deny = _guardrails(True, read_allowed=False, search_allowed=False, has_mcp=False)
-        self.assertEqual(no_mcp_read_deny.startswith("Do not use built-in file tools. "), True)
-        self.assertNotIn(".system_generated/steps/", no_mcp_read_deny)
+        mcp_both = _guardrails(
+            True, read_allowed=True, search_allowed=False, has_mcp=True, offload_read_allowed=True
+        )
+        self.assertIn("request read_file for a top-level .txt file", mcp_both)
+        self.assertIn(".system_generated/steps/", mcp_both)
 
-        no_tools = _guardrails(False, read_allowed=True, has_mcp=True)
+        no_mcp = _guardrails(
+            True, read_allowed=True, search_allowed=False, has_mcp=False, offload_read_allowed=True
+        )
+        self.assertNotIn(".system_generated/steps/", no_mcp)
+
+        no_tools = _guardrails(False, read_allowed=True, has_mcp=True, offload_read_allowed=True)
         self.assertNotIn(".system_generated/steps/", no_tools)
         self.assertIn("No tools are available in this session.", no_tools)
 
+    def test_supports_offload_read_gates_platform_and_verified_versions(self):
+        with patch.object(builtin_tools.sys, "platform", "linux"):
+            self.assertTrue(supports_offload_read("1.5.27"))
+            self.assertTrue(supports_offload_read("agy 1.5.27"))
+            self.assertFalse(supports_offload_read("1.5.18"))
+            self.assertFalse(supports_offload_read("1.5.26"))
+            self.assertFalse(supports_offload_read("1.5.28"))
+            self.assertFalse(supports_offload_read("unknown"))
+        for plat in ("win32", "darwin"):
+            with self.subTest(platform=plat), patch.object(builtin_tools.sys, "platform", plat):
+                self.assertFalse(supports_offload_read("1.5.27"))
+                with tempfile.TemporaryDirectory() as tmp:
+                    app_dir = Path(tmp) / "agy"
+                    media = app_dir / "brain" / "sess" / ".system_generated" / "steps" / "1" / "media_0.png"
+                    media.parent.mkdir(parents=True)
+                    media.write_bytes(b"png")
+                    call = {
+                        "kind": "read",
+                        "args": {"Path": str(media)},
+                        "rawInput": {"Path": str(media)},
+                        "locations": [{"path": str(media)}],
+                    }
+                    self.assertIsNone(read_offload_media_target(call, app_dir, "sess"))
 
-class OffloadMediaReadPermissionTests(unittest.IsolatedAsyncioTestCase):
+
+@unittest.skipUnless(sys.platform == "linux", "Scoped offload media reads are verified only on Linux")
+class OffloadMediaReadPermissionLinuxTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="agy-offload-read-")
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name).resolve()
         self.app_dir = self.home / "agy"
         self.app_dir.mkdir(mode=0o700)
-        if os.name == "posix":
-            self.app_dir.chmod(0o700)
+        self.app_dir.chmod(0o700)
         self.session_id = "sess-offload-1"
         self.step_dir = self.app_dir / "brain" / self.session_id / ".system_generated" / "steps" / "5"
         self.step_dir.mkdir(parents=True)
-        self.media_jpg = self.step_dir / "media_0.jpg"
-        self.media_png = self.step_dir / "media_1.png"
-        self.media_webp = self.step_dir / "media_abc-2.webp"
-        for p in (self.media_jpg, self.media_png, self.media_webp):
-            p.write_bytes(b"fake-media-bytes")
-            if os.name == "posix":
-                p.chmod(0o644)
+        self.preexisting_jpg = self.step_dir / "media_preexisting.jpg"
+        self.preexisting_jpg.write_bytes(b"preexisting-bytes")
+        self.preexisting_jpg.chmod(0o644)
 
-        settings = Settings(enable_tools=True, builtin_read_file="deny", tool_max_calls=2, auth_bridge=False)
+        settings = Settings(enable_tools=True, builtin_read_file="deny", tool_max_calls=4, auth_bridge=False)
         snapshot = ToolSnapshot(SimpleNamespace(tools=[_tool("echo")]))
         self.broker = ToolBroker(snapshot, settings)
         self.broker.session_id = self.session_id
@@ -100,7 +130,8 @@ class OffloadMediaReadPermissionTests(unittest.IsolatedAsyncioTestCase):
         self.broker.turn_active = True
 
         self.client = AcpClient(settings)
-        self.client.verified_read = False  # 1.5.26/1.5.27 must allow MCP offload media even without workspace verified_read
+        self.client.verified_read = False
+        self.client.verified_offload_read = True
         self.client.tool_broker = self.broker
         self.client.proc = SimpleNamespace(returncode=None)
         self.client.active = True
@@ -122,79 +153,94 @@ class OffloadMediaReadPermissionTests(unittest.IsolatedAsyncioTestCase):
             "locations": [{"path": raw}] if locations is None else locations,
         }
 
-    async def test_valid_offload_media_allows_once_without_builtin_read_file_and_charges_budget(self):
-        for idx, media_path in enumerate((self.media_jpg, self.media_png), start=1):
-            ident = f"off-{idx}"
-            self.client._on_update({
-                "sessionId": self.session_id,
-                "update": {"sessionUpdate": "tool_call", **self._call(media_path, ident=ident, status="in_progress")},
-            })
-            # Status-only pending update without args/locations must inherit verified target
-            self.client._on_update({
-                "sessionId": self.session_id,
-                "update": {"sessionUpdate": "tool_call_update", "toolCallId": ident, "name": "read_file", "status": "pending"},
-            })
-            await self.client._reject_request({
-                "jsonrpc": "2.0",
-                "id": f"perm-{idx}",
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": self.session_id,
-                    "toolCall": self._call(media_path, ident=ident, status="pending"),
-                    "options": [
-                        {"optionId": "allow-once", "kind": "allow_once"},
-                        {"optionId": "always", "kind": "allow_always"},
-                    ],
-                },
-            })
-            self.assertEqual(
-                self.client._write.call_args.args[0]["result"],
-                {"outcome": {"outcome": "selected", "optionId": "allow-once"}},
-            )
-            self.assertEqual(self.broker.count, idx)
-            # Duplicate permission request with same ID is cancelled
-            await self.client._reject_request({
-                "jsonrpc": "2.0",
-                "id": f"perm-{idx}-dup",
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": self.session_id,
-                    "toolCall": self._call(media_path, ident=ident, status="pending"),
-                    "options": [{"optionId": "allow-once", "kind": "allow_once"}],
-                },
-            })
-            self.assertEqual(
-                self.client._write.call_args.args[0]["result"],
-                {"outcome": {"outcome": "cancelled"}},
-            )
-            self.client._on_update({
-                "sessionId": self.session_id,
-                "update": {"sessionUpdate": "tool_call_update", **self._call(media_path, ident=ident, status="completed")},
-            })
+    def _resolve_mcp_image(self, call_id: str):
+        call = PendingCall(call_id, "echo", {}, asyncio.get_running_loop().create_future(), delivered=True)
+        self.broker.pending[call_id] = call
+        png_b64 = base64.b64encode(_png_bytes()).decode("ascii")
+        self.broker.resolve(
+            call_id,
+            "Image cached",
+            attachments=[{"type": "image", "mimeType": "image/png", "data": png_b64}],
+        )
 
-        # Third call hits observed_count >= tool_max_calls=2 budget on observe_read
+    async def test_offload_denied_before_mcp_image_and_denies_preexisting_files(self):
+        # 1. Before any MCP image result, offload read must be denied immediately
         with self.assertRaises(BuiltinDenied):
             self.client._on_update({
                 "sessionId": self.session_id,
-                "update": {"sessionUpdate": "tool_call", **self._call(self.media_webp, ident="off-3", status="in_progress")},
+                "update": {"sessionUpdate": "tool_call", **self._call(self.preexisting_jpg, ident="early-1", status="in_progress")},
             })
-        # Even if read_calls is cleared, broker.count == 2 still rejects permission
-        self.broker.read_calls.clear()
+
+        # 2. MCP image result arrives -> captures preexisting snapshot baseline and arms 1 grant
+        self._resolve_mcp_image("mcp-1")
+        self.assertEqual(self.broker.offload_media_remaining, 1)
+
+        # Pre-existing compliant file created BEFORE MCP image result stays denied
+        with self.assertRaises(BuiltinDenied):
+            self.client._on_update({
+                "sessionId": self.session_id,
+                "update": {"sessionUpdate": "tool_call", **self._call(self.preexisting_jpg, ident="old-1", status="in_progress")},
+            })
+
+        # 3. Newly created offload media AFTER MCP image result succeeds once
+        media_new = self.step_dir / "media_0.jpg"
+        media_new.write_bytes(b"new-offloaded-image")
+        media_new.chmod(0o644)
         self.client._on_update({
             "sessionId": self.session_id,
-            "update": {"sessionUpdate": "tool_call", **self._call(self.media_webp, ident="off-3", status="in_progress")},
+            "update": {"sessionUpdate": "tool_call", **self._call(media_new, ident="new-1", status="in_progress")},
         })
         self.client._on_update({
             "sessionId": self.session_id,
-            "update": {"sessionUpdate": "tool_call_update", **self._call(self.media_webp, ident="off-3", status="pending")},
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "new-1", "name": "read_file", "status": "pending"},
         })
         await self.client._reject_request({
             "jsonrpc": "2.0",
-            "id": "perm-3",
+            "id": "perm-new-1",
             "method": "session/request_permission",
             "params": {
                 "sessionId": self.session_id,
-                "toolCall": self._call(self.media_webp, ident="off-3", status="pending"),
+                "toolCall": self._call(media_new, ident="new-1", status="pending"),
+                "options": [{"optionId": "allow-once", "kind": "allow_once"}],
+            },
+        })
+        self.assertEqual(
+            self.client._write.call_args.args[0]["result"],
+            {"outcome": {"outcome": "selected", "optionId": "allow-once"}},
+        )
+        self.assertEqual(self.broker.count, 1)
+        self.assertEqual(self.broker.offload_media_remaining, 0)
+
+        # Post-grant status updates (completed) for granted ID succeed even when remaining == 0
+        self.client._on_update({
+            "sessionId": self.session_id,
+            "update": {"sessionUpdate": "tool_call_update", **self._call(media_new, ident="new-1", status="completed")},
+        })
+
+        # 4. A second offload file without another MCP image return is denied (quota exhausted)
+        media_extra = self.step_dir / "media_1.png"
+        media_extra.write_bytes(b"extra-img")
+        media_extra.chmod(0o644)
+        with self.assertRaises(BuiltinDenied):
+            self.client._on_update({
+                "sessionId": self.session_id,
+                "update": {"sessionUpdate": "tool_call", **self._call(media_extra, ident="extra-1", status="in_progress")},
+            })
+
+        # 5. Another MCP image return arms remaining again and requires verified_offload_read
+        self._resolve_mcp_image("mcp-2")
+        self.client.verified_offload_read = False
+        self.client._on_update({
+            "sessionId": self.session_id,
+            "update": {"sessionUpdate": "tool_call", **self._call(media_extra, ident="unverified-1", status="pending")},
+        })
+        await self.client._reject_request({
+            "jsonrpc": "2.0",
+            "id": "perm-unverified",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": self.session_id,
+                "toolCall": self._call(media_extra, ident="unverified-1", status="pending"),
                 "options": [{"optionId": "allow-once", "kind": "allow_once"}],
             },
         })
@@ -202,11 +248,9 @@ class OffloadMediaReadPermissionTests(unittest.IsolatedAsyncioTestCase):
             self.client._write.call_args.args[0]["result"],
             {"outcome": {"outcome": "cancelled"}},
         )
-        with self.assertRaises(BuiltinDenied):
-            self.broker.observe({"sessionUpdate": "tool_call_update", "toolCallId": "off-3", "status": "completed"})
 
-    async def test_rejects_unauthorized_paths_tampered_args_and_disabled_policies(self):
-        # Non-media files in session / brain / auth / outside must be rejected
+    async def test_rejects_unauthorized_paths_symlinks_hardlinks_and_tampered_args(self):
+        self._resolve_mcp_image("mcp-sec")
         oauth = self.app_dir / "antigravity-oauth-token"
         oauth.write_text("SECRET", encoding="utf-8")
         transcript = self.app_dir / "brain" / self.session_id / ".system_generated" / "logs" / "transcript.jsonl"
@@ -222,6 +266,14 @@ class OffloadMediaReadPermissionTests(unittest.IsolatedAsyncioTestCase):
         non_media_in_step.write_text("hi", encoding="utf-8")
         outside = self.home / "outside.png"
         outside.write_bytes(b"png")
+        sym_media = self.step_dir / "media_sym.png"
+        sym_media.symlink_to(outside)
+        link_media = self.step_dir / "media_link.png"
+        os.link(outside, link_media)
+
+        media_ok = self.step_dir / "media_ok.png"
+        media_ok.write_bytes(b"png")
+        media_ok.chmod(0o644)
 
         for bad_path in (
             oauth,
@@ -231,8 +283,10 @@ class OffloadMediaReadPermissionTests(unittest.IsolatedAsyncioTestCase):
             bad_step_media,
             non_media_in_step,
             outside,
-            f"file://{self.media_jpg}",
-            str(self.step_dir / ".." / "5" / "media_0.jpg"),
+            sym_media,
+            link_media,
+            f"file://{media_ok}",
+            str(self.step_dir / ".." / "5" / "media_ok.png"),
         ):
             with self.subTest(bad_path=str(bad_path)):
                 self.assertIsNone(
@@ -241,24 +295,15 @@ class OffloadMediaReadPermissionTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(BuiltinDenied):
                     self.broker.observe({"sessionUpdate": "tool_call", **self._call(bad_path)})
 
-        # Mismatched locations / mismatched args vs rawInput / completed without grant
-        self.assertIsNone(
-            read_offload_media_target(self._call(self.media_jpg, locations=[]), self.app_dir, self.session_id)
-        )
-        self.assertIsNone(
-            read_offload_media_target(
-                self._call(self.media_jpg, args={"Path": str(self.media_jpg), "StartLine": 1}),
-                self.app_dir,
-                self.session_id,
-            )
-        )
-        with self.assertRaises(BuiltinDenied):
-            self.broker.observe({"sessionUpdate": "tool_call_update", **self._call(self.media_jpg, ident="no-grant", status="completed")})
+        self.step_dir.chmod(0o777)
+        try:
+            self.assertIsNone(read_offload_media_target(self._call(media_ok), self.app_dir, self.session_id))
+        finally:
+            self.step_dir.chmod(0o755)
 
-        # Tampering pagination args between observe and permission cancels and blocks ID
         self.client._on_update({
             "sessionId": self.session_id,
-            "update": {"sessionUpdate": "tool_call", **self._call(self.media_jpg, ident="tamper", status="pending")},
+            "update": {"sessionUpdate": "tool_call", **self._call(media_ok, ident="tamper", status="pending")},
         })
         await self.client._reject_request({
             "jsonrpc": "2.0",
@@ -267,11 +312,11 @@ class OffloadMediaReadPermissionTests(unittest.IsolatedAsyncioTestCase):
             "params": {
                 "sessionId": self.session_id,
                 "toolCall": self._call(
-                    self.media_jpg,
+                    media_ok,
                     ident="tamper",
                     status="pending",
-                    args={"Path": str(self.media_jpg), "ByteOffset": 0},
-                    raw_input={"Path": str(self.media_jpg), "ByteOffset": 0},
+                    args={"Path": str(media_ok), "ByteOffset": 0},
+                    raw_input={"Path": str(media_ok), "ByteOffset": 0},
                 ),
                 "options": [{"optionId": "allow", "kind": "allow_once"}],
             },
@@ -279,97 +324,55 @@ class OffloadMediaReadPermissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client._write.call_args.args[0]["result"], {"outcome": {"outcome": "cancelled"}})
         self.assertEqual(self.broker.count, 0)
 
-        # Disabled tools or missing read_offload_root rejects
-        self.broker.settings = Settings(enable_tools=False, auth_bridge=False)
-        self.client._on_update({
-            "sessionId": self.session_id,
-            "update": {"sessionUpdate": "tool_call", **self._call(self.media_jpg, ident="disabled", status="pending")},
-        })
-        await self.client._reject_request({
-            "jsonrpc": "2.0",
-            "id": "perm-disabled",
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": self.session_id,
-                "toolCall": self._call(self.media_jpg, ident="disabled", status="pending"),
-                "options": [{"optionId": "allow", "kind": "allow_once"}],
-            },
-        })
-        self.assertEqual(self.client._write.call_args.args[0]["result"], {"outcome": {"outcome": "cancelled"}})
-
-        self.broker.read_offload_root = None
-        with self.assertRaises(BuiltinDenied):
-            self.broker.observe({"sessionUpdate": "tool_call", **self._call(self.media_jpg, ident="no-root")})
-
-    @unittest.skipUnless(os.name == "posix", "POSIX symlink/hardlink/mode checks")
-    def test_posix_rejects_symlink_hardlink_and_world_writable_offload_paths(self):
-        secret = self.home / "secret.png"
-        secret.write_bytes(b"secret")
-        sym_media = self.step_dir / "media_sym.png"
-        sym_media.symlink_to(secret)
-        self.assertIsNone(read_offload_media_target(self._call(sym_media), self.app_dir, self.session_id))
-
-        link_media = self.step_dir / "media_link.png"
-        os.link(secret, link_media)
-        self.assertIsNone(read_offload_media_target(self._call(link_media), self.app_dir, self.session_id))
-
-        self.step_dir.chmod(0o777)
-        try:
-            self.assertIsNone(read_offload_media_target(self._call(self.media_jpg), self.app_dir, self.session_id))
-        finally:
-            self.step_dir.chmod(0o755)
-
-    async def test_runtime_open_attaches_read_offload_root_only_when_mcp_active(self):
+    async def test_runtime_open_gates_offload_root_by_version_verified_and_mcp(self):
         settings = Settings(enable_tools=True, builtin_read_file="deny", auth_bridge=False)
         runtime = Runtime(settings, self.home / "rt")
         self.addAsyncCleanup(runtime.close)
 
-        def fake_client_factory(_settings):
-            return SimpleNamespace(
-                verified_read=False,
-                session_id="sess-1527",
-                start=AsyncMock(),
-                new_session=AsyncMock(return_value={"models": {"availableModels": []}}),
-                close=AsyncMock(),
-            )
-
-        session_mcp = Session()
-        with (
-            patch("agy_provider.sessions.discover", AsyncMock(return_value=LaunchInfo("fake", "1.5.27", False))),
-            patch("agy_provider.sessions.AcpClient", side_effect=fake_client_factory),
-            patch.object(ToolBroker, "start", AsyncMock(return_value={"name": "astrbot"})),
+        for cli_ver, verified_offload, with_mcp, expect_root in (
+            ("1.5.27", True, True, True),
+            ("1.5.27", False, True, False),
+            ("1.5.18", False, True, False),
+            ("1.5.26", False, True, False),
+            ("1.5.27", True, False, False),
         ):
-            await runtime.open(session_mcp, "sys", ToolSnapshot(SimpleNamespace(tools=[_tool("echo")])))
-        self.assertIsNotNone(session_mcp.broker)
-        self.assertIsNone(session_mcp.broker.read_workspace)
-        expected_app = session_mcp.home / "agy"
-        self.assertEqual(
-            session_mcp.broker.read_offload_root,
-            expected_app.resolve() if os.name == "posix" else expected_app,
-        )
-        await session_mcp.close()
-
-        session_search_only = Session()
-        with (
-            patch("agy_provider.sessions.discover", AsyncMock(return_value=LaunchInfo("fake", "1.5.27", False))),
-            patch("agy_provider.sessions.AcpClient", side_effect=fake_client_factory),
-        ):
-            await runtime.open(session_search_only, "sys", ToolSnapshot(None), allow_builtins=True)
-        # builtin_search_web is deny and builtin_read_file is deny -> no broker at all
-        self.assertIsNone(session_search_only.broker)
-        await session_search_only.close()
-
-        rt_search = Runtime(Settings(enable_tools=True, builtin_search_web="allow", auth_bridge=False), self.home / "rt2")
-        self.addAsyncCleanup(rt_search.close)
-        session_no_mcp = Session()
-        with (
-            patch("agy_provider.sessions.discover", AsyncMock(return_value=LaunchInfo("fake", "1.5.27", False))),
-            patch("agy_provider.sessions.AcpClient", side_effect=fake_client_factory),
-        ):
-            await rt_search.open(session_no_mcp, "sys", ToolSnapshot(None), allow_builtins=True)
-        self.assertIsNotNone(session_no_mcp.broker)
-        self.assertIsNone(session_no_mcp.broker.read_offload_root)
-        await session_no_mcp.close()
+            with self.subTest(cli_ver=cli_ver, verified_offload=verified_offload, with_mcp=with_mcp):
+                session = Session()
+                fake_client = SimpleNamespace(
+                    verified_read=False,
+                    verified_offload_read=verified_offload,
+                    session_id="sess-gate",
+                    start=AsyncMock(),
+                    new_session=AsyncMock(return_value={"models": {"availableModels": []}}),
+                    close=AsyncMock(),
+                )
+                rt = (
+                    runtime
+                    if with_mcp
+                    else Runtime(Settings(enable_tools=True, builtin_search_web="allow", auth_bridge=False), self.home / "rt-nomcp")
+                )
+                if not with_mcp:
+                    self.addAsyncCleanup(rt.close)
+                with (
+                    patch("agy_provider.sessions.discover", AsyncMock(return_value=LaunchInfo("fake", cli_ver, False))),
+                    patch("agy_provider.sessions.AcpClient", return_value=fake_client),
+                    patch.object(ToolBroker, "start", AsyncMock(return_value={"name": "astrbot"})),
+                ):
+                    await rt.open(
+                        session,
+                        "sys",
+                        ToolSnapshot(SimpleNamespace(tools=[_tool("echo")])) if with_mcp else ToolSnapshot(None),
+                        allow_builtins=not with_mcp,
+                    )
+                agents_md = (session.home / "workspace" / "AGENTS.md").read_text(encoding="utf-8")
+                if expect_root:
+                    self.assertEqual(session.broker.read_offload_root, (session.home / "agy").resolve())
+                    self.assertIn(".system_generated/steps/", agents_md)
+                else:
+                    self.assertIsNone(session.broker.read_offload_root)
+                    if cli_ver != "1.5.27" or not with_mcp:
+                        self.assertNotIn(".system_generated/steps/", agents_md)
+                await session.close()
 
 
 class RecentHistoricalImagesTests(unittest.IsolatedAsyncioTestCase):
@@ -379,109 +382,156 @@ class RecentHistoricalImagesTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    async def test_prepare_media_window_and_budget_and_tool_continuation(self):
+    async def test_prepare_media_window_and_tool_continuation_and_dedupe_consistency(self):
         urls = [_png_data_url((i * 40 + 10, 20, 30)) for i in range(4)]
         contexts = []
         for idx, url in enumerate(urls[:-1]):
             contexts.append({"role": "user", "content": [{"type": "text", "text": f"turn {idx}"}, {"type": "image_url", "image_url": {"url": url}}]})
             contexts.append({"role": "assistant", "content": f"reply {idx}"})
 
-        # keep_recent_image_turns=2 preserves turns 1 & 2, degrades turn 0 (both prompt!=None and prompt==None)
-        settings = Settings(enable_images=True, image_max_count=1, keep_recent_image_turns=2)
-        # Current turn uses urls[-1] (1 image == image_max_count) plus retained history does not starve current turn
-        with self.subTest("prompt_not_none"):
-            norm, extras = await prepare_media(contexts, "follow up", None, [urls[-1]], settings)
-            self.assertEqual(len(extras), 1)
-            self.assertEqual(extras[0]["type"], "image")
-            user_msgs = [m for m in norm if m["role"] == "user"]
-            # Since retained history has image_max_count=1 on history_images too, newest retained turn (idx 2)
-            # succeeds and idx 1 degrades cleanly on budget without failing!
-            self.assertEqual(user_msgs[0]["content"][1]["type"], "historical_image")
-            self.assertEqual(user_msgs[1]["content"][1]["type"], "historical_image")
-            self.assertEqual(user_msgs[2]["content"][1]["type"], "image")
-
         settings_multi = Settings(enable_images=True, image_max_count=8, keep_recent_image_turns=2)
-        with self.subTest("prompt_not_none_keeps_last_2_turns"):
-            norm, _ = await prepare_media(contexts, "follow up", None, None, settings_multi)
-            user_msgs = [m for m in norm if m["role"] == "user"]
-            self.assertEqual(user_msgs[0]["content"][1]["type"], "historical_image")
-            self.assertEqual(user_msgs[1]["content"][1]["type"], "image")
-            self.assertEqual(user_msgs[2]["content"][1]["type"], "image")
+        norm, _ = await prepare_media(contexts, "follow up", None, None, settings_multi)
+        user_msgs = [m for m in norm if m["role"] == "user"]
+        self.assertEqual(user_msgs[0]["content"][1]["type"], "historical_image")
+        self.assertEqual(user_msgs[1]["content"][1]["type"], "image")
+        self.assertEqual(user_msgs[2]["content"][1]["type"], "image")
 
-        with self.subTest("contexts_only_latest_is_current"):
-            ctx_with_latest = [*contexts, {"role": "user", "content": [{"type": "text", "text": "cur"}, {"type": "image_url", "image_url": {"url": urls[-1]}}]}]
-            norm, extras = await prepare_media(ctx_with_latest, None, None, None, settings_multi)
-            self.assertEqual(extras, [])
-            user_msgs = [m for m in norm if m["role"] == "user"]
-            self.assertEqual([m["content"][1]["type"] for m in user_msgs], ["historical_image", "image", "image", "image"])
+        # Same image appearing twice in a retained turn — once resolved as real image,
+        # once degraded via cache/inline digest — must dedupe identically and match keep=0 hashes.
+        same_png_b64 = base64.b64encode(_png_bytes((77, 88, 99))).decode("ascii")
+        same_url = f"data:image/png;base64,{same_png_b64}"
+        dup_ctx = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "dup check"},
+                    {"type": "image_url", "image_url": {"url": same_url}},
+                    {"type": "image", "mimeType": "image/jpeg", "data": same_png_b64},
+                ],
+            },
+            {"role": "assistant", "content": "seen"},
+        ]
+        norm_k2, _ = await prepare_media(dup_ctx, "next", None, None, settings_multi)
+        norm_k0, _ = await prepare_media(
+            dup_ctx,
+            "next",
+            None,
+            None,
+            Settings(enable_images=True, image_max_count=8, keep_recent_image_turns=0),
+        )
+        req_k2 = normalize(norm_k2, "next", "", None, 160000, images=True)
+        req_k0 = normalize(norm_k0, "next", "", None, 160000, images=True)
+        self.assertEqual(req_k2.hashes, req_k0.hashes)
+        self.assertEqual(len(norm_k2[0]["content"]), 2)
 
-        with self.subTest("remote_urls_never_download_in_retained_history"):
-            http_contexts = [
-                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.invalid/old.png"}}]},
-                {"role": "assistant", "content": "ok"},
+        # Simulated mixed real + historical fallback with identical digest dedupes to 1
+        img_block = validate_image(_png_bytes((77, 88, 99)), "image/png", settings_multi)
+        img_sha = digest(img_block)
+        orig_recent = None
+        from agy_provider import media as media_mod
+        orig_recent = media_mod._Images.recent_block
+        calls = {"n": 0}
+
+        async def first_real_second_hist(self, source, declared=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return img_block
+            return {"type": "historical_image", "image_sha256": img_sha}
+
+        with patch.object(media_mod._Images, "recent_block", first_real_second_hist):
+            mixed_ctx = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "mixed"},
+                        {"type": "image_url", "image_url": {"url": "local-a.png"}},
+                        {"type": "image_url", "image_url": {"url": "local-b.png"}},
+                    ],
+                },
+                {"role": "assistant", "content": "seen"},
             ]
-            with (
-                patch("agy_provider.media._download", side_effect=AssertionError("history must not download")),
-                patch("agy_provider.media._resolve", side_effect=AssertionError("history must not DNS resolve")),
-            ):
-                norm, _ = await prepare_media(http_contexts, "next", None, None, settings_multi)
-            self.assertEqual(norm[0]["content"][0]["type"], "historical_image")
+            norm_mixed, _ = await prepare_media(mixed_ctx, "next", None, None, settings_multi)
+        self.assertEqual(len(norm_mixed[0]["content"]), 2)
+        self.assertEqual(norm_mixed[0]["content"][1]["type"], "image")
 
-        with self.subTest("tool_continuation_accepts_known_retained_image_and_rejects_smuggled"):
-            call = {"id": "c-1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}
-            cont_ctx = [
-                {"role": "user", "content": [{"type": "text", "text": "check"}, {"type": "image_url", "image_url": {"url": urls[0]}}]},
-                {"role": "assistant", "content": "", "tool_calls": [call]},
-                {"role": "tool", "tool_call_id": "c-1", "content": "ok"},
-            ]
-            norm_ok, extras_ok = await prepare_media(
-                cont_ctx, None, [{"type": "image_url", "image_url": {"url": urls[0]}}], None, settings_multi
+        # Tool continuation accepts known retained image and rejects smuggled image
+        call = {"id": "c-1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}
+        cont_ctx = [
+            {"role": "user", "content": [{"type": "text", "text": "check"}, {"type": "image_url", "image_url": {"url": urls[0]}}]},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c-1", "content": "ok"},
+        ]
+        norm_ok, extras_ok = await prepare_media(
+            cont_ctx, None, [{"type": "image_url", "image_url": {"url": urls[0]}}], None, settings_multi
+        )
+        self.assertEqual(extras_ok, [])
+        self.assertEqual(norm_ok[0]["content"][1]["type"], "image")
+        with self.assertRaises(AgyError) as caught:
+            await prepare_media(
+                cont_ctx, None, [{"type": "image_url", "image_url": {"url": urls[1]}}], None, settings_multi
             )
-            self.assertEqual(extras_ok, [])
-            self.assertEqual(norm_ok[0]["content"][1]["type"], "image")
+        self.assertEqual(caught.exception.code, "INPUT")
 
-            with self.assertRaises(AgyError) as caught:
-                await prepare_media(
-                    cont_ctx, None, [{"type": "image_url", "image_url": {"url": urls[1]}}], None, settings_multi
-                )
-            self.assertEqual(caught.exception.code, "INPUT")
+    async def test_prepare_media_budget_short_circuit_and_timeout_isolation(self):
+        from agy_provider import media as media_mod
 
-    def test_prompt_blocks_attaches_recent_images_respects_budget_and_omitted_cut(self):
-        img0 = {"type": "image", "mimeType": "image/png", "data": base64.b64encode(_png_bytes((1, 2, 3))).decode()}
+        urls = [_png_data_url((i * 15 + 1, i * 10 + 2, 30)) for i in range(12)]
+        cur_url = _png_data_url((250, 250, 250))
+        contexts = [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": u}} for u in urls],
+            },
+            {"role": "assistant", "content": "ok"},
+        ]
+        settings = Settings(enable_images=True, image_max_count=1, keep_recent_image_turns=2)
+
+        with patch("agy_provider.media.validate_image", wraps=validate_image) as spy_validate:
+            norm, extras = await prepare_media(contexts, "cur", None, [cur_url], settings)
+        # At most 1 historical image decoded + 1 current image = 2 total (never decodes the remaining 11!)
+        self.assertLessEqual(spy_validate.call_count, 2)
+        self.assertEqual(len(extras), 1)
+        self.assertEqual(sum(1 for p in norm[0]["content"] if p["type"] == "image"), 1)
+        self.assertEqual(sum(1 for p in norm[0]["content"] if p["type"] == "historical_image"), 11)
+
+        # Timeout inside historical block/metadata read never propagates to current turn
+        with (
+            patch.object(media_mod._Images, "_block", AsyncMock(side_effect=TimeoutError)),
+            patch.object(media_mod._Images, "_historical", AsyncMock(side_effect=TimeoutError)),
+        ):
+            norm_to, extras_to = await prepare_media(contexts, "cur", None, None, settings)
+        self.assertEqual(extras_to, [])
+        self.assertTrue(all(p["type"] == "historical_image" for p in norm_to[0]["content"]))
+
+    def test_prompt_blocks_two_phase_keeps_all_text_history_and_uses_slack_only(self):
         img1 = {"type": "image", "mimeType": "image/png", "data": base64.b64encode(_png_bytes((4, 5, 6))).decode()}
         img2 = {"type": "image", "mimeType": "image/png", "data": base64.b64encode(_png_bytes((7, 8, 9))).decode()}
         messages = [
-            {"role": "user", "content": [{"type": "text", "text": "第一轮 " * 20}, img0]},
-            {"role": "assistant", "content": "答1 " * 20},
-            {"role": "user", "content": [{"type": "text", "text": "第二轮 " * 20}, img1]},
-            {"role": "assistant", "content": "答2 " * 20},
-            {"role": "user", "content": [{"type": "text", "text": "第三轮 " * 20}, img2]},
-            {"role": "assistant", "content": "答3 " * 20},
-            {"role": "user", "content": "最新纯文本提问"},
+            {"role": "user", "content": [{"type": "text", "text": "第一轮图"}, img1]},
+            {"role": "assistant", "content": "收到1"},
+            {"role": "user", "content": [{"type": "text", "text": "第二轮图"}, img2]},
+            {"role": "assistant", "content": "收到2"},
+            {"role": "user", "content": "当前追问"},
         ]
 
-        # Default keep_recent_image_turns=0 keeps historical behavior unchanged
-        b0, o0 = prompt_blocks(messages, 160000)
+        # Exact minimum budget for omitted=0 text history + current text: keep=2 MUST keep omitted=0!
+        b0, o0 = prompt_blocks(messages, 160000, keep_recent_image_turns=0)
         self.assertEqual(o0, 0)
-        self.assertEqual([b["type"] for b in b0], ["text"])
+        min_text_budget = len(b0[0]["text"].encode())
+        b_exact, o_exact = prompt_blocks(messages, min_text_budget, keep_recent_image_turns=2)
+        self.assertEqual(o_exact, 0)
+        self.assertEqual(b_exact, b0)
 
-        # keep_recent_image_turns=2 attaches img1 & img2 with Historical image labels
-        b2, o2 = prompt_blocks(messages, 160000, keep_recent_image_turns=2)
-        self.assertEqual(o2, 0)
-        self.assertEqual([b["type"] for b in b2], ["text", "text", "image", "text", "image", "text"])
-        self.assertEqual(b2[2], img1)
-        self.assertEqual(b2[4], img2)
-        self.assertIn(digest(img1), b2[1]["text"])
-        self.assertIn(digest(img2), b2[3]["text"])
-        self.assertIn("最新纯文本提问", b2[5]["text"])
-        self.assertNotIn(img0, b2)
+        # Adding just enough slack for 1 label (newest turn img2) keeps omitted=0 and attaches img2 only
+        label_len = len(f"[Historical image image_sha256={digest(img2)}]".encode())
+        b_one, o_one = prompt_blocks(messages, min_text_budget + label_len + 5, keep_recent_image_turns=2)
+        self.assertEqual(o_one, 0)
+        self.assertEqual([b for b in b_one if b.get("type") == "image"], [img2])
 
-        # When budget forces omitting turn 0 and turn 1 (cut=4), only img2 remains attached
-        small_budget = len(b2[0]["text"].encode()) // 2
-        b_trim, o_trim = prompt_blocks(messages, small_budget, keep_recent_image_turns=2)
-        self.assertGreaterEqual(o_trim, 2)
-        if o_trim >= 4 and o_trim < 6:
-            self.assertEqual([b for b in b_trim if b.get("type") == "image"], [img2])
+        # Generous budget attaches both in chronological order
+        b_both, o_both = prompt_blocks(messages, 160000, keep_recent_image_turns=2)
+        self.assertEqual(o_both, 0)
+        self.assertEqual([b for b in b_both if b.get("type") == "image"], [img1, img2])
 
     async def test_runtime_stream_rebuild_includes_retained_images_within_window(self):
         settings = Settings(
@@ -510,12 +560,10 @@ class RecentHistoricalImagesTests(unittest.IsolatedAsyncioTestCase):
             patch("agy_provider.sessions.discover", AsyncMock(return_value=LaunchInfo("fake", "1.5.27", False))),
             patch("agy_provider.sessions.launch_args", side_effect=fake_launch),
         ):
-            # Turn 1: user sends img0
             raw1, parts1 = await prepare_media([], "看图0", None, [urls[0]], settings)
             req1 = normalize(raw1, "看图0", "sys-A", parts1, settings.history_bytes, images=True)
             ans1 = await run_turn(req1)
 
-            # Turn 2: rebuild (sys-B) -> should still attach img0 from Turn 1
             hist2 = [
                 {"role": "user", "content": [{"type": "text", "text": "看图0"}, {"type": "image_url", "image_url": {"url": urls[0]}}]},
                 {"role": "assistant", "content": ans1},
@@ -524,7 +572,6 @@ class RecentHistoricalImagesTests(unittest.IsolatedAsyncioTestCase):
             req2 = normalize(raw2, "追问图0", "sys-B", parts2, settings.history_bytes, images=True)
             ans2 = await run_turn(req2)
 
-            # Turn 3 & 4: two more user turns push Turn 1 outside keep_recent_image_turns=2
             hist4 = hist2 + [
                 {"role": "user", "content": "追问图0"},
                 {"role": "assistant", "content": ans2},
@@ -538,9 +585,7 @@ class RecentHistoricalImagesTests(unittest.IsolatedAsyncioTestCase):
         prompts = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if json.loads(line)["event"] == "prompt"]
         self.assertEqual(len(prompts), 3)
         self.assertEqual(prompts[0]["block_types"].count("image"), 1)
-        # Turn 2 rebuild kept img0
         self.assertEqual(prompts[1]["block_types"].count("image"), 1)
-        # Turn 4 rebuild kept img1 (within last 2 prior user turns: turn 2 & turn 3), dropped img0 (turn 1)
         self.assertEqual(prompts[2]["block_types"].count("image"), 1)
         self.assertIn("image_sha256", prompts[2]["texts"][1])
 

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from astrbot.api import logger
 
-from .builtin_tools import BuiltinDenied, is_known_builtin, supports_read
+from .builtin_tools import BuiltinDenied, is_known_builtin, supports_offload_read, supports_read
 from .config import Settings
 from .errors import AgyError, classified_error
 from .failure_guard import FailureGuard, ProbeLease
@@ -586,6 +586,11 @@ class Runtime:
             and self.settings.builtin_read_file == "allow_once"
             and supports_read(info.version)
         )
+        offload_read_allowed = bool(
+            has_mcp
+            and self.settings.enable_tools
+            and supports_offload_read(info.version)
+        )
         search_allowed = bool(
             allow_builtins
             and self.settings.enable_tools
@@ -597,11 +602,12 @@ class Runtime:
             # Publish ownership immediately after exclusive directory creation.
             session.home = allocate_home(
                 self.root,
-                canonical=tools_mode and (read_allowed or (has_mcp and os.name == "posix")),
+                canonical=tools_mode and (read_allowed or offload_read_allowed),
             )
             populate_home(
                 session.home, system, tools_mode=tools_mode, settings=self.settings,
                 read_allowed=read_allowed, search_allowed=search_allowed, has_mcp=has_mcp,
+                offload_read_allowed=offload_read_allowed,
             )
 
         try:
@@ -626,11 +632,8 @@ class Runtime:
                 session.broker = ToolBroker(snapshot or ToolSnapshot(None), self.settings)
                 if read_allowed and session.client.verified_read:
                     session.broker.read_workspace = session.home / "workspace"
-                if has_mcp:
-                    app_dir = session.home / "agy"
-                    session.broker.read_offload_root = (
-                        app_dir.resolve() if os.name == "posix" else app_dir
-                    )
+                if offload_read_allowed and session.client.verified_offload_read:
+                    session.broker.read_offload_root = (session.home / "agy").resolve()
                 session.broker.client = session.client
                 session.broker.audit_sink = self.record_tool_outcome
                 if has_mcp:
@@ -1009,6 +1012,7 @@ class Runtime:
                     session.broker.notifications.clear()
                     session.broker.read_calls.clear()
                     session.broker.read_args.clear()
+                    session.broker.reset_offload_media()
                     session.broker.search_calls.clear()
                     session.broker.search_args.clear()
                     session.broker.on_builtin_call = local_meter.record_builtin_call
@@ -1144,6 +1148,7 @@ class Runtime:
                         broker.on_builtin_call = None
                         broker.read_calls.clear()
                         broker.read_args.clear()
+                        broker.reset_offload_media()
                         broker.search_calls.clear()
                         broker.search_args.clear()
                 # Partial/cancelled turns never become a reusable history prefix.

@@ -485,10 +485,11 @@ def _inline_history_digest(encoded):
 
 
 class _Images:
-    def __init__(self, settings, cache, scope):
+    def __init__(self, settings, cache, scope, *, deadline: float | None = None):
         self.settings = settings
         self.cache = cache
         self.scope = scope
+        self.deadline = deadline
         self.history = {}
         self.sources = {}
         self.unique = {}
@@ -589,19 +590,77 @@ class _Images:
         self.history[key] = part
         return part
 
-    async def recent_block(self, source, declared=None):
-        """Best-effort loader for retained historical user turns; never hits remote URLs."""
-        if declared is None and isinstance(source, str) and source.startswith(("http://", "https://")):
-            return await self.historical(source, declared)
+    async def _historical_safe(self, source, declared):
+        if not isinstance(source, str):
+            raise _error()
+        declared_norm = None
         try:
-            return await self.block(source, declared)
+            declared_norm = _declared_mime(declared)
         except AgyError:
-            return await self.historical(source, declared)
+            pass
+        key = self._key(source, declared_norm)
+        if key in self.history:
+            return self.history[key]
+        timeout_budget = self.settings.image_timeout
+        if self.deadline is not None:
+            timeout_budget = min(timeout_budget, self.deadline - asyncio.get_running_loop().time())
+        if timeout_budget > 0:
+            try:
+                async with asyncio.timeout(timeout_budget):
+                    return await self._historical(source, declared_norm)
+            except (TimeoutError, AgyError, OSError, ValueError):
+                pass
+        identity = self.cache.entries.get(key)
+        try:
+            if identity is None and len(source) <= self.settings.image_max_bytes * 4 // 3 + 256:
+                if declared_norm is not None:
+                    identity = _inline_history_digest(source)
+                elif source.startswith("data:"):
+                    meta, sep, encoded = source.partition(",")
+                    if sep and meta.endswith(";base64") and meta[5:-7] in MIMES:
+                        identity = _inline_history_digest(encoded)
+        except (ValueError, binascii.Error):
+            identity = None
+        identity = identity or digest(["reference", key[-1].hex(), declared_norm, None])
+        part = {"type": "historical_image", "image_sha256": identity}
+        self.history[key] = part
+        return part
+
+    async def recent_block(self, source, declared=None):
+        """Best-effort loader for retained historical user turns; never hits remote URLs or fails the current turn."""
+        if not isinstance(source, str):
+            raise _error()
+        try:
+            declared_norm = _declared_mime(declared)
+        except AgyError:
+            return await self._historical_safe(source, declared)
+        key = (source, declared_norm)
+        if key in self.sources:
+            return self.sources[key]
+        if declared_norm is None and source.startswith(("http://", "https://")):
+            return await self._historical_safe(source, declared)
+        if (
+            len(self.unique) >= self.settings.image_max_count
+            or self.byte_count >= self.settings.image_max_bytes
+            or len(self.sources) >= self.settings.image_max_count * 4
+        ):
+            return await self._historical_safe(source, declared)
+        timeout_budget = self.settings.image_timeout
+        if self.deadline is not None:
+            timeout_budget = self.deadline - asyncio.get_running_loop().time()
+            if timeout_budget <= 0:
+                return await self._historical_safe(source, declared)
+            timeout_budget = min(timeout_budget, self.settings.image_timeout)
+        try:
+            async with asyncio.timeout(timeout_budget):
+                return await self._block(source, declared_norm)
+        except (TimeoutError, AgyError):
+            return await self._historical_safe(source, declared)
 
     async def parts(self, value, *, allow_images=True, historical=False, best_effort=False, dedupe=True):
         if not isinstance(value, list):
             return value
-        result, seen = [], set()
+        result, seen = [], {}
         for raw in value:
             part = raw.model_dump() if hasattr(raw, "model_dump") else raw
             if not isinstance(part, dict):
@@ -632,10 +691,20 @@ class _Images:
             elif kind not in {"text", "think"}:
                 raise _error("UNSUPPORTED", "音频、视频、PDF 及未知内容块尚未支持。")
             if dedupe and part.get("type") in {"image", "historical_image"}:
-                identity = part.get("image_sha256") or part["data"]
+                identity = (
+                    part["image_sha256"]
+                    if part.get("type") == "historical_image"
+                    else digest(part)
+                )
                 if identity in seen:
+                    prev_index = seen[identity]
+                    if (
+                        result[prev_index].get("type") == "historical_image"
+                        and part.get("type") == "image"
+                    ):
+                        result[prev_index] = dict(part)
                     continue
-                seen.add(identity)
+                seen[identity] = len(result)
             result.append(dict(part))
         return result
 
@@ -691,7 +760,16 @@ async def prepare_media(contexts, prompt, extra_parts, image_urls, settings, *, 
         if keep_turns > 0 and settings.enable_images
         else set()
     )
-    history_images = _Images(settings, cache, scope) if retained_history_indices else None
+    history_images = (
+        _Images(
+            settings,
+            cache,
+            scope,
+            deadline=asyncio.get_running_loop().time() + settings.image_timeout,
+        )
+        if retained_history_indices
+        else None
+    )
     # Load retained historical turns newest-first on a separate budget so
     # earlier history cannot starve current-turn images, and failures degrade
     # gracefully to historical_image placeholders.

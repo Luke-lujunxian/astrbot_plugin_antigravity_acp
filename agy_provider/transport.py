@@ -17,6 +17,7 @@ from .builtin_tools import (
     read_args_digest,
     read_offload_media_target,
     read_target,
+    supports_offload_read,
     supports_read,
 )
 from .config import Settings
@@ -147,6 +148,7 @@ class AcpClient:
         self.on_auto_builtin = None
         self.initialized = False
         self.verified_read = False
+        self.verified_offload_read = False
         self.close_lock = asyncio.Lock()
         self.tool_broker = None
         self.permission_denial_count = 0
@@ -202,6 +204,8 @@ class AcpClient:
             agent = result.get("agentInfo")
             self.verified_read = (isinstance(agent, dict) and agent.get("name") == "Antigravity ACP Server"
                                   and supports_read(agent.get("version")))
+            self.verified_offload_read = (isinstance(agent, dict) and agent.get("name") == "Antigravity ACP Server"
+                                          and supports_offload_read(agent.get("version")))
             self.capabilities = result.get("agentCapabilities", {})
             image_capability(self.capabilities)
             self.initialized = True
@@ -502,7 +506,9 @@ class AcpClient:
                     or broker.count >= broker.settings.tool_max_calls):
                 return None
             if scope == "offload_media":
-                if (broker.read_offload_root is None
+                if (not self.verified_offload_read
+                        or broker.read_offload_root is None
+                        or not broker.offload_media_allowed(observed[0])
                         or read_offload_media_target(call, broker.read_offload_root, broker.session_id) != observed[0]):
                     return None
             elif (not self.verified_read
@@ -563,6 +569,9 @@ class AcpClient:
                     broker = self.tool_broker
                     broker.read_decisions[ident] = True
                     broker.count += 1
+                    observed_read = broker.read_calls.get(ident)
+                    if observed_read and len(observed_read) >= 3 and observed_read[2] == "offload_media":
+                        broker.consume_offload_media_grant()
                     if broker.on_builtin_call:
                         broker.on_builtin_call()
                 reply["result"] = {

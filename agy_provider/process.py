@@ -520,21 +520,23 @@ def _guardrails(
     search_allowed: bool = False,
     *,
     has_mcp: bool | None = None,
+    offload_read_allowed: bool = False,
 ) -> str:
     """根据当前会话是否启用 MCP 及受限原生工具生成工作区行为边界约束。"""
     if mcp_tools:
         mcp_active = True if has_mcp is None else bool(has_mcp)
-        if read_allowed and mcp_active:
+        allow_offload = bool(mcp_active and offload_read_allowed)
+        if read_allowed and allow_offload:
             read_rule = (
                 "Only when authorized by the adapter, request read_file for a top-level .txt file in the session workspace "
-                "or for media files offloaded from AstrBot MCP tool results under .system_generated/steps/. "
+                "or for newly offloaded media files from AstrBot MCP image tool results under .system_generated/steps/. "
             )
         elif read_allowed:
             read_rule = "Only when authorized by the adapter, request read_file for a top-level .txt file in the session workspace. "
-        elif mcp_active:
+        elif allow_offload:
             read_rule = (
-                "Do not use built-in file tools, except read_file (with an absolute path) on media files "
-                "offloaded from AstrBot MCP tool results under .system_generated/steps/. "
+                "Do not use built-in file tools, except read_file (with an absolute path) on newly offloaded media files "
+                "from AstrBot MCP image tool results under .system_generated/steps/. "
             )
         else:
             read_rule = "Do not use built-in file tools. "
@@ -589,6 +591,7 @@ def populate_home(
     read_allowed: bool = False,
     search_allowed: bool | None = None,
     has_mcp: bool | None = None,
+    offload_read_allowed: bool = False,
 ) -> None:
     app_dir = home / "agy"
     app_dir.mkdir(mode=0o700)
@@ -608,6 +611,7 @@ def populate_home(
             read_allowed=read_allowed,
             search_allowed=search_flag,
             has_mcp=has_mcp,
+            offload_read_allowed=offload_read_allowed,
         )
     else:
         guardrails = _guardrails(mcp_tools=False)
@@ -633,14 +637,16 @@ def make_home(
     read_allowed: bool = False,
     search_allowed: bool | None = None,
     has_mcp: bool | None = None,
+    offload_read_allowed: bool = False,
 ) -> Path:
     home = allocate_home(
         root,
-        canonical=tools_mode and (read_allowed or (has_mcp is not False and os.name == "posix")),
+        canonical=tools_mode and (read_allowed or offload_read_allowed),
     )
     try:
         populate_home(home, system, tools_mode, settings=settings, read_allowed=read_allowed,
-                      search_allowed=search_allowed, has_mcp=has_mcp)
+                      search_allowed=search_allowed, has_mcp=has_mcp,
+                      offload_read_allowed=offload_read_allowed)
     except BaseException:
         remove_tree_robust(home, strict=True)
         raise
