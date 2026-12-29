@@ -710,6 +710,10 @@ class AcpClient:
             self.context_usage.observe(update)
             return
         if kind in {"current_model_update", "config_option_update"}:
+            selection = self.model_selection
+            if (self.confirmed_model and selection and selection.model == self.confirmed_model
+                    and selection.matches_update(update)):
+                return
             self.context_usage.observe({})
             self.context_usage.model_known = False
             return
