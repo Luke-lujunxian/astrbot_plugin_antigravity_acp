@@ -70,6 +70,7 @@ def configure(settings: Settings) -> None:
 
 class AgyProvider(Provider):
     agy_plugin_owner = OWNER
+    agy_persisted_user_version = 1
 
     def __init__(self, provider_config: dict, provider_settings: dict):
         super().__init__(provider_config, provider_settings)
@@ -83,11 +84,12 @@ class AgyProvider(Provider):
             )
         )
         namespace = digest(self.provider_id)[:16]
-        root = plugin_data_root(Path(get_astrbot_plugin_data_path())) / namespace
-        self.runtime = Runtime(self.settings, root)
-        self.runtime.telemetry.restore_history(
-            instance_tag(provider_config.get("id"), provider_config.get(HISTORY_ID))
+        data_root = plugin_data_root(Path(get_astrbot_plugin_data_path()))
+        hist_tag = instance_tag(provider_config.get("id"), provider_config.get(HISTORY_ID))
+        self.runtime = Runtime(
+            self.settings, data_root / namespace, instance_identity=hist_tag, data_root=data_root,
         )
+        self.runtime.telemetry.restore_history(hist_tag)
         self.image_fingerprints = ImageFingerprints()
         self.warned_tools = False
         host_registry.register_instance(self)
@@ -103,8 +105,10 @@ class AgyProvider(Provider):
             raise AgyError("CONFIG", "AGY 使用官方 CLI 登录态，不接受 API Key。")
 
     async def initialize(self) -> None:
-        # Lazy launch: a missing CLI must not prevent AstrBot from starting.
-        pass
+        # 重启后即使没有新请求，也要按期清理旧轨迹。此处不启动 CLI。
+        await self.runtime.initialize_resume()
+        if self.runtime.resume_enabled and self.runtime.resume_root.exists():
+            self.runtime.ensure_sweeper()
 
     async def get_models(self) -> list[str]:
         return await self.runtime.get_models()
@@ -167,7 +171,7 @@ class AgyProvider(Provider):
             raise AgyError("EMPTY", "AGY 未返回最终响应。")
         return final
 
-    async def text_chat_stream(
+    def text_chat_stream(
         self,
         prompt=None,
         session_id=None,
@@ -183,16 +187,12 @@ class AgyProvider(Provider):
         request_max_retries=None,
         **kwargs,
     ) -> AsyncIterator[LLMResponse]:
-        responses = self._chat_responses(
+        # 直接返回生成器，保留宿主在交付点发出的 aclose() 与 athrow() 的区别。
+        return self._chat_responses(
             True, prompt, session_id, image_urls, audio_urls, func_tool, contexts,
             system_prompt, tool_calls_result, model, extra_user_content_parts,
             tool_choice, request_max_retries, **kwargs,
         )
-        try:
-            async for response in responses:
-                yield response
-        finally:
-            await responses.aclose()
 
     async def _chat_responses(
         self,
@@ -243,6 +243,7 @@ class AgyProvider(Provider):
                 signal,
                 turn_ctx.approver,
                 meter=meter,
+                persistable=turn_ctx.persistable,
                 provider_id=self.provider_id,
                 logical_request_id=turn_ctx.logical_request_id,
                 request_fingerprint=turn_ctx.request_fingerprint,
@@ -260,10 +261,12 @@ class AgyProvider(Provider):
                 turn_ctx.effort,
                 turn_ctx.snapshot,
                 meter=meter,
+                persistable=turn_ctx.persistable,
                 provider_id=self.provider_id,
                 logical_request_id=turn_ctx.logical_request_id,
                 request_fingerprint=turn_ctx.request_fingerprint,
                 continuation=False,
+                host_signal=signal,
                 claimed_half_open=turn_ctx.claimed_half_open,
                 allow_builtins=turn_ctx.allow_builtins,
                 queue_deadline=turn_ctx.queue_deadline,
@@ -324,12 +327,22 @@ class AgyProvider(Provider):
                             "AGY 达到输出上限，本轮返回已有内容，未自动续写。"
                         )
                     # 运行时记录 ACP 累计用量；AstrBot 4.29.4 将响应用量视为保留上下文大小。
-                    yield LLMResponse(
+                    final = LLMResponse(
                         role="assistant",
                         completion_text=event.text or "".join(text_parts),
                         reasoning_content="".join(thoughts) or None,
                         is_chunk=False,
                     )
+                    try:
+                        yield final
+                    except GeneratorExit:
+                        # AstrBot 4.30 收到最终帧就关闭流。仅在此交付点推进一次，
+                        # 让底层确认 done 并完成结算，工具交接和中途关闭仍走原路径。
+                        if (streaming and turn_ctx.persistable and self.runtime.resume_enabled
+                                and (signal is None or not signal.is_set())):
+                            if await anext(events, None) is not None:
+                                raise AgyError("PROTOCOL", "AGY 终态后返回了额外事件。")
+                        return
             if not done_seen and not handed_off:
                 raise AgyError("EMPTY", "AGY 未返回最终响应。")
         except BuiltinDenied as exc:
@@ -367,13 +380,13 @@ class AgyProvider(Provider):
                 if exc.code == "POLICY":
                     exc.no_fallback = True
                 # 部分交付后明确报错，并禁止本 Provider 及遵守 no_retry 的调用方重放。
-                if meter.replay_blocked or turn_ctx.prior_delivery:
+                if meter.replay_blocked or turn_ctx.prior_delivery or done_seen:
                     exc.no_retry = True
                     exc.no_fallback = True
             else:
                 exit_status = "error"
                 exit_code = "UPSTREAM"
-                if isinstance(exc, Exception) and (meter.replay_blocked or turn_ctx.prior_delivery):
+                if isinstance(exc, Exception) and (meter.replay_blocked or turn_ctx.prior_delivery or done_seen):
                     raise AgyError(
                         "UPSTREAM", "本轮已输出内容或交接工具后失败；已停止，禁止自动重放。",
                         no_retry=True, no_fallback=True,

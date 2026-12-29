@@ -1,4 +1,4 @@
-"""Normalize AstrBot text messages and replay bounded history only on rebuild."""
+"""Normalize AstrBot messages and plan bounded history and current prompt blocks."""
 
 import hashlib
 import json
@@ -382,6 +382,9 @@ class ConversationInput:
     load_history_images: Callable[[tuple, int], Awaitable[dict]] | None = field(
         default=None, repr=False, compare=False,
     )
+    # Normalization flattens text parts and drops extra fields. Keep their
+    # position out of the history hashes but never bridge across such a message.
+    last_nonplain_assistant: int = -1
 
     def __post_init__(self) -> None:
         if not self.system_bytes and self.system:
@@ -426,6 +429,17 @@ def _user_content(prompt, parts, *, images):
     return prompt + ("\n" + content if content else "")
 
 
+def is_plain_assistant(message: dict) -> bool:
+    content = message.get("content")
+    return (
+        message.get("role") == "assistant"
+        and isinstance(content, str)
+        and bool(content.strip())
+        and message.keys() <= {"role", "content", "tool_calls"}
+        and message.get("tool_calls") in (None, [])
+    )
+
+
 def normalize(
     contexts: list[dict] | None,
     prompt: str | None,
@@ -436,11 +450,13 @@ def normalize(
     tools: bool = False,
     images: bool = False,
     continuation: bool = False,
+    persisted_user_content: str | list | None = None,
     trusted_parts=None,
     reuse_mode: str = "strict",
 ) -> ConversationInput:
     messages = []
     systems = []
+    last_nonplain_assistant = -1
     if system_prompt:
         systems.append(system_prompt)
     for raw in contexts or []:
@@ -461,6 +477,8 @@ def normalize(
             if content and content not in systems:
                 systems.append(content)
         else:
+            if role == "assistant" and not is_plain_assistant(raw):
+                last_nonplain_assistant = len(messages)
             message = {"role": role, "content": content}
             if raw.get("tool_calls"):
                 if role != "assistant":
@@ -499,7 +517,11 @@ def normalize(
     parts = extra_parts
     if prompt is None and contexts:
         parts = contexts[-1].get("content") if contexts[-1].get("role") == "user" else None
-    if not continuation and isinstance(parts, list) and any(is_temporary(p) for p in parts):
+    if not continuation and persisted_user_content is not None:
+        # Already a complete historical user message. Never merge wire extras into it.
+        saved = {"role": "user", "content": normalized_content(persisted_user_content)}
+        persisted_user = (len(messages) - 1, digest(_history_entry(saved)))
+    elif not continuation and isinstance(parts, list) and any(is_temporary(p) for p in parts):
         kept = [part for part in parts if not is_temporary(part)]
         saved = {"role": "user", "content": _user_content(prompt, kept, images=images)}
         persisted_user = (len(messages) - 1, digest(_history_entry(saved)))
@@ -513,6 +535,7 @@ def normalize(
         force_rebuild=ctx.force_rebuild,
         system_bytes=len(ctx.stable_system.encode()),
         persisted_user=persisted_user,
+        last_nonplain_assistant=last_nonplain_assistant,
     )
 
 
@@ -782,7 +805,7 @@ _IMAGE_LABEL_BYTES = len(_history_image_label("0" * 64)["text"].encode())
 
 def plan_prompt(
     messages, budget, *, protected_tool=None, keep_recent_image_turns=0,
-    context=None, turn_index=1, had_transient=False, extra_commands=None,
+    context=None, turn_index=1, had_transient=False, extra_commands=None, host_append=False,
 ) -> PromptPlan:
     """Reserve the exact UTF-8 cost of the current turn before fitting whole history turns."""
     current = next((i for i in reversed(range(len(messages))) if messages[i]["role"] == "user"),
@@ -821,6 +844,16 @@ def plan_prompt(
     if remaining < 0:
         raise AgyError("INPUT_LIMIT", "当前输入及必要上下文超过字节预算，请缩短输入。")
     if not history:
+        return plan
+
+    if host_append:
+        # The caller supplies only the validated suffix. It must fit intact.
+        plan.prefix = _quoted("astrbot_host_appended_messages", {
+            "already_sent_to_user_since_last_turn": True,
+            "messages": history,
+        }) + "\n\n"
+        if len(plan.prefix.encode()) > remaining:
+            raise AgyError("INPUT_LIMIT", "宿主追加消息超出本轮字节预算。")
         return plan
 
     cuts = [0, *(i for i in range(1, len(history)) if history[i]["role"] == "user"), len(history)]

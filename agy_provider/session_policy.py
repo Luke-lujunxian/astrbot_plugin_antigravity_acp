@@ -2,10 +2,13 @@
 
 import re
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
-from .messages import ConversationInput
+from .messages import ConversationInput, is_plain_assistant
 
 _UNSET = object()
+_MAX_HOST_APPEND_MESSAGES = 8
+_MAX_HOST_APPEND_BYTES = 16 * 1024
 
 _UPSTREAM_CAPACITY_NOTICE_RE = re.compile(
     r"^⚠\ufe0f?\s+API error \(attempt \d+\): UNAVAILABLE \(code 503\): "
@@ -68,7 +71,7 @@ class ReuseDecision:
 
     reuse: bool
     reasons: list[str]
-    history_relation: str  # exact / host_trim / rewrite / append_gap / unknown
+    history_relation: str  # exact / host_append / host_trim / rewrite / append_gap / unknown
 
 
 def compare_history(expected: list[str], incoming: list[str]) -> str:
@@ -84,18 +87,39 @@ def compare_history(expected: list[str], incoming: list[str]) -> str:
     return "rewrite"
 
 
-def classify_rebuild(
+def _can_bridge_host_append(request: ConversationInput, start: int) -> bool:
+    messages = request.messages
+    if (
+        not 1 <= len(messages) - start - 1 <= _MAX_HOST_APPEND_MESSAGES
+        or messages[-1].get("role") != "user"
+        or request.last_nonplain_assistant >= start
+    ):
+        return False
+    size = 0
+    for message in messages[start:-1]:
+        if not is_plain_assistant(message):
+            return False
+        size += len(message["content"].encode())
+        if size > _MAX_HOST_APPEND_BYTES:
+            return False
+    return True
+
+
+def decide_reuse(
     session,
     request: ConversationInput,
-    tombstone: object = None,
+    model: object,
+    effort: object,
+    snapshot: object | None = None,
     *,
     temporary: bool = False,
-    model: object = _UNSET,
-    effort: object = _UNSET,
-    snapshot: object = _UNSET,
+    tombstone: object = None,
     allow_builtins: object = _UNSET,
-) -> list[str]:
-    """按确定性诊断顺序收集所有命中的会话重建原因。"""
+    continuation: bool = False,
+    finalizing: bool = False,
+    late_tool_result: bool = False,
+) -> ReuseDecision:
+    """按确定性诊断顺序收集重建原因，桥接复用还须通过当轮报文预算。"""
     incoming = request.hashes[:-1]
     expected = getattr(session, "host_expected", None)
     if expected is None:
@@ -159,7 +183,15 @@ def classify_rebuild(
         elif history_relation == "rewrite":
             reasons.append("history_rewrite")
         elif history_relation == "append_gap":
-            reasons.append("history_append_gap")
+            if (
+                not reasons
+                and not tombstone
+                and not (continuation or finalizing or late_tool_result)
+                and _can_bridge_host_append(request, len(expected))
+            ):
+                history_relation = "host_append"
+            else:
+                reasons.append("history_append_gap")
         elif history_relation == "unknown" and not reasons:
             reasons.append("cold_start")
 
@@ -169,34 +201,81 @@ def classify_rebuild(
         if reason not in seen:
             seen.add(reason)
             unique.append(reason)
-    return unique
+    reuse = not unique and history_relation in {"exact", "host_append"}
+    return ReuseDecision(reuse=reuse, reasons=unique, history_relation=history_relation)
 
 
-def decide_reuse(
+def match_persisted_binding(
+    record, *, expected_provider_hash, expected_instance_identity, expected_session_key,
+    expected_auth_epoch, expected_auth_bridge, expected_cli_identity, expected_cli_version,
+    expected_policy_fingerprint, expected_agents_md_hash, now,
+) -> str | None:
+    """按固定优先级检查磁盘绑定，不访问文件系统。"""
+    if record.expires_at <= now:
+        return "expired"
+    if (record.provider_id_hash != expected_provider_hash
+            or record.instance_identity != expected_instance_identity
+            or record.session_key != expected_session_key):
+        return "identity_mismatch"
+    if record.auth_epoch != expected_auth_epoch or record.auth_bridge != expected_auth_bridge:
+        return "auth_changed"
+    if (not expected_cli_identity or list(expected_cli_identity) != record.cli_identity
+            or record.cli_version != expected_cli_version):
+        return "cli_changed"
+    if record.policy_fingerprint != expected_policy_fingerprint:
+        return "policy_changed"
+    if record.agents_md_hash != expected_agents_md_hash:
+        return "agents_tampered"
+    return None
+
+
+class _PersistedView(NamedTuple):
+    host_expected: list[str]
+    system_hash: str
+    system_structured: bool
+    model: str
+    effort: str
+    tool_hash: str
+    allow_builtins: bool
+    client: object
+    broker: None = None
+
+
+class _AvailableClient:
+    alive = True
+
+
+def check_persisted_reuse(
+    record, request, model, effort, snapshot, *, allow_builtins=False, tombstone=None,
+) -> ReuseDecision:
+    """仅替代已退出的客户端，历史、工具和上下文沿用在线判定。"""
+    view = _PersistedView(
+        record.host_expected, record.system_hash, record.system_structured, record.model,
+        record.effort, record.tool_hash, record.allow_builtins, _AvailableClient(),
+    )
+    return decide_reuse(
+        view, request, model, effort, snapshot,
+        allow_builtins=allow_builtins, tombstone=tombstone,
+    )
+
+
+def classify_rebuild(
     session,
     request: ConversationInput,
-    model: str,
-    effort: str,
-    snapshot: object | None = None,
+    tombstone: object = None,
     *,
     temporary: bool = False,
-    tombstone: object = None,
+    model: object = _UNSET,
+    effort: object = _UNSET,
+    snapshot: object = _UNSET,
     allow_builtins: object = _UNSET,
-) -> ReuseDecision:
-    """结合历史对比与上下文一致性做出最终会话复用或重建决策。"""
-    expected = getattr(session, "host_expected", None)
-    if expected is None:
-        expected = getattr(session, "expected", [])
-    history_relation = compare_history(expected, request.hashes[:-1])
-    reasons = classify_rebuild(
-        session,
-        request,
-        tombstone,
-        temporary=temporary,
-        model=model,
-        effort=effort,
-        snapshot=snapshot,
-        allow_builtins=allow_builtins,
-    )
-    reuse = not reasons and history_relation == "exact"
-    return ReuseDecision(reuse=reuse, reasons=reasons, history_relation=history_relation)
+    continuation: bool = False,
+    finalizing: bool = False,
+    late_tool_result: bool = False,
+) -> list[str]:
+    """只返回命中的重建原因，未指定的上下文维度不参与比较。"""
+    return decide_reuse(
+        session, request, model, effort, snapshot,
+        temporary=temporary, tombstone=tombstone, allow_builtins=allow_builtins,
+        continuation=continuation, finalizing=finalizing, late_tool_result=late_tool_result,
+    ).reasons

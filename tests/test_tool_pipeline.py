@@ -26,7 +26,7 @@ from agy_provider import sessions
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
 from agy_provider.host_compat import install_host_compat, uninstall_host_compat
-from agy_provider.messages import ConversationInput, normalize
+from agy_provider.messages import ConversationInput, digest, normalize
 from agy_provider.process import LaunchInfo, launch_args as real_launch_args
 from agy_provider.sessions import Runtime, decide_reuse
 from agy_provider.tools import ToolSnapshot
@@ -52,7 +52,8 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
 
     async def prepare_tool_runner(
         self, *, builtins=False, execution_timeout=2, initial_user=None, native_step_budget=False,
-        step=None, finish_run=None, lazy_no_args=None, **settings,
+        step=None, finish_run=None, lazy_no_args=None, bare_notification=False,
+        session_id="max-steps", **settings,
     ):
         class RunnerResponse(Response):
             is_chunk = False
@@ -82,6 +83,8 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
             launch.tools_modes.append(tools_active)
             if tools_active:
                 args = ["--lazy-no-args", lazy_no_args] if lazy_no_args else []
+                if bare_notification:
+                    args = ["--bare-notification"]
                 return [sys.executable, str(fixtures / "fake_tool_cli.py"), *args]
             return [sys.executable, str(fixtures / "fake_cli.py"), "echo"]
 
@@ -101,7 +104,7 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
                     return
                 stream = provider.text_chat_stream(
                     contexts=self.run_context.messages,
-                    session_id="max-steps",
+                    session_id=session_id,
                     func_tool=self.req.func_tool,
                     abort_signal=self._abort_signal,
                     extra_user_content_parts=getattr(self.req, "extra_user_content_parts", None),
@@ -138,6 +141,33 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         if not native_step_budget:
             runner.MAX_STEPS_REACHED_PROMPT = "Step budget exhausted. Summarize the results."
         return runner, provider, fallback, launches, self.log
+
+    async def test_transient_native_run_keeps_tool_handoff_without_persistence(self):
+        run_id = "agy-native-run:临时编号"
+        runner, provider, fallback, launches, _ = await self.prepare_tool_runner(
+            session_id=run_id, experimental_session_resume=True,
+        )
+        runtime = provider.runtime
+        runtime.instance_identity = "instance"
+        self.assertTrue(runtime.resume_enabled)
+        key = digest([run_id, None])
+        with (patch.object(runtime, "try_resume") as resume,
+              patch.object(runtime, "checkpoint_resumable") as checkpoint):
+            call = (await self.run_step(runner))[-1]
+            self.assertIn(key, runtime.turns)
+            self.assertFalse(runtime.sessions[key].persistable)
+            self.assertIsNone(runtime.sessions[key].persisted_slot_id)
+            runner.run_context.messages.extend(self.exchange(
+                call.tools_call_ids[0], call.tools_call_args[0], "工具已完成",
+            ))
+            final = (await self.run_step(runner))[-1]
+            self.assertEqual(final.completion_text, "工具已完成")
+            self.assertFalse(runtime.turns)
+            self.assertEqual((launches.call_count, fallback.calls), (1, 0))
+            resume.assert_not_called()
+            checkpoint.assert_not_called()
+        await provider.terminate()
+        self.assertFalse(runtime.resume_root.exists())
 
     async def test_issue110_user_materials_and_temporary_parts_reach_cli_once(self):
         handle = "native-input:core-input-" + "a" * 32
@@ -564,6 +594,19 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(launches.call_count, 2)
         self.assertEqual(len(self.prompts(log)), 1)
 
+    async def test_login_after_handoff_rejects_backfill_without_replay(self):
+        runner, provider, fallback, launches, _ = await self.tool_runner()
+        turn = next(iter(provider.runtime.turns.values()))
+        original = turn.waiting["client"]
+        provider.runtime.invalidate_auth()
+        self.assertFalse(original.alive)
+        await asyncio.wait_for(turn.task, 5)
+        await self.assert_direct_error(runner, "TOOL_STALE")
+        result = await self.run_step(runner)
+        self.assertEqual(result[-1].role, "err")
+        self.assertEqual((launches.call_count, fallback.calls), (1, 0))
+        self.assertFalse(provider.runtime.sessions)
+
     async def test_tool_result_without_timeout_still_rejects_stale_history(self):
         runner, provider, fallback, launches, _ = await self.tool_runner()
         await next(iter(provider.runtime.turns.values())).close()
@@ -665,6 +708,14 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cli_events(log, "tool_result")[0]["types"], ["text"])
         self.assertEqual(fallback.calls, 0)
         self.assertEqual(launches.call_count, 1)
+
+    async def test_bare_notification_then_explicit_mcp_permission_and_host_result(self):
+        runner, _, fallback, launches, _ = await self.prepare_tool_runner(bare_notification=True)
+        await self.append_text_result(runner)
+        final = (await self.run_step(runner))[-1]
+        self.assertEqual(final.completion_text, "second result")
+        self.assertEqual(launches.call_count, 1)
+        self.assertEqual(fallback.calls, 0)
 
     async def test_self_removed_tool_result_resumes_and_blocks_queued_and_fresh_calls(self):
         with self.tool_cli(), patch.dict(os.environ, {"AGY_TEST_REPEAT_REMOVED_TOOL": "1"}):
@@ -1007,6 +1058,64 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
                         approver=approver, meter=meter)
         self.addAsyncCleanup(turn.close)
         return runtime, turn, request, signal
+
+    async def test_issue119_only_first_request_can_supply_persisted_user(self):
+        self.enterContext(patch.dict(os.environ, {"AGY_TEST_TOOL_ROUNDS": "1"}))
+        runner, provider, _, launches, _ = await self.prepare_tool_runner(
+            enable_images=True, context_compaction_min_peak=200000,
+        )
+        original = {"role": "user", "content": [
+            {"type": "text", "text": "saved caption"},
+            {"type": "image_url", "image_url": {"url": _png_data_url()}},
+        ]}
+        kwargs = dict(session_id="s", abort_signal=runner._abort_signal, func_tool=runner.req.func_tool)
+        first = await provider.text_chat(prompt="echo", agy_persisted_user=original, **kwargs)
+        exchange = self.exchange(first.tools_call_ids[0], first.tools_call_args[0], "completed")
+        with patch("agy_provider.host_turn.prepare_persisted_user") as prepare:
+            final = await provider.text_chat(
+                contexts=[{"role": "user", "content": "echo"}, *exchange],
+                agy_persisted_user={"role": "user", "content": "replacement"}, **kwargs,
+            )
+            prepare.assert_not_called()
+        self.assertEqual(final.completion_text, "completed")
+        session = next(iter(provider.runtime.sessions.values()))
+        self.assertEqual(session.sent_window.hashes[1:], session.host_expected[1:])
+        self.assertNotEqual(session.sent_window.hashes[0], session.host_expected[0])
+        followup = await provider.text_chat(
+            contexts=[original, *exchange, {"role": "assistant", "content": final.completion_text}],
+            prompt="next", session_id="s", abort_signal=asyncio.Event(), func_tool=runner.req.func_tool,
+        )
+        self.assertEqual(followup.completion_text, "follow-up")
+        self.assertEqual(launches.call_count, 1)
+        self.assertEqual(session.last_turn["history_relation"], "exact")
+
+    async def test_issue119_stream_keeps_first_hint_and_blocks_replay_after_handoff_failure(self):
+        self.enterContext(self.tool_cli(2))
+        runner, provider, _, launches, log = await self.prepare_tool_runner()
+        messages = runner.run_context.messages
+        original = {"role": "user", "content": "saved caption"}
+        replacement = {"role": "user", "content": "replacement"}
+
+        async def stream(hint):
+            return [item async for item in provider.text_chat_stream(
+                contexts=messages, session_id="s", abort_signal=runner._abort_signal,
+                func_tool=runner.req.func_tool, agy_persisted_user=hint,
+            )]
+
+        first = (await stream(original))[-1]
+        messages.extend(self.exchange(first.tools_call_ids[0], first.tools_call_args[0], "first result"))
+        with patch("agy_provider.host_turn.prepare_persisted_user") as prepare:
+            second = (await stream(replacement))[-1]
+            turn = next(iter(provider.runtime.turns.values()))
+            self.assertEqual(turn.request.persisted_user, (0, digest(original)))
+            messages.extend(self.exchange(second.tools_call_ids[0], {"value": "tampered"}, "second result"))
+            with self.assertRaises(AgyError) as caught:
+                await stream(replacement)
+            prepare.assert_not_called()
+        self.assertEqual(caught.exception.code, "TOOL_HISTORY")
+        self.assertTrue(caught.exception.no_retry and caught.exception.no_fallback)
+        self.assertEqual(launches.call_count, 1)
+        self.assertEqual(len(self.cli_events(log, "tool_result")), 1)
 
     async def test_tool_exchange_preserves_the_persisted_user_hash(self):
         settings = replace(self.settings, context_compaction_min_peak=200000)

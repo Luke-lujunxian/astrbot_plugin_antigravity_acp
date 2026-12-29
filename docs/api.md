@@ -73,9 +73,15 @@ GET `setup/status` 的 `tool_policy` 字段与 POST `setup/tool-policy` 的成�
 | `search_web` | 实验性。CLI 自动执行，关闭时（包括 `enable_tools=false` 或 `agy_tools_mode=chat` 的默认 agent 纯聊天路径）均依赖模型护栏与事后观测中止，发现时联网请求可能已发出。开启时每个新调用在通知后计入次数预算，超预算中止当前轮。策略行显示 `pre_execution_approval=false`、`enforcement="post_observation"`。预算无法保证实际联网次数。 |
 | 普通会话固定拒绝 | 终端、写/改文件、网页读取/执行、浏览器、CLI 调度、子代理及工作流等。保持未知调用拒绝；以 [BUILTIN_SPECS](../agy_provider/builtin_tools.py) 为准。 |
 
+`search_web` 的调用参数只支持普通网页搜索。必填的 `query` 须为非空白字符串，最多 4096 个字符，不能含控制字符或代理码点。可选的 `domain` 须为含点的合法主机名（如 `example.com`），不能带协议、端口或路径。`search_type` 可省略或取 `"web"`。其他字段和搜索类型会导致当前轮中止。同一次调用中重复上报的参数须一致。
+
 两项可选原生工具都需要 `enable_tools`，受 `agy_tools_mode` 和 `tool_choice` 限制，可在没有宿主 MCP 时独立激活。MCP、读取和搜索共享本轮 `tool_max_calls`。预算及超时配置以 [schema](../_conf_schema.json) 为准。CLI 调查仅用于[追溯实测证据](issue41-builtin-tools-probe.md)。
 
 `eager_mcp_tools` 在 AstrBot 的插件配置中保存，重载后应用。填写宿主工具名或 MCP 暴露名，也可填 `["*"]` 为当前可用的全部工具启用提前加载。省略或填 `[]` 时沿用 CLI 默认加载方式。选择性加载已在官方 AGY CLI 1.5.26 的 ACP 会话中验证。[配置定义](../_conf_schema.json) · [实测记录](testing.md#v0130-宿主工具与额度回归)
+
+### 实验性会话恢复配置
+
+`experimental_session_resume` 默认 `false`，在 AstrBot 的插件配置中保存、重载后生效，并非 WebUI 工具策略接口的字段。仅适用于受信任的单用户、单账号部署，有唯一持久实例及稳定会话身份且认证代次可用的会话才有资格恢复。仅干净终态在正常回收或停止时保存检查点；取消、异常退出、认证变化、手动重建等不保证保留。恢复使用 `session/resume` 并重新建立工具桥和权限账本，条件失配可以冷重建。索引 24 小时 TTL、槽位上限及 16 MiB 字节预算均不等于轨迹目录的磁盘使用上限。保存/恢复时清扫已知认证文件，但 CLI 轨迹可能含聊天、图片、工具数据及日志；插件外换账号无法可靠检测，须先停服并清理旧恢复数据。关闭并重载触发清理，若失败需停服确认残留。详见[安全与运行边界](architecture.md#实验性跨重启恢复) · [配置定义](../_conf_schema.json) · [历史实测](testing.md#agy-161-协议与跨重启恢复验收123)。
 
 ## 官方 CLI 额度
 
@@ -105,6 +111,8 @@ GET `monitor/status` 使用 schema v2，含 `routing`、失败摘要、窗口及
 
 `summary.rebuild_summary` 仅统计已发送、有稳定会话身份且排除 `cold_start` 和 `no_identity` 的重建。每轮只计一个主因。`total` 为重建总数，`reason` 和 `count` 是最常见主因及其次数。无样本时返回 `null`。同一主因出现至少两次时，面板可显示对应提示。
 
+`history_relation` 为宿主历史的摘要关系；`primary_reason/rebuild_reasons` 表示重建原因；`runtime_restart` 是无活动客户端时的重建原因之一，不等于已恢复。`reused` 表示 ACP 复用判定，`input_cached` 来自上游报告的缓存读取 Token（缺失量保持未知），指标与复用率不可互换。参见[历史关系](architecture.md#历史关系重建原因与遥测)。
+
 完成计量的轮次满足 `prompt_bytes = current_bytes + replay_bytes + transient_wire_bytes`。三项依次为必需的当前输入或工具交换、历史文本和图片标注、带包装和分隔符的临时上下文，均以 UTF-8 计量，图片二进制数据单独限额。旧记录缺少分项时不推算回放量，计量前终止的请求将未知字节数和裁剪条数记为 `null`。
 
 GET `monitor/turns` 使用 schema v1，仅由前端折叠明细面板按需读取（同样校验 Dashboard 管理员与 `no-store`、不触发任何 CLI 或模型请求），返回 `sampled_at`、`window` 及 `instances[].turns`（每实例近 24 小时最多 100 轮脱敏调用记录，最新在前，字段投影与 `recent_turns` 一致）。
@@ -123,6 +131,8 @@ GET `monitor/sessions?instance=...` 只接受一个 `instance` 参数，值取�
 | `completed_turns`、`reuse_count`、`idle_seconds` | 本代成功完成轮数、`max(0, completed_turns - 1)`、距释放租约的空闲秒数。仅 `idle` 返回时长。单独的待回填或收尾标记仍允许统计空闲，但禁止退役。 |
 | `last_turn` | 本代最后一次结算的 `reused/primary_reason/rebuild_reasons/history_relation/tool_handed_off/tool_result_supplied/fallback_allowed/fallback_reason`。尚无结算时为 `null`。fallback 字段只说明结算时的资格。 |
 | `can_rebuild`、`block_code` | 采样时可否退役及阻止码，写入时重新检查。 |
+
+`last_turn.history_relation` 取值为 `exact`、`host_append`、`host_trim`、`rewrite`、`append_gap` 或 `unknown`。`host_append` 表示宿主历史前缀完全匹配，复用原生会话并在当前用户输入前引用宿主已发送的纯文本助手消息。仅限普通用户轮，最多 8 条，正文合计不超过 16 KiB（UTF-8）。完整引用块计入 `replay_bytes`。追加内容不合规、转义后放不下 `history_bytes` 或另有重建原因时，保留 `append_gap` 并按原预算重建。
 
 POST `setup/session-rebuild` 仅接受 JSON 对象 `{csrf, instance, session_handle, confirm: true}`，拒绝缺失、额外或重复键，要求严格布尔确认和 1–256 字符的字符串句柄。请求体或实例标识格式不合规返回 `400 CONFIG`，CSRF 不匹配返回 `403 CSRF_EXPIRED`。清理成功返回 `200 {state: "retired", next_open: "on_request"}`，下一次正常消息才建立新会话。目标占用或退役中返回 `409 BUSY`，工具结果待回填和收尾待认领分别返回 `409 TOOL_RESULT_PENDING`、`409 FINALIZATION_PENDING`，配置未启用返回 `409 PROVIDER_INACTIVE`。句柄未通过格式（112 字符小写十六进制）、验签、有效期或代次校验，或实例失效时，返回 `404 SESSION_NOT_FOUND`。服务或 runtime 已关闭返回 `503 CLOSED`，本次清理失败返回 `503 CLEANUP_PENDING`，槽位保留待后台或停机重试。面板在冲突或失效时重新取样，写请求由管理员单次确认触发。[退役机制](architecture.md#单会话受控退役)
 

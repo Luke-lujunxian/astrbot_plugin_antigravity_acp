@@ -10,7 +10,7 @@ from .config import AdminBuiltins, VALID_THOUGHT_LEVELS
 from .errors import AgyError
 from .failure_guard import ProbeLease
 from .host_compat import current_admin_sender, max_steps_notice
-from .media import DeferredHistory, prepare_media
+from .media import DeferredHistory, prepare_media, prepare_persisted_user
 from .messages import (
     ConversationInput,
     digest,
@@ -50,6 +50,7 @@ class PreparedHostTurn:
     meter: TurnMeter
     claimed_half_open: ProbeLease | None
     queue_deadline: float
+    persistable: bool = True
 
 
 def _field(obj, name):
@@ -216,6 +217,8 @@ async def prepare_host_turn(
 ) -> PreparedHostTurn:
     """标准化宿主请求，前置失败按原工具交接状态结算并阻止重放。"""
     conversation_id = kwargs.get("conversation_id")
+    temporary_run = (isinstance(session_id, str) and session_id.startswith("agy-native-run:")
+                     and not conversation_id)
     key = (
         digest([session_id, conversation_id])
         if session_id or conversation_id
@@ -392,6 +395,13 @@ async def prepare_host_turn(
             continuation = True
             raise AgyError("TOOL_HISTORY", "工具图片消息未通过原始格式校验。")
         continuation = tail is not None or continuation
+        saved_content = None
+        hint = kwargs.get("agy_persisted_user")
+        if hint is not None and key and not continuation and final_notice is None and not owns_existing_turn:
+            saved_content = await await_or_abort(
+                prepare_persisted_user(hint, provider.settings, provider.image_fingerprints, key),
+                signal,
+            )
         request = provider._normalize_host_turn(
             raw_contexts,
             prompt,
@@ -401,6 +411,7 @@ async def prepare_host_turn(
             tools=tools_allowed_in_history,
             images=provider.settings.enable_images,
             continuation=continuation,
+            persisted_user_content=saved_content,
             trusted_parts=kwargs.get("agy_context_parts"),
             reuse_mode=provider.settings.session_reuse_mode,
         )
@@ -510,6 +521,7 @@ async def prepare_host_turn(
 
     return PreparedHostTurn(
         key=key,
+        persistable=bool(key is not None and not temporary_run),
         signal=signal,
         approver=approver,
         logical_request_id=logical_request_id,

@@ -93,6 +93,10 @@
       "description": "Administrator CLI session allowlist (high risk, empty disables)",
       "hint": "Enter one exact unified message origin per item, e.g. qq:FriendMessage:12345. Enable tools and reload. In listed sessions, AstrBot administrators can use all registered native tools including shell, file writes and browser access. Matching one-time requests are granted automatically, overriding ordinary read/search restrictions. Use only in trusted private chats and isolated environments."
     },
+    "experimental_session_resume": {
+      "description": "Resume sessions after restart (experimental, off by default)",
+      "hint": "Intended only for trusted single-user, single-account deployments. The index stores metadata and hashes only, while isolated CLI trace directories may contain conversations, images, and tool output for up to 24 hours. Switching accounts through the plugin invalidates active sessions and saved traces; manual external agy login account switching is unsupported. Turn this option off and reload the plugin to restore default behavior and remove saved traces."
+    },
     "session_reuse_mode": {
       "description": "Session reuse mode",
       "hint": "structured requires a host with trusted context layering. Unknown system changes still rebuild the session; persona and permission changes are never ignored."

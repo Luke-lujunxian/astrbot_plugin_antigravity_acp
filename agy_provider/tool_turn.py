@@ -72,6 +72,7 @@ class ToolTurn:
         approver=None,
         *,
         meter=None,
+        persistable: bool = True,
         provider_id="",
         logical_request_id=None,
         request_fingerprint=None,
@@ -92,10 +93,12 @@ class ToolTurn:
         self.logical_request_id = logical_request_id
         self.request_fingerprint = request_fingerprint
         self.claimed_half_open = claimed_half_open
+        self.persistable = persistable
         self.allow_builtins = allow_builtins
         self.queue = asyncio.Queue(maxsize=128)
         self.resume = asyncio.Event()
         self.done_event = asyncio.Event()
+        self.done_delivered = asyncio.Event()
         self.waiting = None
         self.segment = []
         self.finished = False
@@ -158,6 +161,7 @@ class ToolTurn:
             self.effort,
             self.snapshot,
             meter=self.meter,
+            persistable=self.persistable,
             provider_id=self.provider_id,
             logical_request_id=self.logical_request_id,
             request_fingerprint=self.request_fingerprint,
@@ -223,6 +227,9 @@ class ToolTurn:
                         final_status = "ok"
                         final_code = None
                     await self._put(event)
+                    if event.kind == "done" and self.persistable and self.runtime.resume_enabled:
+                        # 入队时宿主可能还在消费正文，等待下游越过终态交付点。
+                        await self.done_delivered.wait()
         except TimeoutError:
             final_code = "TOOL_TIMEOUT"
             await self._error(AgyError("TOOL_TIMEOUT", "宿主审批/执行未在期限内回填。"))
@@ -344,6 +351,7 @@ class ToolTurn:
                     completed = True
                 yield item
                 if completed:
+                    self.done_delivered.set()
                     await self.task
                     return
         finally:
@@ -394,6 +402,7 @@ async def chat_events(
     approver=None,
     *,
     meter=None,
+    persistable: bool = True,
     provider_id="",
     logical_request_id=None,
     request_fingerprint=None,
@@ -440,6 +449,7 @@ async def chat_events(
                 model,
                 effort,
                 meter=meter,
+                persistable=persistable,
                 provider_id=provider_id,
                 logical_request_id=logical_request_id,
                 request_fingerprint=request_fingerprint,
@@ -484,6 +494,7 @@ async def chat_events(
                 signal,
                 approver,
                 meter=meter,
+                persistable=persistable,
                 provider_id=provider_id,
                 logical_request_id=logical_request_id,
                 request_fingerprint=request_fingerprint,

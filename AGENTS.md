@@ -2,7 +2,7 @@
 
 官方 `agy acp` 通过 stdio 接入 AstrBot `agy_acp` Provider。宿主范围为 `>=4.29.4,<4.31`，Python 3.11+。以 [metadata.yaml](metadata.yaml) 和任务基线源码确定当前版本与契约。
 
-当前文档基线为 v0.15.4，见[版本变更](CHANGELOG.md#01542026-12-17)。作为历史验收，v0.15.0 的候选代码在 AstrBot 4.30.0 Linux 容器内使用官方 CLI 1.5.29 验证了图片追问、会话重建和模型目录调度。详情见[长对话与会话诊断验收](docs/testing.md#v0150-长对话与会话诊断验收)。早期工具交接与跨平台证据见[宿主工具与额度回归](docs/testing.md#v0130-宿主工具与额度回归)和[兼容登记](docs/compatibility.md)。
+当前文档基线为 v0.16.1，见[版本变更](CHANGELOG.md#01612026-12-29)。作为历史验收，v0.15.0 的候选代码在 AstrBot 4.30.0 Linux 容器内使用官方 CLI 1.5.29 验证了图片追问、会话重建和模型目录调度。详情见[长对话与会话诊断验收](docs/testing.md#v0150-长对话与会话诊断验收)。早期工具交接与跨平台证据见[宿主工具与额度回归](docs/testing.md#v0130-宿主工具与额度回归)和[兼容登记](docs/compatibility.md)。
 
 ## 必须保持的边界
 
@@ -10,12 +10,13 @@
 - CLI 安装和更新由用户按 Google 官方文档操作。设置页提供文档链接，禁止内置下载并直接执行的安装命令。
 - CLI 子进程按 `probe`、`login`、`session`、`quota` 的用途只放行所需的运行路径、用户/配置及临时目录、本地化、代理与 CA 等环境变量，禁止回退到全量继承 `os.environ`。认证代理 URL 可含凭据，禁止记录或打印。Windows 保留系统与用户配置目录，键名匹配忽略大小写，传入时统一大写。登录、会话和额度查询另保留 macOS 的 `__CF_USER_TEXT_ENCODING` 或 Linux 的桌面认证定位变量（XDG runtime 目录、D-Bus 地址与图形会话定位），版本与帮助探测不显式传入这些变量。清单以 [process.py](agy_provider/process.py) 的 `build_child_env()` 为准。
 - 内置工具默认拒绝，仅开放[登记的受限能力](docs/api.md#工具策略)，遵守 Linux 验证版本及私有工作区顶层文本读取约束、实验性搜索的事后中止和共享预算。ACP 仅对当前活跃 prompt 中匹配的调用选择唯一有效的 `allow_once`，不得授予 `allow_always`。跨会话、过期、终态后、重复和未知工具请求继续拒绝。终端、写入、浏览器保持拒绝。MCP 仍经宿主审批，执行校验原始 schema，模型适配不得收窄它。
-- 宿主 MCP 同时支持直调 `mcp_astrbot_<wire_name>` 和懒加载 `call_mcp_tool`。两种调用都须核对当前工具清单、已观察的调用和参数。同轮收窄后拒绝已移除的工具。CLI 转发的空参数只在 MCP 执行入口按空对象校验。`eager_mcp_tools` 仅影响工具声明的提前加载标记。见[MCP 权限与 schema](docs/architecture.md#mcp-的两层权限与两份-schema)。
+- 宿主 MCP 同时支持直调 `mcp_astrbot_<wire_name>` 和懒加载 `call_mcp_tool`。直调通知可用已登记的裸 wire 名，权限请求仍须显式标识 MCP。两种调用都须核对当前工具清单、已观察的调用和参数。同轮收窄后拒绝已移除的工具。CLI 转发的空参数只在 MCP 执行入口按空对象校验。`eager_mcp_tools` 仅影响工具声明的提前加载标记。见[MCP 权限与 schema](docs/architecture.md#mcp-的两层权限与两份-schema)。
 - 已输出正文、内置工具已记为使用、交接工具或进入工具结果续轮后失败，必须保留 `no_retry` 和 `no_fallback`。仅思考/进度、未交接且未执行工具的失败才可保留显式 fallback 资格，不得仅凭无正文推断无副作用。校验通过后把已完成的结果用于[一次无工具生成](docs/architecture.md#无工具收尾与超时恢复)，允许总结，禁止重复执行工具或自动重放原请求。
 - 只定点处理已知失实宿主能力声明与 Safe Mode 规则。保留其余人格和历史，禁止通用净化重试。监控只暴露脱敏统计，只读接口不触发生成。监控与验收中缺失 usage、退出码及未观测计数均填未知，不得填成 0 或成功。
 - 插件运行日志统一使用 `from astrbot.api import logger`。独立预检与 MCP relay 须能在 AstrBot 宿主外启动。改动日志或入口导入时，运行[日志与分发定向检查](docs/testing.md#定向回归)。
-- 保持[三层单向架构边界](docs/architecture.md#核心模块分层与依赖边界)：纯逻辑叶模块（`tool_schema`、`tool_snapshot`、`session_policy`、`messages`、`schema_formats`、`schema_regex`、`errors`、`notices`、`telemetry`、`config`、`builtin_tools`、`context_usage`）零 `astrbot` 与运行时依赖；核心运行时层（`tools`、`transport`、`tool_turn`、`turn_runner`、`sessions`）不反向依赖宿主适配或 WebUI 模块（`astrbot` 依赖仅限 `logger`）；工具权限与观察账本归 `ToolBroker`，共享实例注册表与同步监控投影归 `host_registry.py`，`LLMResponse` 构造与宿主防重放守卫收敛于 `provider.py`。修改模块导入或权限状态归属后运行[架构边界定向检查](docs/testing.md#定向回归)。
-- 修改宿主兼容层须核对声明版本的真实 runner 行为，不能只依赖异常属性。
+- 保持[三层单向架构边界](docs/architecture.md#核心模块分层与依赖边界)：纯逻辑叶模块（`tool_schema`、`tool_snapshot`、`session_policy`、`session_resume`、`messages`、`schema_formats`、`schema_regex`、`errors`、`notices`、`telemetry`、`config`、`builtin_tools`、`context_usage`）零 `astrbot` 与运行时依赖；核心运行时层（`tools`、`transport`、`tool_turn`、`turn_runner`、`sessions`）不反向依赖宿主适配或 WebUI 模块（`astrbot` 依赖仅限 `logger`）；工具权限与观察账本归 `ToolBroker`，共享实例注册表与同步监控投影归 `host_registry.py`，`LLMResponse` 构造与宿主防重放守卫收敛于 `provider.py`。修改模块导入或权限状态归属后运行[架构边界定向检查](docs/testing.md#定向回归)。
+- 实验性 `experimental_session_resume` 默认关闭；`session_resume` 只管理持久绑定、锁/租约及认证代次，`Runtime` / `Session` 持有活跃状态与待保存检查点。仅干净交付且正常回收/停机才可保存；发包前严格撤销旧绑定，失败拒绝发送；撤销水位禁止旧检查点覆写新轮。恢复必须按当前绑定与策略复核并新建工具桥，禁止反序列化旧授权账本。CLI 轨迹可能持久化私人对话/工具数据，不能沿用监控库的无正文保证。维护者改动时运行 [恢复边界测试](tests/test_session_resume.py)，完整契约见[架构](docs/architecture.md#实验性跨重启恢复)。
+- 修改宿主兼容层须核对声明版本的真实 runner 行为，不能只依赖异常属性；4.30 流式终态早关只在最终交付点推进，不得将工具交接或中途关闭当作干净终态。
 
 ## 开发与交付
 

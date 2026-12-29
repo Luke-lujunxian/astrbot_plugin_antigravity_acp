@@ -192,6 +192,12 @@
     "default": [],
     "hint": "每项填写完整会话 UMO，例 qq:FriendMessage:12345。需开启工具总闸并重载。仅当前 AstrBot 管理员可在匹配会话调用已登记的 CLI 工具，包括终端、文件读写和浏览器，自动批准单次请求，覆盖普通读取和搜索限制。仅用于可信私聊和隔离环境。"
   },
+  "experimental_session_resume": {
+    "description": "跨重启恢复会话（实验性，默认关闭）",
+    "type": "bool",
+    "default": false,
+    "hint": "仅适用于受信任的单用户、单账号部署。索引仅存元数据与哈希，但隔离槽位中的 CLI 本地轨迹可能包含对话、图片与工具输出，最长保留 24 小时。插件内登录切换会自动撤销旧会话与恢复状态；不支持在插件外部手动 agy login 换号。关闭并重载即可回退并自动清理残留目录。"
+  },
   "session_reuse_mode": {
     "description": "会话复用模式",
     "type": "string",

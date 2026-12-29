@@ -20,6 +20,7 @@ from .builtin_tools import (
     is_known_builtin,
     read_args_digest,
     read_target,
+    valid_search_args,
 )
 from .config import Settings
 from .bridge_transport import BridgeTransport, TOKEN_ENV
@@ -589,18 +590,19 @@ class ToolBroker:
                     or update.get("name", "search_web") != "search_web"
                     or update.get("kind", "search") != "search"
                     or self.search_calls[ident] != "in_progress"
-                    or status not in ("in_progress", "completed", "failed")
-                    or ("rawInput" in update and digest(update["rawInput"]) != self.search_args[ident])
-                    or ("args" in update and digest(update["args"]) != self.search_args[ident])):
+                    or status not in ("in_progress", "completed", "failed")):
                 raise BuiltinDenied(message=SEARCH_ABORTED_NOTICE)
+            for key in ("rawInput", "args"):
+                if key in update and (not valid_search_args(update[key])
+                                      or digest(update[key]) != self.search_args[ident]):
+                    raise BuiltinDenied(message=SEARCH_ABORTED_NOTICE)
             self.search_calls[ident] = status
             return
 
         args = update.get("rawInput")
         if (update.get("sessionUpdate") != "tool_call" or update.get("kind") != "search"
                 or status != "in_progress" or ident in self.search_seen
-                or not isinstance(args, dict) or set(args) != {"query"}
-                or not isinstance(args["query"], str) or update.get("args", args) != args):
+                or not valid_search_args(args) or update.get("args", args) != args):
             raise BuiltinDenied()
         over_budget = (max(self.count, self.observed_count) >= self.settings.tool_max_calls
                        or len(self.search_seen) >= MAX_SESSION_CALLS)
@@ -671,6 +673,17 @@ class ToolBroker:
         if previous and raw_name is not None and (raw_name == CALL_MCP_TOOL_NAME) != previous_wrapped:
             raise AgyError("TOOL_PROTOCOL", "工具通知包装形式发生变化。")
         name = self.snapshot.notification_name(raw_name, update)
+        # 部分 CLI 通知只带 wire 名。仅在观察阶段精确匹配，权限请求仍须显式标识 MCP。
+        # 内置工具已在上方分流，保留包装名和整个 mcp_ 命名空间，避免无效帧回退。
+        if (name is None and isinstance(raw_name, str)
+                and raw_name != CALL_MCP_TOOL_NAME and not raw_name.startswith("mcp_")):
+            # 已交接的工具可能在结果回填时被移除，仍允许同一 ID 收到结束通知。
+            snapshot = self.snapshot if previous else self.active_snapshot
+            name = snapshot.to_host.get(raw_name)
+            if name is not None and any(
+                not isinstance(update[k], dict) for k in ("args", "rawInput") if k in update
+            ):
+                raise AgyError("TOOL_PROTOCOL", "工具通知参数必须为对象。")
         if (
             name is None
             and raw_name == CALL_MCP_TOOL_NAME

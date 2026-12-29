@@ -2,6 +2,133 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.16.1（2026-12-29）
+
+### Changed（codex/scoped-cli）
+
+- 启用实验性跨重启恢复后，管理员原生 CLI 工具会话仍仅限当前进程复用，并在发包前撤销同一会话的旧恢复记录。
+
+
+### 中文
+
+- **修复切换模型或思考档位后监控上下文与模型信息被清空的问题。** 当自身切换模型或思考档位的配置确认通知迟到、在生成开始后才到达时，插件会核对通知中的模型与思考档位是否与当前已确认选择一致；一致则视为确认回显并保留已有上下文用量和模型归属，不再把该会话的上下文占用和 `negotiated_model` 清成空值。若模型或档位真实变化、关键字段缺失/重复或尚未确认模型，仍保持原有的保守失效处理。感谢 [@Ccchiiiho](https://github.com/Ccchiiiho) 提供详细根因定位与复现帧序。[#132](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/132) [#133](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/133)
+- **收紧登录授权链接识别。** 登录流优先匹配真正的 Google OAuth 授权端点，避免同域的非授权链接抢占或干扰登录解析。[#130](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/130) [#131](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/131)
+- **补充 Windows 进程回收诊断信息。** 进程绑定或清理失败时记录脱敏的阶段、错误码与超时残留计数，不放宽现有权限、环境白名单或进程回收边界。[#129](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/129) [#131](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/131)
+
+**升级与回退说明**
+
+- 继续支持 AstrBot `>=4.29.4,<4.31` 和 Python 3.11+，升级无需修改现有配置。重载插件后可用 `/agy status` 核对版本。如需回退，保留配置与数据目录，重装 [v0.16.0](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.16.0) 并重载。
+
+**验证与限制**
+
+- 离线回归与 CI 检查全部通过；监控归属修复已在受控 ACP 帧序中复现并验证。尚未在真实 `agy` CLI 上复验该迟到回显时序及上述 OAuth 链接形态；Windows 进程回收新增诊断不视为已解决所有后代逃逸场景。
+
+### English
+
+- **Fixed monitoring context and model info being cleared after model or effort changes.** If a delayed confirmation notification from our own configuration change arrives after a turn has started, the plugin now checks whether the reported model and thought level match the confirmed selection. Matching echoes keep existing context usage and model attribution instead of clearing them for the session; real configuration drift, missing/duplicate fields, or unconfirmed models still trigger the conservative invalidation behavior. Thanks to [@Ccchiiiho](https://github.com/Ccchiiiho) for the detailed root-cause analysis and reproduction frame sequence. [#132](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/132) [#133](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/133)
+- **Tightened sign-in URL recognition.** The login flow prioritizes actual Google OAuth authorization endpoints and skips unrelated same-domain URLs that could otherwise shadow or disrupt login parsing. [#130](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/130) [#131](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/131)
+- **Added Windows process cleanup diagnostics.** Binding or cleanup failures now record redacted stage names, error codes, and timed-out residual counts without relaxing existing permission, environment-allowlist, or process-cleanup boundaries. [#129](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/129) [#131](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/131)
+
+**Upgrading and rollback**
+
+- AstrBot `>=4.29.4,<4.31` and Python 3.11+ remain supported. No configuration changes are required; reload the plugin and run `/agy status` to verify the version. To roll back, keep your configuration and data directory, reinstall [v0.16.0](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.16.0), and reload.
+
+**Verification and limits**
+
+- Offline regression tests and CI checks all pass; the monitoring-attribution fix was reproduced and verified with controlled ACP frame sequences. The delayed-echo timing and OAuth link shapes have not yet been re-verified on a live `agy` CLI; added Windows process cleanup diagnostics do not imply all descendant escape scenarios are resolved.
+
+## 0.16.0（2026-12-21）
+
+### 中文
+
+- **新增默认关闭的实验性跨重启 ACP 会话恢复（`experimental_session_resume`）。** 仅面向受信任的单用户、单账号部署模型，默认保持 `false`。开启后，对具备持久实例身份且干净结束的会话保留独立轨迹目录（提交前清理已知 OAuth 文件，清理失败则不保存；24 小时 TTL、`max_slots` 与 `16 MiB` 索引字节预算、LRU 淘汰），支持重启、热重载及空闲回收后通过 `session/resume` 恢复并重建全新工具桥。发包前原子撤销旧检查点（失败则 fail-closed 拒发 `CLOSED` 并标记 `no_retry=True`）；插件内换号自动轮换 `auth-epoch-v1.json` 并尝试清理旧状态（不读取 OAuth 凭据，不支持在插件外部手动 `agy login` 换号）；关闭并重载会尝试清理 `resume/` 目录；权限、磁盘或占用异常时仍需确认残留情况。16 MiB 仅为索引预算，轨迹可能含聊天及工具数据，实际占用无独立总字节上限。致谢参考项目 [median-dxz/astrbot_plugin_antigravity_acp](https://github.com/median-dxz/astrbot_plugin_antigravity_acp)（MIT）提供的协议调研线索（原生重构实现，未复制第三方源码）。[#123](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/123) [#126](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/126)
+- **修复 AstrBot 4.30.x 流式终态早关导致跨重启检查点丢失的问题。** 在真实宿主 `ToolLoopAgentRunner._step()` 收到首个非 chunk 最终帧即 `break` 并调用 `aclosing().aclose()` 时，`text_chat_stream()` 此前停留在交付最终帧处收到 `GeneratorExit`，未能确认 `done_delivered` 而跳过 `checkpoint_resumable()`。现改为直接返回异步生成器以保留 `aclose()` 与 `athrow()` 区分，在最终帧交付遇 `GeneratorExit` 时，仅当流式、可持久化、已启用恢复且未触发 `abort_signal` 时推进底层事件流一次完成结算，并补齐 `continuation=False` 的 `host_signal` 传递与 `done_seen` 防重放一致性校验。[#127](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/127)
+- **官方 AGY CLI 1.6.1 协议核验与权限拒绝/清理安全加固。** 确认 CLI 1.6.1 的懒加载/直调 MCP 通知字段及 `server/discover` → `initialize` 回退行为；区分权限拒绝后空 `end_turn`：已知内置工具走 `BuiltinDenied`（无既往副作用时交付本地提示），其他拒绝走 `TOOL_PERMISSION`、`no_retry=True`（仍具备资格的零副作用失败保留显式 fallback，有副作用升级 `no_fallback=True`）；防止 stderr 诊断覆盖本地拒发与防重放错误；启动期登录快速中止、补齐 `auth_changed` 遥测与面板枚举；陈旧目录清理增加重解析点/符号链接防护。[#123](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/123) [#126](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/126)
+- **设置页以页面内自绘下拉控件替换 iframe 原生 `<select>` 弹层。** 覆盖全部 8 个下拉框，保留键盘导航、按键搜索选项、视口防裁切（底部空间不足自动上翻、滚出自动收起）、模态框内 Escape 分层关闭、无障碍属性及页面切换/bfcache 清理，解决高 DPI 缩放及 iframe 嵌入场景下的原生下拉列表偏移问题。[#124](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/124) [#125](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/125)
+
+**升级与回退说明**
+
+- 继续支持 AstrBot `>=4.29.4,<4.31` 和 Python 3.11+。升级无需修改现有配置，新增配置项 `experimental_session_resume` 默认关闭；重载插件后可用 `/agy status` 核对版本。如需回退，保留配置与数据目录，重装 [v0.15.7](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.7) 并重载（如曾开启实验性恢复，建议先关闭并重载以清理 `resume/` 目录）。
+
+**验证与限制**
+
+- **CI 与离线回归**：PR #125、#126、#127 全部 GitHub Actions 任务通过（Ubuntu/Windows × Python 3.11/3.12、AstrBot v4.29.4 与 v4.30.0 源码契约、Docker/macOS CLI 环境隔离；PR #127 的 push 与 pull_request 各 8/8 jobs 全绿）。[Ubuntu / Python 3.12 CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/50672670373/job/156360082793) `unittest` 共 783 项，759 通过、24 跳过；前端 116/116 通过。本地检查及验收细节见[测试证据](docs/testing.md#agy-161-协议与跨重启恢复验收123)。
+- **真实宿主容器实机验收（2026-12-21）**：Linux Docker / AstrBot v4.30.4 / Python 3.12.13 / 官方 AGY CLI 1.6.1（`gemini-4-hydrogen` / `medium`）容器内定向回归记载 116 项、跳过 2 项、无失败（原始输出未独立取得）。开启 `experimental_session_resume = true` 经真实 webchat（`/api/v1/unified-chat/ws`）连聊 2 轮（第 2 轮同进程复用 `reused=true`、`input_cached=19711`、`replay_bytes=0`），`docker restart astrbot` 后核验 `resume/index-v1.json` 保留绑定且 `resume/` 下无 `antigravity-oauth-token`；重启后第 3 轮直接命中 `session/resume`（`reused=true`、`rebuild_reasons=[]`、`replay_bytes=0`、`input_cached=20682`、`input_other=2548`）并准确复述上下文。关闭恢复并重启后自动清空 `resume/` 目录，默认模式 webchat 端到端正常无 fallback。
+- **未验证范围**：原生 Windows/macOS 实机（含高 DPI 真实宿主 iframe 自绘下拉真机确认与 Windows 跨重启恢复）、开启跨重启恢复下真实多步工具交接跨重启（离线已覆盖）、长期高并发与轨迹级磁盘预算限流、CLI 1.6.1 的 `#41` 内置 `read_file` 专项探针（已验证版本仍限 `1.5.17`/`1.5.18`/`1.6.0`）。
+
+### English
+
+- **Added opt-in experimental cross-restart ACP session resume (`experimental_session_resume`, default `false`).** Intended only for trusted single-user, single-account deployments. When enabled, cleanly finished sessions with persistent instance identity keep an isolated transcript directory (known OAuth files are removed before checkpoint save; failures abort the save; 24-hour TTL, `max_slots` and `16 MiB` index byte budget, LRU eviction) and can resume via `session/resume` with a fresh tool bridge after restarts, hot reloads, or idle eviction. Existing checkpoints are atomically invalidated before dispatch (fail-closed `CLOSED` + `no_retry=True` on failure); in-plugin account switches rotate `auth-epoch-v1.json` and attempt to purge stored state (no OAuth credential reads; manual external `agy login` account switches are unsupported); disabling and reloading attempts to purge the `resume/` directory, with possible residual files on permission, disk or lease failures. The 16 MiB limit applies only to the index, not transcript files that may include chat and tool data. Thanks to [median-dxz/astrbot_plugin_antigravity_acp](https://github.com/median-dxz/astrbot_plugin_antigravity_acp) (MIT) for protocol research leads (native reimplementation; no third-party code copied). [#123](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/123) [#126](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/126)
+- **Fixed lost resume checkpoints on AstrBot 4.30.x streaming early close.** When `ToolLoopAgentRunner._step()` breaks on the first non-chunk final frame and calls `aclosing().aclose()`, `text_chat_stream()` previously received `GeneratorExit` while yielding the final frame and skipped `done_delivered` / `checkpoint_resumable()`. It now returns an async generator directly to preserve `aclose()` vs `athrow()` distinction and advances the underlying event stream once on `GeneratorExit` only when streaming, persistable, resume-enabled, and not aborted, while passing `host_signal` with `continuation=False` and keeping `done_seen` anti-replay checks consistent. [#127](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/127)
+- **Verified official AGY CLI 1.6.1 protocol and hardened permission-denial/cleanup paths.** Confirmed CLI 1.6.1 lazy/direct MCP notification fields and `server/discover` → `initialize` fallback; distinguished empty `end_turn` after denial: known built-in tools take the `BuiltinDenied` path (a local notice if no prior side effects), other denials take `TOOL_PERMISSION` with `no_retry=True` (explicit fallback only for otherwise eligible failures without side effects, `no_fallback=True` when side effects exist); prevented stderr diagnostics from masking local rejection/anti-replay errors; added fast login abort during startup, `auth_changed` telemetry and panel enum; added reparse-point/symlink guards during stale directory cleanup. [#123](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/123) [#126](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/126)
+- **Replaced iframe native `<select>` popups in the setup page with custom in-page dropdowns.** Covers all 8 selects with keyboard navigation, typeahead search, viewport-aware flip/dismiss on scroll, layered Escape handling inside modals, ARIA attributes, and navigation/bfcache cleanup to avoid misplaced native popups under high-DPI scaling and iframe embedding. [#124](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/124) [#125](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/125)
+
+**Upgrading and rollback**
+
+- AstrBot `>=4.29.4,<4.31` and Python 3.11+ remain supported. No configuration changes are required; `experimental_session_resume` defaults to `false`. Reload the plugin and run `/agy status` to check the version. To roll back, keep your configuration and data directory, reinstall [v0.15.7](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.7), and reload (if experimental resume was enabled, disable it and reload first to purge `resume/`).
+
+**Verification and limits**
+
+- **CI and offline suite**: All GitHub Actions checks passed for PR #125, #126, and #127 (Ubuntu/Windows × Python 3.11/3.12, AstrBot v4.29.4 and v4.30.0 source contracts, Docker/macOS CLI env isolation; PR #127 had 8/8 jobs green in each of its push and pull_request runs). [Ubuntu / Python 3.12 CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/50672670373/job/156360082793): 783 `unittest` tests total, 759 passed, 24 skipped; 116/116 frontend tests passed. See [test evidence](docs/testing.md#agy-161-协议与跨重启恢复验收123) for local checks and acceptance details.
+- **Production container verification (2026-12-21)**: On Linux Docker / AstrBot v4.30.4 / Python 3.12.13 / official AGY CLI 1.6.1 (`gemini-4-hydrogen` / `medium`), the targeted container run was reported as 116 tests, 2 skipped, no failures (raw output not independently obtained). With `experimental_session_resume = true` over real webchat (`/api/v1/unified-chat/ws`), turn 2 reused in-process (`reused=true`, `input_cached=19711`, `replay_bytes=0`); after `docker restart astrbot`, `resume/index-v1.json` kept the binding with zero `antigravity-oauth-token` files under `resume/`, and turn 3 resumed directly via `session/resume` (`reused=true`, `rebuild_reasons=[]`, `replay_bytes=0`, `input_cached=20682`, `input_other=2548`) while recalling pre-restart context. Disabling resume and restarting purged `resume/`; default-mode webchat completed normally without fallback.
+- **Not verified**: Native Windows/macOS hosts (including high-DPI real host iframe custom dropdowns and Windows cross-restart resume), real multi-step tool handoff across restart with resume enabled (covered offline), sustained high concurrency and transcript-level disk quotas, and CLI 1.6.1 `#41` built-in `read_file` probes (verified versions remain `1.5.17`/`1.5.18`/`1.6.0`).
+
+## 0.15.7（2026-12-20）
+
+### 中文
+
+- **支持可选的持久化当前用户消息副本对齐。** 当宿主扩展在出站投影时裁剪图片说明或替换图片，导致下一轮宿主历史与出站内容不一致时，可通过 `agy_persisted_user` 传入持久化副本（`agy_persisted_user_version = 1`），由插件在隔离缓存中计算下轮历史摘要，避免误触发 `history_rewrite` 重建。缺省、超限或校验失败时静默回退原有逻辑；实际出站内容和工具续轮边界保持不变。[#119](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/119) [#121](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/121)
+- **补充历史裁剪重建提示与排障说明。** 保持 `host_trim` 严格重建策略不变，更新运行监控面板的重复主因提示与排障文档，引导排查 AstrBot 的 `max_turns` 与 `trim_turns` 配置。[#120](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/120) [#121](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/121)
+- **修复设置页弹窗下拉框偏移与背景锁滚问题。** 移除弹窗遮罩层的 `backdrop-filter`，将弹窗移至 `<body>` 顶层挂载，并将横向溢出裁剪收敛至 `body` 以恢复弹窗打开时的视口锁滚，改善高 DPI 缩放及 iframe 嵌入场景下原生下拉菜单错位问题。[#122](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/122)
+
+升级无需修改配置。重载插件后可用 `/agy status` 核对版本。如需回退，保留配置与数据目录，重装 [v0.15.6](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.6) 并重载。
+
+### English
+
+- **Added optional persisted current-user message alignment.** Trusted host extensions that strip captions or transform images during outbound projection can now pass `agy_persisted_user` (`agy_persisted_user_version = 1`) so the plugin computes the next-turn history digest in an isolated cache and avoids false `history_rewrite` rebuilds. Missing, invalid, or over-budget copies silently fall back to the existing alignment path while keeping outbound payloads and tool continuation boundaries unchanged. [#119](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/119) [#121](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/121)
+- **Improved host-trim rebuild hints and troubleshooting docs.** Preserved strict rebuild behavior on `host_trim` and updated monitoring hints and docs to guide checking AstrBot's `max_turns` and `trim_turns` settings. [#120](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/120) [#121](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/121)
+- **Fixed setup modal select alignment and viewport scroll lock.** Removed `backdrop-filter` from `.modal-backdrop`, moved modals to top-level `<body>` children, and scoped `overflow-x: clip` to `body` so `body.has-modal` properly locks viewport scrolling and avoids misplaced native `<select>` popups in high-DPI iframe environments. [#122](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/122)
+
+No configuration changes are needed. Reload the plugin and run `/agy status` to check the version. To roll back, keep your configuration and data directory, reinstall [v0.15.6](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.6), and reload.
+
+## 0.15.6（2026-12-20）
+
+### 中文
+
+- **修复宿主工具偶发的权限误报。** 当 AGY 在调用通知中省略 `mcp_astrbot_` 前缀时，插件可识别当前工具清单中精确匹配的非保留名称。后续权限请求仍须明确标识 MCP，宿主审批和参数校验保持不变。[#116](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/116)
+- **修复带域名筛选的网页搜索被中止的问题。** 已启用实验性 `search_web` 的用户可以继续使用带合法 `domain` 或 `search_type="web"` 的普通网页搜索。联网搜索默认关闭，仍不支持图片、视频搜索。[#117](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/117)
+
+升级无需修改配置。重载插件后可用 `/agy status` 核对版本。如需回退，保留配置与数据目录，重装 [v0.15.5](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.5) 并重载。
+
+### English
+
+- **Fixed intermittent permission errors on host tool notifications.** When AGY omits the `mcp_astrbot_` prefix in a notification, the plugin accepts an exact, non-reserved name from the active tool list. Permission requests still require explicit MCP identification. Host approval and argument validation are unchanged. [#116](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/116)
+- **Fixed interrupted web searches with domain filters.** Experimental `search_web` now accepts valid `domain` and `search_type="web"` options for ordinary web searches. Search remains off by default. Image and video searches remain unsupported. [#117](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/117)
+
+No configuration changes are needed. Reload the plugin and run `/agy status` to check the version. To roll back, keep your configuration and data directory, reinstall [v0.15.5](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.5), and reload.
+
+## 0.15.5（2026-12-19）
+
+### 中文
+
+- **支持宿主追加纯文本助手消息后的窄口会话复用与当轮桥接。** 当其他插件在原生会话之外发送主动消息，并在下次主回复前把纯文本 `assistant` 条目追加进宿主历史时，此前会触发 `history_append_gap` 导致原生会话整段重建、前缀缓存归零。现在在前缀一致、无其他重建原因、非恢复续轮且追加条目均为纯文本无工具字段（上限 8 条、正文合计 16 KiB UTF-8，保留 `[图片]`、`[语音]` 等文本标记）时，插件会保留原生会话并通过 `<astrbot_host_appended_messages>` 信封在当轮桥接给模型，下一轮自然回到 `exact` 复用；超限、超预算或含非纯文本/工具字段时仍保守退回重建。[#114](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/114)
+- **适配官方 AGY CLI 1.6.0 内置文件读取校验，并补齐多步工具证据回归测试与文档更新。** 将内置 `read_file` 工具校验支持更新至官方 CLI 1.6.0，补齐本轮证据材料与懒加载 MCP 调用回归测试，并同步刷新中英文接口、状态与测试文档。
+
+**升级说明**
+
+- 继续支持 AstrBot `>=4.29.4,<4.31` 和 Python 3.11+。更新后重载插件即可，现有配置、实例和默认权限保持不变；本次没有新增配置项。
+- 如需回退，保留配置和数据目录，重新安装 [v0.15.4](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.4) 并重载插件。
+
+### English
+
+- **Preserve native session reuse when the host appends plain-text assistant messages.** When another plugin sends proactive messages outside the native session and appends plain-text `assistant` entries into host history before the next main reply, the plugin previously triggered `history_append_gap`, rebuilding the native session and clearing upstream prefix cache. When the history prefix matches, no other rebuild reason applies, the turn is not a recovery continuation, and all appended entries are plain-text assistant messages without tool fields (up to 8 entries and 16 KiB UTF-8 total, preserving text markers such as `[图片]` and `[语音]`), the plugin now keeps the native session, bridges the appended tail via `<astrbot_host_appended_messages>` on that turn, and returns to `exact` reuse on the next turn; out-of-bounds, over-budget, non-plain, or tool-bearing tails still fall back conservatively to rebuild. [#114](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/114)
+- **Verify built-in `read_file` on official AGY CLI 1.6.0 and refresh regression tests and docs.** Extend verified built-in `read_file` support to CLI 1.6.0, add regression coverage for turn evidence materials and lazy MCP calls, and refresh documentation.
+
+**Upgrading**
+
+- AstrBot `>=4.29.4,<4.31` and Python 3.11+ remain supported. Reload the plugin after updating. Existing settings, instances and default permissions carry over; no new configuration options were added.
+- To roll back, keep your configuration and data directories, reinstall [v0.15.4](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.4) and reload the plugin.
+
 ## 0.15.4（2026-12-17）
 
 ### 中文
