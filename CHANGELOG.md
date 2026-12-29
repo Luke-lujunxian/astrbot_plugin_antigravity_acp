@@ -2,6 +2,36 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.16.1（2026-12-29）
+
+### 中文
+
+- **修复切换模型或思考档位后监控上下文与模型信息被清空的问题。** 当自身切换模型或思考档位的配置确认通知迟到、在生成开始后才到达时，插件会核对通知中的模型与思考档位是否与当前已确认选择一致；一致则视为确认回显并保留已有上下文用量和模型归属，不再把该会话的上下文占用和 `negotiated_model` 清成空值。若模型或档位真实变化、关键字段缺失/重复或尚未确认模型，仍保持原有的保守失效处理。感谢 [@Ccchiiiho](https://github.com/Ccchiiiho) 提供详细根因定位与复现帧序。[#132](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/132) [#133](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/133)
+- **收紧登录授权链接识别。** 登录流优先匹配真正的 Google OAuth 授权端点，避免同域的非授权链接抢占或干扰登录解析。[#130](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/130) [#131](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/131)
+- **补充 Windows 进程回收诊断信息。** 进程绑定或清理失败时记录脱敏的阶段、错误码与超时残留计数，不放宽现有权限、环境白名单或进程回收边界。[#129](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/129) [#131](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/131)
+
+**升级与回退说明**
+
+- 继续支持 AstrBot `>=4.29.4,<4.31` 和 Python 3.11+，升级无需修改现有配置。重载插件后可用 `/agy status` 核对版本。如需回退，保留配置与数据目录，重装 [v0.16.0](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.16.0) 并重载。
+
+**验证与限制**
+
+- 离线回归与 CI 检查全部通过；监控归属修复已在受控 ACP 帧序中复现并验证。尚未在真实 `agy` CLI 上复验该迟到回显时序及上述 OAuth 链接形态；Windows 进程回收新增诊断不视为已解决所有后代逃逸场景。
+
+### English
+
+- **Fixed monitoring context and model info being cleared after model or effort changes.** If a delayed confirmation notification from our own configuration change arrives after a turn has started, the plugin now checks whether the reported model and thought level match the confirmed selection. Matching echoes keep existing context usage and model attribution instead of clearing them for the session; real configuration drift, missing/duplicate fields, or unconfirmed models still trigger the conservative invalidation behavior. Thanks to [@Ccchiiiho](https://github.com/Ccchiiiho) for the detailed root-cause analysis and reproduction frame sequence. [#132](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/132) [#133](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/133)
+- **Tightened sign-in URL recognition.** The login flow prioritizes actual Google OAuth authorization endpoints and skips unrelated same-domain URLs that could otherwise shadow or disrupt login parsing. [#130](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/130) [#131](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/131)
+- **Added Windows process cleanup diagnostics.** Binding or cleanup failures now record redacted stage names, error codes, and timed-out residual counts without relaxing existing permission, environment-allowlist, or process-cleanup boundaries. [#129](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/129) [#131](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/131)
+
+**Upgrading and rollback**
+
+- AstrBot `>=4.29.4,<4.31` and Python 3.11+ remain supported. No configuration changes are required; reload the plugin and run `/agy status` to verify the version. To roll back, keep your configuration and data directory, reinstall [v0.16.0](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.16.0), and reload.
+
+**Verification and limits**
+
+- Offline regression tests and CI checks all pass; the monitoring-attribution fix was reproduced and verified with controlled ACP frame sequences. The delayed-echo timing and OAuth link shapes have not yet been re-verified on a live `agy` CLI; added Windows process cleanup diagnostics do not imply all descendant escape scenarios are resolved.
+
 ## 0.16.0（2026-12-21）
 
 ### 中文

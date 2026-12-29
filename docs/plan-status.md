@@ -1,11 +1,13 @@
 # 计划与历史资料状态索引
 
-当前审计基线为 [v0.16.0（2026-12-21）](../CHANGELOG.md#01602026-12-21)，宿主范围为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据适用于各自的提交、环境和场景。Issue 的关闭与验收是独立状态。
+当前审计基线为 [v0.16.1（2026-12-29）](../CHANGELOG.md#01612026-12-29)，宿主范围为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据适用于各自的提交、环境和场景。Issue 的关闭与验收是独立状态。
 
 ## 近期已实现及证据范围
 
 | Issue / PR | 已实现 | 已验证与仍缺证据 |
 | --- | --- | --- |
+| [#132](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/132) / [PR #133](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/133) | v0.16.1 忽略与已确认模型及档位一致的自身迟到配置回显，避免误清上下文采样与模型归属 | 离线帧序回归与 PR CI 全绿；真实 CLI 迟到回显帧序待报告者升级复验。 |
+| [#129](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/129) / [#130](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/130) / [PR #131](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/131) | v0.16.1 收紧 Google OAuth 授权链接识别，补充 Windows Job Object 与进程回收失败阶段诊断 | Windows 与 Linux 离线回归及 CI 通过；真实 CLI 登录形态与 Windows 自然调度残留频率未实测。 |
 | [PR #127](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/127) | v0.16.0 修复 AstrBot 4.30.x 流式终态早关（`aclosing().aclose()` 触发 `GeneratorExit`）导致未确认 `done_delivered` 与跳过 `checkpoint_resumable()` 的问题 | PR #127 同一 HEAD 的 push 与 pull_request 各 8/8 jobs 全绿；Ubuntu / Python 3.12 CI 共 783 项（759 通过、24 跳过），前端 116/116 通过；新增 5 项流式早关跨重启 Python 回归；2026-12-21 Linux Docker / AstrBot v4.30.4 / 官方 AGY CLI 1.6.1 真实 webchat 跨重启恢复通过（详见[验收记录](testing.md#agy-161-协议与跨重启恢复验收123)）。Windows 实机跨重启与真实多步工具交接跨重启未验证。 |
 | [#123](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/123) / [PR #126](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/126) | v0.16.0 官方 AGY CLI 1.6.1 协议核验与权限拒绝防重试/清理安全加固，以及默认关闭的实验性跨重启 ACP 会话恢复（`experimental_session_resume=false`） | PR CI 全绿；Linux 容器 CLI 1.6.1 协议与隔离端到端复验及 POSIX 专项 124 项通过；2026-12-21 配合 PR #127 完成生产容器 webchat 跨重启复验与关闭清盘验证。不支持外部手动 `agy login` 换号；轨迹级磁盘预算限流、CLI 1.6.1 内置 `read_file` 与原生 Windows/macOS 实机未验证。 |
 | [#124](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/124) / [PR #125](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/125) | v0.16.0 设置页以页面内自绘下拉控件替换全部 8 个 iframe 原生 `<select>` 弹层，保留键盘导航、视口防裁切、模态框分层 Escape 与无障碍属性 | PR CI 全绿，前端测试 `tests/setup.test.mjs` 覆盖控件契约与清理逻辑。Windows Edge 159 实际浏览器以模拟 DPR 2.25 的沙箱 iframe 复验通过；原报告 Edge Canary 162 + 原生 Windows 高 DPI + 真实 AstrBot iframe 仍待复验。 |
