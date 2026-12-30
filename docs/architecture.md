@@ -110,7 +110,11 @@ AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。�
 
 仅 `BUILTIN_SPECS` 明确标记 `post_observation` 的工具（如 `search_web`）可免事前审批；其余原生工具（包括未登记工具）按 `pre_permission` 处理。已适配 AGY CLI 1.6.5 状态帧序列：首帧 `tool_call(in_progress)` 仅作占位（`awaiting_pending`），须转为 `tool_call_update(pending)` 且核对活跃调用的 ID、名称、无输出和全部参数摘要后，才可自动选择唯一的 `allow_once`（绝不选 `allow_always`）；授权后允许 `in_progress` → `completed`。拒绝/`cancelled` 后仅容忍一次无输出的 `in_progress` 占位（`denial_progress_seen`）并收敛至 `failed`，`completed` 或带输出更新均抛 `BuiltinDenied`。`native_denied_ids` 跨轮保留且不可翻案，即使权限请求早于首次观察到达，补发通知也不能重新获批。
 
-`may_auto_execute()` 在清算前序文本与用量之前即标记潜在副作用；首次观察原生工具即预留共享 `tool_max_calls` 预算，事前审批类在授权时计为使用，事后观测类在首次通知时计为使用。一旦 `replay_blocked` 置位，[turn_runner.py](../agy_provider/turn_runner.py) 在异常时强制 `no_retry = no_fallback = True`。参数矛盾、跨轮重放或超预算均中止。
+`may_auto_execute()` 在清算前序文本与用量之前即标记潜在副作用；一旦 `replay_blocked` 置位，[turn_runner.py](../agy_provider/turn_runner.py) 在异常时强制 `no_retry = no_fallback = True`。参数篡改、未授权执行和重放拒绝 ID 仍抛出 `BuiltinDenied`。
+
+原生工具与宿主 MCP 共享每轮 `tool_max_calls`。预算内的事前审批调用首次观察时预留名额，授权时计为使用。首次超限后，`budget_exhausted` 持续到本轮结束。事前审批调用继续核验占位帧和状态更新，原生权限请求一律拒绝，拒绝 ID 仍记入会话账本，不再预留名额或增加执行次数。模型可在原 prompt 内说明进度并正常结束。会话账本上限仍独立生效。
+
+匹配的原生权限请求被拒后若 `end_turn` 正文为空，或首次通知即计为使用的事后观测工具超限，运行时用 `NativeTurnNotice` 标明可交付的本地说明。事后超限时 ACP 读取循环已失败，`generate()` 向当前会话发送 `session/cancel`，无法在该连接上安全追加无工具 prompt。两种情况均按原错误码结算并退役会话。仅实验模式的 Provider 将已通过文本检查的正文与说明合成正常 `assistant` 终态，流式只补发未交付的部分。宿主不会收到重试或切换备用模型的异常，也不会重发原请求。
 
 原生工具持有 CLI 进程的系统权限，工作目录不能限制访问其他路径。群聊共享历史可能含提示词注入，建议仅在隔离环境与可信私聊启用。部分工具和子代理动作可能先执行再通知，只能事后计数并中止超预算轮次。没有独立通知的子代理调用不一定全部计入 `tool_max_calls`。
 

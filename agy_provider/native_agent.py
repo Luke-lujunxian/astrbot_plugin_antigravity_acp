@@ -9,6 +9,13 @@ from .tool_snapshot import CALL_MCP_TOOL_NAME, MAX_SESSION_CALLS, ToolSnapshot
 from .tools import ToolBroker
 
 
+class NativeTurnNotice(BuiltinDenied):
+    """已安全拒绝或中止，可在实验模式交付本地说明。协议违规不得使用。"""
+
+    def __init__(self, code: str, notice: str):
+        super().__init__(code, notice, user_notice=notice)
+
+
 @dataclass
 class _NativeCall:
     name: str
@@ -53,10 +60,21 @@ class NativeAgentBroker(ToolBroker):
         self.native_calls: dict[str, _NativeCall] = {}
         self.native_seen: set[str] = set()
         self.native_denied_ids: set[str] = set()
+        self.budget_exhausted = False
+        self.permission_denied = False
 
     def begin_turn(self, *, on_builtin_call=None) -> None:
         super().begin_turn(on_builtin_call=on_builtin_call)
         self.native_calls.clear()
+        self.budget_exhausted = False
+        self.permission_denied = False
+
+    def empty_turn_notice(self) -> NativeTurnNotice | None:
+        if not self.permission_denied:
+            return None
+        if self.budget_exhausted:
+            return NativeTurnNotice("TOOL_BUDGET", "已达到本轮工具调用上限（tool_max_calls），被拒绝的操作未执行。")
+        return NativeTurnNotice("TOOL_PERMISSION", "本轮有工具请求未获授权，被拒绝的操作未执行。")
 
     def end_turn(self) -> None:
         self.turn_active = False
@@ -98,11 +116,15 @@ class NativeAgentBroker(ToolBroker):
             return ident not in self.native_seen and super().authorize_permission(
                 call, verified_read=verified_read,
             )
-        if ident in self.native_denied_ids:
+        if self.budget_exhausted or ident in self.native_denied_ids:
             return False
         native = self.native_calls.get(ident)
-        return bool(
-            native and native.decision is None and native.name == name
+        return native is not None and self._matches_pending(native, call)
+
+    @staticmethod
+    def _matches_pending(native: _NativeCall, call: dict) -> bool:
+        return (
+            native.decision is None and native.name == call.get("name")
             and native.status == call.get("status") == "pending"
             and not _has_output(call)
             and native.args_hash == _args_digest(call)
@@ -127,6 +149,10 @@ class NativeAgentBroker(ToolBroker):
             self.native_denied_ids.add(ident)
         native = self.native_calls.get(ident)
         if native and native.decision is None and native.status not in ("completed", "failed"):
+            if ("args" in call or "rawInput" in call) and _args_digest(call) != native.args_hash:
+                raise BuiltinDenied()
+            if self._matches_pending(native, call) and not _post_observation(native.name):
+                self.permission_denied = True
             native.decision = False
 
     def observe(self, update: dict) -> None:
@@ -157,19 +183,24 @@ class NativeAgentBroker(ToolBroker):
             or status not in ("pending", "in_progress") or args_hash is None
             or (not post_observation and _has_output(update))
         )
-        over_budget = max(self.count, self.observed_count) >= self.settings.tool_max_calls
         # 事前审批只预留预算，授权时才计为使用。异常首帧仍按可能已执行处理。
-        if self.on_builtin_call and (post_observation or invalid or over_budget):
+        if self.on_builtin_call and (post_observation or invalid):
             self.on_builtin_call(observed=True)
         if invalid:
             raise BuiltinDenied()
-        if over_budget:
-            raise BuiltinDenied("TOOL_BUDGET", "CLI 原生工具调用超过本轮预算。")
+        if max(self.count, self.observed_count) >= self.settings.tool_max_calls:
+            self.budget_exhausted = True
+        if self.budget_exhausted and post_observation:
+            raise NativeTurnNotice(
+                "TOOL_BUDGET", "已达到本轮工具调用上限（tool_max_calls），已中止本轮。联网搜索请求可能已经发出。",
+            )
+        # 超限预告仍须跟踪至权限拒绝和 failed，不能重复预留执行预算。
         self.native_seen.add(ident)
         self.native_calls[ident] = _NativeCall(
             name, args_hash, status, awaiting_pending=not post_observation and status == "in_progress",
         )
-        self.count += 1
+        if not self.budget_exhausted:
+            self.count += 1
 
     @staticmethod
     def _advance(previous: _NativeCall, update: dict) -> None:

@@ -129,7 +129,9 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 
 通过准入后，请求由独立的 `NativeAgentBroker` 处理：**CLI 原生工具全量放行（Full Access）**，不再受限于 `BUILTIN_SPECS` 的 29 个已登记工具名单，未来未登记的新原生工具名也会放行。**宿主 AstrBot MCP 工具照常可用**，但仍走原有快照与审批链路（须在当轮 `ToolSnapshot` 中且参数摘要一致，交回 AstrBot 审批执行；可用清单取决于本轮实际传入的工具）。未通过准入的请求沿用普通模式，与上游 v0.16.1 完全一致。
 
-插件只对活跃且已观察、toolCallId / 名称 / 状态 / 参数摘要一致的待批调用自动选择唯一 `allow_once`（绝不选 `allow_always`），拒绝账本 `native_denied_ids` 跨轮保留且不可翻案（包括权限请求早于首次观察到达的乱序场景）。状态机已适配 AGY CLI 1.6.5（首帧 `in_progress` 占位 → `pending` → `session/request_permission` → `in_progress` → `completed`；拒绝/`cancelled` 后仅容忍一次无输出 `in_progress` 占位收尾至 `failed`，`completed` 仍拒绝）。原生工具与 MCP 共享 `tool_max_calls` 预算；事后观测类（`search_web`）或子代理内部动作可能先执行后通知，只能事后计数并在超预算时中止，未单独上报的子调用不一定全部计入预算。一旦原生工具发生执行或被拒推进，异常时按潜在副作用锁定，禁止自动重放或 fallback 重放。
+插件只对活跃且已观察、toolCallId / 名称 / 状态 / 参数摘要一致的待批调用自动选择唯一 `allow_once`（绝不选 `allow_always`），拒绝账本 `native_denied_ids` 跨轮保留且不可翻案（包括权限请求早于首次观察到达的乱序场景）。状态机已适配 AGY CLI 1.6.5（首帧 `in_progress` 占位 → `pending` → `session/request_permission` → `in_progress` → `completed`；拒绝/`cancelled` 后仅容忍一次无输出 `in_progress` 占位收尾至 `failed`，`completed` 仍拒绝）。
+
+原生工具与 MCP 共享每轮 `tool_max_calls` 上限。超限后，插件拒绝命令、写文件等原生工具的本次及后续权限请求，让模型在同一轮说明已完成和未完成的操作。如果拒绝后模型没有返回正文，插件会直接回复本地说明。`search_web` 等工具可能先执行后通知，超限时插件中止当前轮，保留已有正文并提示搜索请求可能已经发出。两种情况都不会自动重试或切换备用模型。子代理未单独上报的操作可能漏计。一旦原生工具发生执行或被拒推进，异常时按潜在副作用锁定，禁止自动重放或 fallback 重放。
 
 切换实验开关加载状态、切换普通/实验模式或管理员发送者 ID 变化时，会重建 CLI 会话并更换临时工作目录（跨轮需保留的文件请明确指定持久目录）。实验会话绝不写入或恢复 `experimental_session_resume` 检查点，发包前会撤销旧检查点。插件继续使用默认 Agent 与工作区 `AGENTS.md`，不改用自定义 `--agent`（避免 4 倍计费倍率）。详见[工具策略](docs/api.md#工具策略)。
 

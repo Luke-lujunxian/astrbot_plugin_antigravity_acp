@@ -15,7 +15,7 @@ from agy_provider.builtin_tools import BUILTIN_SPECS, BuiltinDenied
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
 from agy_provider.messages import digest
-from agy_provider.native_agent import NativeAgentBroker
+from agy_provider.native_agent import NativeAgentBroker, NativeTurnNotice
 from agy_provider.process import LaunchInfo
 from agy_provider.tools import ToolBroker, ToolSnapshot
 from agy_provider.transport import AcpClient
@@ -206,11 +206,18 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
             broker.observe(
                 call | dict(status="completed", sessionUpdate="tool_call_update")
             )
-        with self.assertRaisesRegex(BuiltinDenied, "TOOL_BUDGET"):
-            broker.observe(call | dict(toolCallId="two"))
+        second = call | dict(toolCallId="two")
+        broker.observe(second)
+        self.assertTrue(broker.budget_exhausted)
+        self.assertFalse(broker.authorize_permission(second))
+        broker.record_permission_denial(second)
+        self.assertEqual(broker.native_denied_ids, {"one", "two"})
+        self.assertEqual(broker.count, 1)
         broker.end_turn()
         broker.begin_turn()
         broker.turn_active = True
+        self.assertFalse(broker.budget_exhausted)
+        self.assertIsNone(broker.empty_turn_notice())
         with self.assertRaises(BuiltinDenied):
             broker.observe(call)
         with self.assertRaises(BuiltinDenied):
@@ -278,6 +285,104 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider.runtime.telemetry.history[-1]["fallback_reason"], "builtin_observed")
         signal.set()
         self.assertIsNone(current_admin_sender(provider, signal, UMO))
+
+
+class NativeBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def run_budget_turn(self, mode, *, streaming=False, with_mcp=False):
+        from tests.test_host_replay import runner_type
+
+        self.enterContext(fake_cli_controls())
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = root / "events.jsonl"
+        self.enterContext(patch.dict(os.environ, {"AGY_TEST_LOG": str(log)}))
+        self.enterContext(patch.dict(sys.modules, _load_provider_module(root)))
+        sys.modules.pop("agy_provider.provider", None)
+        mod = importlib.import_module("agy_provider.provider")
+        from agy_provider.host_compat import _replay_scope
+
+        self.addCleanup(mod.configure, Settings())
+        mod.configure(Settings(enable_tools=True, experimental_native_agent=True, auth_bridge=False,
+                               tool_max_calls=1))
+        self.enterContext(patch("agy_provider.sessions.discover", return_value=LaunchInfo("fake", "1.6.5", False)))
+        self.enterContext(patch("agy_provider.sessions.launch_args", return_value=[
+            sys.executable, str(Path(__file__).with_name("fake_cli.py")), mode,
+        ]))
+        provider = mod.AgyProvider({"id": "budget", "model": "gemini-test"}, {})
+        self.addAsyncCleanup(provider.terminate)
+        source = "AGY_HOST_430_RUNNER_SOURCE" if streaming else "AGY_HOST_RUNNER_SOURCE"
+        runner = runner_type(os.environ.get(source))()
+        runner.provider = provider
+        runner.fallback_providers = [SimpleNamespace(provider_config={"id": "fallback"})]
+        runner.EMPTY_OUTPUT_RETRY_ATTEMPTS = 3
+        runner.EMPTY_OUTPUT_RETRY_WAIT_MIN_S, runner.EMPTY_OUTPUT_RETRY_WAIT_MAX_S = 1, 4
+        signal = runner._abort_signal = asyncio.Event()
+        runner.req = SimpleNamespace(session_id=UMO)
+        event = SimpleNamespace(event_kind="message", unified_msg_origin=UMO,
+                                is_admin=lambda: True, get_sender_id=lambda: "sender")
+        runner.run_context = SimpleNamespace(messages=["test"], context=SimpleNamespace(event=event))
+        token = _replay_scope.set({"runner": runner})
+        self.addCleanup(_replay_scope.reset, token)
+        kwargs = dict(prompt="test", session_id=UMO, abort_signal=signal)
+        if with_mcp:
+            kwargs["func_tool"] = SimpleNamespace(tools=[_tool("lookup")])
+        attempts = []
+
+        async def responses(**_):
+            attempts.append(runner.provider)
+            if streaming:
+                async for response in runner.provider.text_chat_stream(**kwargs):
+                    yield response
+            else:
+                yield await runner.provider.text_chat(**kwargs)
+
+        runner._iter_llm_responses = responses
+        replies = [r async for r in runner._iter_llm_responses_with_fallback()]
+        self.assertEqual(attempts, [provider])
+        self.assertEqual([r.role for r in replies if not r.is_chunk], ["assistant"])
+        answer = replies[-1].completion_text
+        if streaming:
+            self.assertEqual("".join(r.completion_text for r in replies if r.is_chunk), answer)
+        self.assertIn(signal, provider.runtime.delivered_signals)
+        records = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(sum(r["event"] == "prompt" for r in records), 1)
+        self.assertEqual([r["name"] for r in records if r["event"] == "native_execution"], ["run_command"])
+        search = mode == "native-budget-search"
+        denied = 0 if search else 2 if mode == "native-budget-third" else 1
+        self.assertEqual([r["outcome"] for r in records if r["event"] == "native_permission"],
+                         ["allow"] + ["cancelled"] * denied)
+        self.assertEqual(sum(r["event"] == "cancel" for r in records), int(search))
+        turn = provider.runtime.telemetry.history[-1]
+        self.assertEqual(turn["tool_calls"], 2 if search else 1)
+        if search or mode == "native-budget-empty":
+            self.assertEqual(turn["fallback_reason"], "builtin_observed")
+        else:
+            broker = next(iter(provider.runtime.sessions.values())).broker
+            self.assertEqual(broker.native_denied_ids, {f"native-1-{i+1}" for i in range(denied)})
+        return answer
+
+    async def test_denial_allows_natural_summary(self):
+        answer = await self.run_budget_turn("native-budget")
+        self.assertEqual(answer, "第一条命令已完成。后续操作未获授权。")
+
+    async def test_third_call_also_denied(self):
+        answer = await self.run_budget_turn("native-budget-third", streaming=True, with_mcp=True)
+        self.assertEqual(answer, "第一条命令已完成。后续操作未获授权。")
+
+    async def test_empty_end_turn_after_denial(self):
+        answer = await self.run_budget_turn("native-budget-empty", with_mcp=True)
+        self.assertIn("tool_max_calls", answer)
+        self.assertIn("未执行", answer)
+
+    async def test_post_observation_cancels_and_preserves_text(self):
+        answer = await self.run_budget_turn("native-budget-search", streaming=True)
+        self.assertTrue(answer.startswith("第一条命令已完成。"))
+        self.assertIn("tool_max_calls", answer)
+        self.assertIn("可能已经发出", answer)
+
+    async def test_post_observation_with_mcp_preserves_queued_text(self):
+        answer = await self.run_budget_turn("native-budget-search", with_mcp=True)
+        self.assertTrue(answer.startswith("第一条命令已完成。"))
+        self.assertIn("tool_max_calls", answer)
 
 
 class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
@@ -541,10 +646,49 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((broker.count, broker.observed_count), (2, 2))
         self.assertEqual(self.called.call_count, 2)
         with self.assertRaises(BuiltinDenied) as cm:
-            broker.observe(self.call | {"toolCallId": "three", "status": "in_progress"})
+            broker.observe(self.call | {"toolCallId": "three", "name": "search_web", "status": "in_progress"})
         self.assertEqual(cm.exception.code, "TOOL_BUDGET")
         self.assertTrue(cm.exception.no_retry and cm.exception.no_fallback)
         self.assertEqual(self.called.call_count, 3)
+
+    def test_budget_does_not_mask_tampering_unapproved_execution_or_replay(self):
+        broker = self.broker
+        for ident in ("one", "two"):
+            call = self.call | {"toolCallId": ident}
+            broker.observe(call)
+            broker.record_permission_grant(call)
+            broker.observe(self.progress | {"toolCallId": ident, "status": "completed"})
+        over = self.call | {"toolCallId": "over"}
+        progress = self.progress | {"toolCallId": "over"}
+        broker.observe(over)
+        self.assertFalse(broker.authorize_permission(over))
+
+        def hard_denial(action, frame):
+            with self.assertRaises(BuiltinDenied) as cm:
+                action(frame)
+            self.assertNotIsInstance(cm.exception, NativeTurnNotice)
+            self.assertTrue(cm.exception.no_retry and cm.exception.no_fallback)
+
+        hard_denial(broker.record_permission_grant, over)
+        hard_denial(broker.observe, progress | {"status": "pending", "args": {}})
+        hard_denial(broker.observe, progress)
+        hard_denial(broker.observe, progress | {"status": "completed"})
+        tampered = over | {"toolCallId": "tampered"}
+        broker.observe(tampered)
+        hard_denial(broker.record_permission_denial, tampered | {"rawInput": {}})
+        broker.record_permission_denial(over)
+        hard_denial(broker.observe, progress | {"rawOutput": {}})
+        hard_denial(broker.observe, progress | {"status": "completed"})
+        broker.observe(progress | {"status": "failed"})
+        hard_denial(broker.observe, over)
+        self.assertEqual((broker.count, self.called.call_count), (2, 2))
+        broker.end_turn()
+        broker.begin_turn()
+        broker.turn_active = True
+        hard_denial(broker.observe, over)
+        fresh = self.call | {"toolCallId": "fresh"}
+        broker.observe(fresh)
+        self.assertTrue(broker.authorize_permission(fresh))
 
     def permission_client(self):
         client = AcpClient(self.settings)
@@ -652,10 +796,12 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.broker.count, 1)
         self.assertEqual(self.broker.observed_count, 2)
         self.assertFalse(self.broker.authorize_permission(mcp | {"toolCallId": "two"}))
-        with self.assertRaises(BuiltinDenied) as denied:
-            self.broker.observe(future | {"toolCallId": "three"})
-        self.assertEqual(denied.exception.code, "TOOL_BUDGET")
-        self.assertTrue(denied.exception.no_retry and denied.exception.no_fallback)
+        over = future | {"toolCallId": "three"}
+        self.broker.observe(over)
+        self.assertFalse(self.broker.authorize_permission(over))
+        self.assertFalse(self.broker.authorize_permission(future))
+        self.assertEqual(self.broker.count, 1)
+        self.assertTrue(self.broker.authorize_permission(mcp))
         self.broker.narrow(ToolSnapshot())
         self.assertFalse(self.broker.authorize_permission(mcp))
 

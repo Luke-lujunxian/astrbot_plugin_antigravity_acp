@@ -65,8 +65,9 @@ GET `setup/status` 返回 `cached_models`、`efforts_by_model`、`providers`、`
 - 通过准入后，由独立 `NativeAgentBroker` 处理：**CLI 原生工具全量放行（Full Access）**，不再受限于 `BUILTIN_SPECS` 的 29 个已登记工具名单，未来未登记的新原生工具名也会放行。**宿主 AstrBot MCP 工具照常可用**，但仍须核对当轮 `ToolSnapshot`、参数摘要一致并交回 AstrBot 审批与执行（具体可用工具取决于本轮实际传入的工具列表）。
 - 未登记的原生工具按 `pre_permission` 处理，仅 `BUILTIN_SPECS` 中明确标记 `post_observation` 的工具（如 `search_web`）可免事前审批。仅对活跃且已观察、待审批、`toolCallId` / 名称 / 状态 / 全部参数摘要匹配的调用自动选择唯一 `allow_once`（绝不选 `allow_always`）。拒绝缺失或无效工具名、重复授权和永久授权；拒绝账本 `native_denied_ids` 跨轮保留且不可翻案（包括权限请求早于首次工具观察到达的乱序场景）。
 - 已适配 AGY CLI 1.6.5 状态帧序列：先 `tool_call(in_progress)` 占位 → `tool_call_update(pending)` → `session/request_permission` → 授权后 `in_progress` → `completed`；拒绝/`cancelled` 后允许一次无输出占位 `in_progress` 收尾至 `failed`，`completed` 仍视为违规拒绝。一旦原生工具发生执行或被拒推进，异常时按潜在副作用锁定 `no_retry` 与 `no_fallback`。
+- 实验模式的原生工具与 MCP 共享每轮 `tool_max_calls`。超限的 `pre_permission` 调用及本轮后续原生权限请求均收到 `cancelled`，拒绝的调用不增加执行次数。模型可在同一轮解释进度。匹配的原生权限请求被拒后若 `end_turn` 正文为空，插件返回本地说明。`post_observation` 超限时立即中止当前 prompt，在已有正文后提示请求可能已经发出。两种本地说明均作为正常 `assistant` 回复交付，不重试、不触发 fallback。
 - 切换实验开关加载状态、切换普通/实验模式或管理员发送者 ID 变化均会重建 CLI 会话并更换临时工作目录（跨轮需保留的文件请明确指定持久目录）。实验会话绝不写入或恢复 `experimental_session_resume` 检查点，进入实验模式发包前会撤销旧检查点。插件保持默认 Agent 与工作区 `AGENTS.md`，不改用 custom `--agent`（避免 4 倍计费倍率）。
-- **风险**。原生工具拥有 CLI 进程的系统权限，独立工作目录不能限制访问其他路径。群聊共享历史可能含提示词注入，仅建议在隔离环境和可信私聊开启。部分工具与子代理内部动作可先执行后通知，只能事后计数、超预算中止；未单独上报的子调用不一定全部计入共享 `tool_max_calls`。
+- **风险**。原生工具拥有 CLI 进程的系统权限，独立工作目录不能限制访问其他路径。群聊共享历史可能含提示词注入，仅建议在隔离环境和可信私聊开启。子代理内部动作可能先执行后通知，未单独上报的子调用可能漏计。
 
 `setup/status` 返回的 `environment.local_image_paths_supported` 表示宿主 Python 是否具备读取本地图片路径所需的文件操作能力。此值为真时仍需配置 `media_roots`。工具权限页按实例展示图片、MCP、搜索与读取的已加载配置（实验模式已加载开启时预览区标注「普通模式预览」）。未加载、已停用或配置漂移时，面板将能力标为未知。预览切换不修改配置，实际调用还取决于模型和当轮宿主条件。
 

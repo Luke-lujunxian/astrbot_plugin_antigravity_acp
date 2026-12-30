@@ -20,6 +20,7 @@ from .messages import (
     text_bytes,
     tool_continuation_tail,
 )
+from .native_agent import NativeAgentBroker, NativeTurnNotice
 from .session_policy import (
     ReuseDecision,
     SentWindow,
@@ -361,6 +362,10 @@ def finalize_turn_done(runtime, session, state: TurnExecutionState, hooks: TurnH
                 "RATE_LIMIT",
                 "AGY 上游容量不可用，请稍后重试。",
             )
+        if reason == "end_turn" and state.native_sender_hash and isinstance(state.broker, NativeAgentBroker):
+            notice = state.broker.empty_turn_notice()
+            if notice:
+                raise notice
         if reason == "end_turn" and getattr(session.client, "permission_errors", None):
             if any(is_known_builtin(d.tool_name) for d in session.client.permission_errors):
                 raise BuiltinDenied()
@@ -681,6 +686,14 @@ async def tool_events(client, prompt, broker):
                     event = next_event.result()
                 except StopAsyncIteration:
                     return
+                except NativeTurnNotice:
+                    # generate 已取消失败的 prompt。读取循环可能先于消费者退出，
+                    # 只补交中止前已通过文本护栏的正文，不再取任何工具请求。
+                    while not client.events.empty():
+                        buffered = client.events.get_nowait()
+                        if buffered.kind == "text":
+                            yield buffered
+                    raise
                 yield event
                 next_event = asyncio.create_task(anext(source))
             elif next_call and next_call.done():

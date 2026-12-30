@@ -44,6 +44,7 @@ from .host_turn import (
 from .media import ImageFingerprints, prepare_media
 from .messages import digest, has_tool_image_markers, normalize, tool_continuation_tail
 from .models import split_model_effort
+from .native_agent import NativeTurnNotice
 from .paths import plugin_data_root
 from .failure_guard import ProbeLease
 from .process import _join_owned
@@ -347,8 +348,22 @@ class AgyProvider(Provider):
                         return
             if not done_seen and not handed_off:
                 raise AgyError("EMPTY", "AGY 未返回最终响应。")
+        except NativeTurnNotice as exc:
+            if not turn_ctx.native_sender_hash:
+                raise
+            # ACP 已结算并退役。只补发说明，终态包含本次交付的完整正文。
+            done_seen = True
+            if signal is not None:
+                self.runtime.delivered_signals.add(signal)
+            prefix = "".join(text_parts)
+            suffix = ("\n\n" if prefix.strip() else "") + exc.user_notice
+            if streaming:
+                yield LLMResponse(role="assistant", completion_text=suffix, is_chunk=True)
+            yield LLMResponse(role="assistant", completion_text=prefix + suffix, is_chunk=False)
         except BuiltinDenied as exc:
             exit_status, exit_code = "error", exc.code
+            if turn_ctx.native_sender_hash:
+                raise
             # 仅在已有正文、交接、工具回填或先前已放行内置工具时禁止改写为本地提示；
             # 单纯由本次被拒自动内置工具通知触发的 auto_builtin_possible 仍正常交付终态提示，
             # 以免触发宿主重放同时给予用户清晰反馈。

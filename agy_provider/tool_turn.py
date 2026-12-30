@@ -5,6 +5,7 @@ import copy
 
 from .errors import AgyError
 from .messages import tool_continuation_tail
+from .native_agent import NativeTurnNotice
 from .transport import Event, image_capability
 
 
@@ -272,8 +273,13 @@ class ToolTurn:
             exc.no_retry = True
             exc.no_fallback = True
         # Discard stale queued tool handoffs, never dispatch after a terminal error.
+        pending_text = []
         while not self.queue.empty():
-            self.queue.get_nowait()
+            item = self.queue.get_nowait()
+            if isinstance(exc, NativeTurnNotice) and isinstance(item, Event) and item.kind == "text":
+                pending_text.append(item.text)
+        if pending_text:
+            self.queue.put_nowait(Event("text", "".join(pending_text)))
         self.queue.put_nowait(exc)
 
     def accept(

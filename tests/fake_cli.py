@@ -111,7 +111,7 @@ def native_tool(name, index, mode):
     expected = {"outcome": "selected", "optionId": allow}
     if mode == "native-reject":
         expected = {"outcome": "selected", "optionId": "deny"}
-    elif mode == "native-cancel":
+    elif mode == "native-cancel" or (mode.startswith("native-budget") and index > 0):
         expected = {"outcome": "cancelled"}
     decision = permission(request_call, expected)
     if mode == "native-replay":
@@ -257,6 +257,25 @@ for line in sys.stdin:
                    block_types=[b.get("type") for b in blocks if isinstance(b, dict)])
         cur = active_scenario()
         native_results = []
+        if cur.startswith("native-budget"):
+            native_tool("run_command", 0, cur)
+            if cur == "native-budget-search":
+                for part in ("第一条命令", "已完成。"):
+                    send({"method": "session/update", "params": {"sessionId": "fake-session", "update": {
+                        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": part}}}})
+                send({"method": "session/update", "params": {"sessionId": "fake-session", "update": {
+                    "toolCallId": "over", "name": "search_web", "sessionUpdate": "tool_call",
+                    "status": "in_progress", "rawInput": {"query": "synthetic"}}}})
+                continue  # Wait for session/cancel.
+            native_tool("run_command", 1, cur)
+            if cur == "native-budget-third":
+                native_tool("write_file", 2, cur)
+            if cur != "native-budget-empty":
+                send({"method": "session/update", "params": {"sessionId": "fake-session", "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "第一条命令已完成。后续操作未获授权。"}}}})
+            send({"id": request["id"], "result": {"stopReason": "end_turn"}})
+            continue
         future_native = cur in {"future-native-approve", "future-native-reject", "future-native-failure"}
         if future_native:
             cur = cur.removeprefix("future-")
