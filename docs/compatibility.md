@@ -6,6 +6,7 @@
 
 | 编号/位置 | 具体边界 | 保留理由 | 退役或调整的证据门槛 |
 | --- | --- | --- | --- |
+| #135 `native_agent.py` / `transport.py` | AGY CLI `1.6.5` 在实验性完整 AGY Agent 模式下：事前审批工具首帧可为 `tool_call(status="in_progress")` 占位，随后转为 `tool_call_update(status="pending")` → `session/request_permission` → 授权后 `in_progress` → `completed`；拒绝/`cancelled` 后允许一次无输出 `in_progress` 占位收尾至 `failed`，`completed` 或带输出状态更新仍拒。拒绝 ID 跨轮保留于 `native_denied_ids` 且不可翻案（含乱序先到请求）。 | 避免将 CLI `1.6.5` 的占位通知误判为未授权提前执行或拒绝后违规，同时保留乱序拒绝与伪造完成拦截。 | 后续 AGY CLI 改变占位通知或拒绝终态帧序时，须先采集隔离真实帧序并补正负回归再调整。 |
 | #123 `turn_runner.py` / `mcp_bridge.py` / `transport.py` | 真实 AGY `1.6.1` 在本插件 `"astrbot"` stdio MCP 模式下：懒加载显式携带 `name="call_mcp_tool"`、`kind="execute"`、`ServerName="astrbot"`（无 8 位十六进制后缀）；直调显式携带 `name="mcp_astrbot_<wire>"`、`kind="other"` 并附 `toolSummary`；建连先发 `server/discover`（`2026-07-28`）收到 `-32601` 后回退 `initialize`（`2025-11-25`）。权限拒绝后空正文仍返 `stopReason="end_turn"`：命中已知内置工具（`is_known_builtin`）时抛 `BuiltinDenied`（无既往交付或工具副作用时由 `provider.py` 交付本地终态提示，否则保留 `no_retry=no_fallback=True`）；其他拒绝返回 `TOOL_PERMISSION` 并补齐 `no_retry=True`（零副作用保留 `no_fallback=False`，有副作用或已交付时由 `provider.py` 升级为 `no_fallback=True`）。**不**放宽缺 `name` 或带随机后缀服务名的授权。 | 以真实 `1.6.1` 协议样本证实兼容边界与拒绝后空响应的防重试行为，避免照搬外部命名猜测放宽安全校验。 | 后续 AGY CLI 改变 MCP 通知/权限字段形态或改为显式错误码时，须先以隔离真实抓包登记新样本与负向安全回归后再调整。 |
 | #127 `provider.py` / `turn_runner.py` | AstrBot 4.30.x 流式 runner 收到首个非 chunk 最终帧即关闭生成器；仅在已开启恢复、可持久化流式会话且未中止时推进一次完成终态结算，检查 `host_signal` 和 `done_seen`，不扩大重试或重放范围。 | 防止干净结束被误判为中断而丢失检查点。 | 真实 runner 不再提前关闭或原生保障可靠结算；在同版宿主真实重启、取消、抛错与工具交接回归后评估退役。 |
 | #14 `system_prompt.py::filter_host_capabilities` | 仅过滤已知 AstrBot 4.29.4/4.30 的失实“本地电脑能力”独立行或可验证完整块；未知结构保留 | 宿主声明超出当前受限工具范围的本机能力；原报告曾独立复现内容相关 429 | 宿主真实提供可协商的能力合同，或目标版本不再注入该声明；与原宿主 system 做字节级差异回归，再按宿主版本逐步删除 |
@@ -24,7 +25,7 @@
 
 | 位置 | 必须维持的契约 |
 | --- | --- |
-| #12 `transport.py` / `tool_turn.py` | 只允许当前活跃 prompt 中已观测、匹配的 MCP 调用获得一次性许可；宿主审批、工具身份、预算和结果回填继续生效。内置工具按[当前策略](api.md#工具策略)单独处理，固定拒绝项保持拒绝 |
+| #12 `transport.py` / `tool_turn.py` | 只允许当前活跃 prompt 中已观测、匹配的 MCP 调用获得一次性许可；宿主审批、工具身份、预算和结果回填继续生效。内置工具按[当前策略](api.md#工具策略)单独处理，普通模式默认拒绝项保持拒绝（仅实验性完整 AGY Agent 模式对核验通过的管理员会话放行） |
 | #91 / #93 `tool_snapshot.py` / `tools.py` / `transport.py` | 直调与懒加载共用分层权限。CLI 转发的空参数在执行入口按空对象校验。选择性提前加载只影响活动工具清单的声明。以官方 CLI 的实际调用形式核验两条路径。[实测记录](testing.md#v0130-宿主工具与额度回归) |
 | #13 `tool_schema.py` / `tool_snapshot.py` / `tools.py` | Gemini wire schema 和宿主原始 schema 分离，模型侧补充兼容字段不应收窄宿主可接受参数；原始参数继续由宿主执行前校验 |
 | #115 `session_policy.py` / `messages.py` / `turn_runner.py` | 仅前缀完全匹配、普通用户首调且无其他重建原因时桥接最多 8 条、正文合计 16 KiB 的纯文本助手追加消息；转义和总历史预算超限继续冷重建。 |

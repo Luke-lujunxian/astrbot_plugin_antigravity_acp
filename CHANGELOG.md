@@ -4,10 +4,12 @@
 
 ## Unreleased
 
-- 将 PR #135 的会话白名单权限覆盖重构为默认关闭的完整 AGY Agent 实验模式（`experimental_native_agent`）。需开启工具总闸并逐轮核验 AstrBot 管理员。`admin_builtin_sessions` 仅用于收窄会话范围，空列表不限会话，停用请关闭实验开关并重载。
-- 设置页可单独保存实验开关并显示待重载状态。切换模式或管理员时重建，不参与跨重启恢复。
-- 通过管理员核验后，实验模式开放全部 CLI 原生工具，包括未登记的新工具。新工具须事前审批，匹配的待批请求自动获批一次（`allow_once`）。仅明确登记为事后观测的工具可免事前审批。宿主 MCP 仍按当前快照和宿主审批流程执行，与原生工具共享 `tool_max_calls`。
-- 终端、写入等操作具有 CLI 运行账号的系统权限，群聊历史可能含提示词注入，建议仅在隔离环境的可信私聊中启用。部分工具和子代理动作先执行后通知，只能事后计数并中止超预算轮次，未单独上报的子调用可能漏计。
+- 将 PR #135 由 @buyun14 的初始 `admin_builtin_sessions` 会话白名单重构为默认关闭、与普通策略互斥的独立实验模式（`experimental_native_agent`）。需同时满足 `enable_tools=true`、实例与请求 `agy_tools_mode != "chat"`（请求级只能收窄）、`tool_choice != "none"`、可选三段精确 `admin_builtin_sessions`（空列表不限具体会话 UMO，禁通配符）及活跃原生 runner 核验真实管理员消息（`event_kind="message"`、`event.is_admin()`、宿主 `permissions.is_admin` / `_api_key_allow_admin_role`、`unified_msg_origin == session_id`；忽略 kwargs `is_admin=True`）。
+- 命中后由 `NativeAgentBroker` 全量放行 CLI 原生工具（不再受限于 `BUILTIN_SPECS` 的 29 个已登记工具），宿主 AstrBot MCP 工具照常可用且仍走原有 `ToolSnapshot` 与宿主审批；未命中请求的普通模式行为与 v0.16.1 一致。
+- 仅自动选择唯一 `allow_once`（绝不选 `allow_always`），新增跨轮不可翻案的拒绝账本 `native_denied_ids`（含乱序先到的权限请求），适配 AGY CLI 1.6.5 状态帧序列（首帧 `in_progress` 占位 → `pending` → 授权 → `in_progress` → `completed`；拒绝/`cancelled` 后允许一次无输出 `in_progress` 收尾至 `failed`，`completed` 仍拒绝），并在原生工具推进后锁定 `no_retry` / `no_fallback`。
+- 切换开关、模式或管理员发送者会重建 CLI 会话并更换临时工作目录；实验会话绝不写入或恢复 `experimental_session_resume` 检查点且发包前撤销旧检查点。保持默认 Agent 与 `workspace/AGENTS.md`（避免 custom `--agent` 的 4 倍计费）。
+- 修复设置页工具策略读取过期配置快照的问题（`policy()` 实时读取 `current_settings()` 并返回 `saved_enable_tools` 与 `saved_experimental_native_agent`），精简「完整 AGY Agent 模式」卡片（仅显示「实验性功能」与开关）和普通列表（仅分组、工具名与开关），实验模式已加载开启时锁定普通策略控件。
+- 风险说明：原生工具具有 CLI 运行账号的系统权限（工作目录不限制访问其他路径），群聊共享历史可能含提示词注入，建议仅在隔离环境的可信私聊开启；部分工具与子代理动作先执行后通知，未单独上报的子调用可能不计入共享 `tool_max_calls`。
 
 ## 0.16.1（2026-12-29）
 

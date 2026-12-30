@@ -32,6 +32,7 @@
 | CLI、登录与无生成检测 | `python -m unittest tests.test_acp tests.test_child_env tests.test_process_hardening tests.test_auth_config tests.test_login tests.test_diagnostics tests.test_onboarding tests.test_issue38_quota -v` |
 | #98 架构分层边界、状态所有权与单轮清理契约 | `python -m unittest tests.test_architecture_boundaries tests.test_state_ownership tests.test_turn_boundaries -v` |
 | #123 AGY 1.6.1 协议与实验性跨重启会话恢复 | `python -m unittest tests.test_agy_161_protocol tests.test_session_resume tests.test_sessions tests.test_tool_pipeline tests.test_onboarding tests.test_paths -v` |
+| #135 完整 AGY Agent 实验模式与工具策略状态同步 | `python -m unittest tests.test_admin_builtins tests.test_session_resume tests.test_onboarding tests.test_architecture_boundaries -v` |
 
 改动运行时日志或导入时，在未加载宿主依赖的环境运行 `python -S -m agy_provider.probe --help` 和 `python -S -c "import agy_provider.mcp_bridge"`，检查预检命令入口和 relay 模块能否独立导入。
 
@@ -209,6 +210,12 @@ git diff --check
   - 重启后第 3 轮直接命中 `session/resume` 跨重启恢复：`reused=true`、`rebuild_reasons=[]`、`replay_bytes=0`、`input_cached=20682`、`input_other=2548`，准确复述重启前上下文内容。该单次样本中的 ACP 复用、零历史回放和上游 Token 缓存量是不同指标，不构成固定收益保证。
   - 关闭 `experimental_session_resume = false` 并重启后，自动清空 `resume/` 目录；默认模式 webchat 端到端正常，无 fallback。
 - **未验证边界**：原生 Windows/macOS 实机（含高 DPI 真实宿主 iframe 自绘下拉真机确认与 Windows 实机跨重启恢复）、开启跨重启恢复下真实多步工具交接跨重启（离线已覆盖）、长期高并发与轨迹级磁盘预算限流、CLI 1.6.1 的 `#41` 内置 `read_file` 专项探针（`builtin_read_file` 已验证版本仍限 `1.5.17`/`1.5.18`/`1.6.0`）。
+
+### PR #135 完整 AGY Agent 实验模式验证（未合并）
+
+- **离线回归**：Linux Python 3.13 下 Python 全量 **835 项**（811 通过、24 跳过、0 失败）；前端 `node --test tests/setup.test.mjs` **119/119** 通过。
+- **真实环境容器验证**：Linux（AstrBot `4.30.4` / Python `3.12.13` / 官方 AGY CLI `1.6.5`）实测通过默认关闭拦截、非 `admin_builtin_sessions` 收窄会话拦截、终端真实执行与文件落盘、`tool_max_calls` 预算拦截、拒绝/`cancelled` 状态帧序列收敛与跨重启恢复隔离。
+- **状态与边界**：PR #135 当前暂未合并；实验模式仅限隔离环境及可信私聊，原生 Windows/macOS 及多步子代理预算细节仍待更多反馈。
 
 ## 交付报告
 

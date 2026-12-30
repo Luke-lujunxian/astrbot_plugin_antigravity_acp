@@ -58,27 +58,28 @@ GET `setup/status` 返回 `cached_models`、`efforts_by_model`、`providers`、`
 
 ## 工具策略
 
-内置工具默认拒绝。普通模式只可开放下表登记的受限读取和搜索。完整 AGY Agent 模式使用独立的原生工具策略。宿主 MCP 在两种模式下均由 AstrBot 审批。
+内置工具默认拒绝。普通模式（`ToolBroker`）与上游 v0.16.1 一致，仅可开放下表登记的受限读取和搜索；终端、写入、浏览器等默认拒绝，仅在实验性完整 AGY Agent 模式下对核验通过的管理员会话放行。完整 AGY Agent 模式是与普通会话策略互斥的独立运行模式，宿主 MCP 在两种模式下均由 AstrBot 审批。
 
-- `experimental_native_agent` 默认 `false`。仅在已加载开关与 `enable_tools` 均为真、实例和本次请求允许工具（`inherit` 或 `tools`、`tool_choice=auto`）时才检查准入。实验模式可独立使用原生工具，无须另开普通读取、搜索或挂载 MCP。
-- 插件配置 `admin_builtin_sessions` 默认 `[]`，表示不限定具体会话。非空时逐项精确匹配三段完整 UMO，禁止空段、空白、重复和 `*`。列表不经面板接口读写。关闭实验模式须关闭开关并重载。
-- 仅当前原生 runner 的管理员消息可以进入。核对 Provider、请求、未取消的 signal、会话 UMO、`event_kind="message"`、发送者与管理员身份，并尊重宿主权限和 API Key 限制。缺少消息类型（包括 4.29.4 基础事件）、后台唤醒或仅在 kwargs 声称管理员均不满足条件。未命中时仍执行普通策略。
-- 通过准入后，`NativeAgentBroker` 放行全部 CLI 原生工具（含终端、写入、浏览器、子代理和未来新增工具），首次通知即占用与宿主 MCP 共享的 `tool_max_calls` 预算。宿主 MCP 仍须核对当前工具快照、参数和宿主审批。
-- 未登记的原生工具按 `pre_permission` 处理。仅 `BUILTIN_SPECS` 中明确标记 `post_observation` 的工具（如 `search_web`）可免事前审批。仅对活跃且已观察、待审批、ID、名称和全部参数摘要匹配的调用自动选择唯一 `allow_once`。拒绝缺失或无效的工具名、重复授权和永久授权。切换模式或管理员须重建 CLI 会话，实验会话不保存或恢复检查点。会话重建时会更换临时工作目录，请将需要跨轮保留的文件保存到明确指定的持久目录。
-- **风险**。CLI 进程的系统权限可延伸至独立工作目录以外。群聊历史可能含提示词注入，建议使用可信私聊和隔离环境。部分工具与子代理内部动作可先执行后通知，只能事后计数、超预算中止。未独立上报的子代理调用可能不计入 `tool_max_calls`。
+- `experimental_native_agent` 默认 `false`。进入实验模式须同时满足：已加载 `experimental_native_agent=true` 与 `enable_tools=true`、实例与本次请求的 `agy_tools_mode` 均不为 `chat`（请求级只能收窄不能扩大权限）、`tool_choice != "none"`、若 `admin_builtin_sessions` 非空则精确匹配完整三段非空 UMO（禁止空白、重复和 `*`；默认 `[]` 表示不限定具体会话 UMO）。实验模式可独立使用原生工具，无须另开普通读取、搜索或挂载 MCP；关闭实验开关或未满足准入时仍执行普通模式策略。
+- 仅当前活跃原生 runner 的真实用户管理员消息可以进入：`event_kind == "message"`、`event.unified_msg_origin == session_id`、`event.is_admin() is True`、宿主 `permissions.is_admin`（存在时）为 `True`、`_api_key_allow_admin_role` 不为 `False`，且 `provider`、未取消的 `abort_signal` 与非空发送者 ID 一致。插件忽略调用参数里传入的 `is_admin=True`，排除后台唤醒、直接调用 Provider 及缺少 `event_kind="message"` 的事件（包括 AstrBot 4.29.4 基础事件）。
+- 通过准入后，由独立 `NativeAgentBroker` 处理：**CLI 原生工具全量放行（Full Access）**，不再受限于 `BUILTIN_SPECS` 的 29 个已登记工具名单，未来未登记的新原生工具名也会放行。**宿主 AstrBot MCP 工具照常可用**，但仍须核对当轮 `ToolSnapshot`、参数摘要一致并交回 AstrBot 审批与执行（具体可用工具取决于本轮实际传入的工具列表）。
+- 未登记的原生工具按 `pre_permission` 处理，仅 `BUILTIN_SPECS` 中明确标记 `post_observation` 的工具（如 `search_web`）可免事前审批。仅对活跃且已观察、待审批、`toolCallId` / 名称 / 状态 / 全部参数摘要匹配的调用自动选择唯一 `allow_once`（绝不选 `allow_always`）。拒绝缺失或无效工具名、重复授权和永久授权；拒绝账本 `native_denied_ids` 跨轮保留且不可翻案（包括权限请求早于首次工具观察到达的乱序场景）。
+- 已适配 AGY CLI 1.6.5 状态帧序列：先 `tool_call(in_progress)` 占位 → `tool_call_update(pending)` → `session/request_permission` → 授权后 `in_progress` → `completed`；拒绝/`cancelled` 后允许一次无输出占位 `in_progress` 收尾至 `failed`，`completed` 仍视为违规拒绝。一旦原生工具发生执行或被拒推进，异常时按潜在副作用锁定 `no_retry` 与 `no_fallback`。
+- 切换实验开关加载状态、切换普通/实验模式或管理员发送者 ID 变化均会重建 CLI 会话并更换临时工作目录（跨轮需保留的文件请明确指定持久目录）。实验会话绝不写入或恢复 `experimental_session_resume` 检查点，进入实验模式发包前会撤销旧检查点。插件保持默认 Agent 与工作区 `AGENTS.md`，不改用 custom `--agent`（避免 4 倍计费倍率）。
+- **风险**。原生工具拥有 CLI 进程的系统权限，独立工作目录不能限制访问其他路径。群聊共享历史可能含提示词注入，仅建议在隔离环境和可信私聊开启。部分工具与子代理内部动作可先执行后通知，只能事后计数、超预算中止；未单独上报的子调用不一定全部计入共享 `tool_max_calls`。
 
-`setup/status` 返回的 `environment.local_image_paths_supported` 表示宿主 Python 是否具备读取本地图片路径所需的文件操作能力。此值为真时仍需配置 `media_roots`。工具权限页按实例展示图片、MCP、搜索与读取的已加载配置。未加载、已停用或配置漂移时，面板将能力标为未知。预览切换不修改配置，实际调用还取决于模型和当轮宿主条件。
+`setup/status` 返回的 `environment.local_image_paths_supported` 表示宿主 Python 是否具备读取本地图片路径所需的文件操作能力。此值为真时仍需配置 `media_roots`。工具权限页按实例展示图片、MCP、搜索与读取的已加载配置（实验模式已加载开启时预览区标注「普通模式预览」）。未加载、已停用或配置漂移时，面板将能力标为未知。预览切换不修改配置，实际调用还取决于模型和当轮宿主条件。
 
-GET `setup/status` 的 `tool_policy` 与 POST `setup/tool-policy` 成功响应结构相同。`enable_tools` 和 `experimental_native_agent` 为加载值，`saved_experimental_native_agent` 为保存值。实验开关或普通策略待重载时，顶层 `reload_required=true`（总闸仍由宿主插件配置管理）。`tools` 列出普通策略，`policy` 为保存值，`effective` 为满足必要条件时的全局可用性，`choices` 由后端决定。
+GET `setup/status` 的 `tool_policy` 与 POST `setup/tool-policy` 成功响应结构相同，服务端每次从 `current_settings()` 实时计算（避免 `configure()` 更新后读到过期快照）。`enable_tools` 与 `experimental_native_agent` 为已加载值，`saved_enable_tools` 与 `saved_experimental_native_agent` 为已保存值；总闸、实验开关或普通策略任一项存在未重载差异时，顶层 `reload_required=true`。`tools` 列出普通策略，`policy` 为保存值，`effective` 为满足必要条件时的全局可用性，`choices` 由后端决定。
 
-POST 须带 `csrf`。单独提交布尔字段 `experimental_native_agent`，或提交普通策略中的一项或两项，即 `read_file: "deny"|"allow_once"` 和 `search_web: "deny"|"allow"`。实验开关已加载为真时仅可修改开关，普通控件锁定，实例预览仍可查看。只持久化本次提交的字段，写入失败回滚，保存后须重载插件。实例模式走 `provider-update`。
+POST 须带 `csrf`。单独提交布尔字段 `experimental_native_agent`，或提交普通策略中的一项或两项，即 `read_file: "deny"|"allow_once"` 和 `search_web: "deny"|"allow"`。后端在 `current_settings().experimental_native_agent` 为真时拒绝普通策略修改（`400 CONFIG`）；面板在已加载实验开关为真或正在切换该开关时锁定/置灰普通工具控件，关闭并重载后解锁。界面精简为独立卡片「完整 AGY Agent 模式」（仅显示「实验性功能」小字、开关与必要的保存/重载状态提示）和普通工具列表（仅展示分组、工具名与开关，无冗长解释段落；`search_web` 等后端 JSON 字段仍保留）。只持久化本次提交的字段，写入失败回滚，保存后须重载插件。实例模式走 `provider-update`。
 
 | 能力 | 运行边界 |
 | --- | --- |
 | 宿主 MCP | 受总闸与实例模式控制，快照来自宿主，审批与执行仍由宿主管理。[两层权限与 schema](architecture.md#mcp-的两层权限与两份-schema) |
 | 普通模式 `read_file` | 仅 Linux 官方 CLI `1.5.17` / `1.5.18` / `1.6.0`，版本探测与实际 ACP 握手均须通过，并使用 `strict`。活跃调用需匹配唯一 `allow_once` 及权限帧。仅当前私有工作区顶层、同属主、无组/其他写权限的普通单链接 `.txt`。合法 `StartLine` / `EndLine` / `ByteOffset` 为严格整数，参数在更新/权限帧之间须一致；拒绝 `file:///`、跨目录与软链接。插件核验元数据，CLI 读取。许可回包前计入次数预算。面板未确认时只提供 `deny`，启用请求返 `UNSUPPORTED`。CLI 落盘的 MCP 图片也按此策略拒绝读取。 |
 | 普通模式 `search_web` | 实验性。CLI 自动执行，关闭时（包括 `enable_tools=false` 或 `agy_tools_mode=chat` 的默认 agent 纯聊天路径）均依赖模型护栏与事后观测中止，发现时联网请求可能已发出。开启时每个新调用在通知后计入次数预算，超预算中止当前轮。策略行显示 `pre_execution_approval=false`、`enforcement="post_observation"`。预算无法保证实际联网次数。 |
-| 普通会话固定拒绝 | 终端、写/改文件、网页读取/执行、浏览器、CLI 调度、子代理及工作流等。保持未知调用拒绝；以 [BUILTIN_SPECS](../agy_provider/builtin_tools.py) 为准。 |
+| 普通模式默认拒绝项 | 终端、写/改文件、网页读取/执行、浏览器、CLI 调度、子代理及工作流等在普通模式下保持拒绝（仅实验性完整 AGY Agent 模式对核验通过的管理员会话放行）。保持未知调用拒绝；以 [BUILTIN_SPECS](../agy_provider/builtin_tools.py) 为准。 |
 
 普通模式下，`search_web` 的调用参数只支持普通网页搜索。必填的 `query` 须为非空白字符串，最多 4096 个字符，不能含控制字符或代理码点。可选的 `domain` 须为含点的合法主机名（如 `example.com`），不能带协议、端口或路径。`search_type` 可省略或取 `"web"`。其他字段和搜索类型会导致当前轮中止。同一次调用中重复上报的参数须一致。
 

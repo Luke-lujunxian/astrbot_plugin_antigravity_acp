@@ -102,17 +102,17 @@ AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。�
 
 ## 完整 AGY Agent 实验模式
 
-`experimental_native_agent` 默认关闭。普通模式只允许按策略启用受限 `read_file` 和 `search_web`，拒绝终端、写入和浏览器等工具。开启实验开关后，`host_turn.py` 先核对总闸、实例与请求工具模式、可选 UMO 范围，再由 `host_compat.current_admin_sender()` 从活跃原生 runner 核对消息事件、权限、Provider、会话和未取消的 signal。只向运行时传递发送者摘要，工具交接续轮亦须一致。无工具收尾和迟到回填不继承实验授权。具体门槛见[工具策略](api.md#工具策略)。
+`experimental_native_agent` 默认关闭，开启后是与普通策略互斥的独立运行模式。普通模式（`ToolBroker`）与上游 v0.16.1 一致，只允许按策略启用受限 `read_file` 和 `search_web`，终端、写入和浏览器等默认拒绝。开启实验开关后，`host_turn.py` 先核对 `enable_tools`、实例与请求的 `agy_tools_mode`（请求级只能收窄不能扩大）、`tool_choice != "none"` 及可选 `admin_builtin_sessions`（`valid_umo()` 校验三段非空、无空白/重复/`*`，空列表不限会话），再由 `host_compat.current_admin_sender()` 从活跃原生 runner 核对 `provider`、未取消的 `abort_signal`、`session_id == unified_msg_origin`、`event_kind == "message"`、`event.is_admin() is True`、`permissions.is_admin`（存在时）为 `True`、`_api_key_allow_admin_role` 不为 `False` 及非空发送者 ID。不信任 kwargs 传入的 `is_admin=True`，排除后台唤醒、直接调用 Provider 及缺少 `event_kind="message"` 的事件。只向运行时传递发送者摘要 `native_sender_hash`，工具交接续轮亦须一致。无工具收尾和迟到回填不继承实验授权。具体门槛见[工具策略](api.md#工具策略)。
 
-`Session.allow_builtins` 只表示普通内置策略。`native_agent_enabled` 记录加载开关，`native_sender_hash` 非空表示 `native_agent_active`。`decide_reuse()` 分别报告 `native_agent_setting_changed`、`native_agent_mode_changed` 和 `native_agent_sender_changed`，重建时更换目录、CLI 和 broker。各模式均使用默认 agent、工作区 `AGENTS.md` 和严格权限配置。
+`Session.allow_builtins` 只表示普通内置策略。`native_agent_enabled` 记录加载开关，`native_sender_hash` 非空表示 `native_agent_active`。`decide_reuse()` 分别报告 `native_agent_setting_changed`、`native_agent_mode_changed` 和 `native_agent_sender_changed`，重建时更换临时工作目录、CLI 和 broker（跨轮需保留的文件须明确指定持久目录）。各模式均使用默认 agent、工作区 `AGENTS.md` 和严格权限配置，不改用 custom `--agent`（避免 CLI ≥ 1.5.17 的 4 倍计费倍率）。
 
-[NativeAgentBroker](../agy_provider/native_agent.py) 将 `mcp_` 前缀、`call_mcp_tool` 和宿主快照中的裸 wire 名交给 `ToolBroker`。同名的已知 CLI 内置工具优先于裸名。宿主 MCP 仍须核对当前快照与参数并经宿主审批，快照收窄后移除的工具不能改走原生授权。其余有效工具名均进入原生账本，覆盖全部 CLI 原生工具，包括未来新增工具。每轮清空调用状态并保留有界的会话调用 ID 集合。
+[NativeAgentBroker](../agy_provider/native_agent.py) 将 `mcp_` 前缀、`call_mcp_tool` 和宿主快照中的裸 wire 名交给 `ToolBroker`。同名的已知 CLI 内置工具优先于裸名。宿主 MCP 仍须核对当前快照与参数并经宿主审批，快照收窄后移除的工具不能改走原生授权。其余有效工具名均进入原生账本，**不再受限于 `BUILTIN_SPECS` 的 29 个已登记工具名单**，覆盖全部 CLI 原生工具（包括未来未登记的新工具）。每轮清空 `native_calls`，跨轮保留有界的 `native_seen` 与 `native_denied_ids` 集合；任一集合达阈值触发 `tool_ledger_limit` 重建。
 
-仅 `BUILTIN_SPECS` 明确标记 `post_observation` 的工具（如 `search_web`）可免事前审批。其余原生工具（包括未登记工具）按 `pre_permission` 处理。CLI 1.6.5 首帧 `in_progress` 仅作占位，须转为 `pending`，核对活跃调用的 ID、名称和参数摘要后，才可自动选择唯一的 `allow_once`。拒绝后允许一次无输出的 `in_progress` 占位并以 `failed` 收敛，禁止转为成功。拒绝和终态均不可重新授权。
+仅 `BUILTIN_SPECS` 明确标记 `post_observation` 的工具（如 `search_web`）可免事前审批；其余原生工具（包括未登记工具）按 `pre_permission` 处理。已适配 AGY CLI 1.6.5 状态帧序列：首帧 `tool_call(in_progress)` 仅作占位（`awaiting_pending`），须转为 `tool_call_update(pending)` 且核对活跃调用的 ID、名称、无输出和全部参数摘要后，才可自动选择唯一的 `allow_once`（绝不选 `allow_always`）；授权后允许 `in_progress` → `completed`。拒绝/`cancelled` 后仅容忍一次无输出的 `in_progress` 占位（`denial_progress_seen`）并收敛至 `failed`，`completed` 或带输出更新均抛 `BuiltinDenied`。`native_denied_ids` 跨轮保留且不可翻案，即使权限请求早于首次观察到达，补发通知也不能重新获批。
 
-首次观察原生工具即预留共享预算并标记潜在副作用，阻止失败后重试或 fallback。事前审批类在授权时计为使用，事后观测类在首次通知时计为使用。参数矛盾、跨轮重放或超预算均中止。
+`may_auto_execute()` 在清算前序文本与用量之前即标记潜在副作用；首次观察原生工具即预留共享 `tool_max_calls` 预算，事前审批类在授权时计为使用，事后观测类在首次通知时计为使用。一旦 `replay_blocked` 置位，[turn_runner.py](../agy_provider/turn_runner.py) 在异常时强制 `no_retry = no_fallback = True`。参数矛盾、跨轮重放或超预算均中止。
 
-原生工具持有 CLI 的系统权限，工作目录不能限制其他路径。群聊共享历史可能含提示词注入，建议在隔离环境使用可信私聊。部分工具和子代理动作可能先执行再通知，只能事后计数并中止超预算轮次。没有独立通知的子代理调用可能不计入 `tool_max_calls`。
+原生工具持有 CLI 进程的系统权限，工作目录不能限制访问其他路径。群聊共享历史可能含提示词注入，建议仅在隔离环境与可信私聊启用。部分工具和子代理动作可能先执行再通知，只能事后计数并中止超预算轮次。没有独立通知的子代理调用不一定全部计入 `tool_max_calls`。
 
 ## MCP 的两层权限与两份 schema
 
@@ -163,7 +163,7 @@ CLI 发现时，版本与帮助各自的 stdout/stderr 读取上限为每流 64 
 
 ### 设置页前端模块
 
-[views/setup/](../views/setup/) 直接分发原生 HTML/CSS/JS，无需构建工具。[index.html](../views/setup/index.html) 以 `type="module"` 加载 [app.js](../views/setup/app.js)，由 `mountSetupPage()` 装配模块、协调切页、轮询与页面生命周期。[modules/](../views/setup/modules/) 中的 `state.js`、`dom.js`、`custom-select.js`、`theme.js`、`api.js`、`clipboard.js` 和 `formatters.js` 提供共享状态、DOM、自绘下拉控件、主题、bridge 请求、复制和格式化。功能模块为 `risk-notice.js`、`providers.js`、`tool-preview.js`、`tool-policy.js`、`environment.js`、`quota.js`、`monitor.js`、`sessions.js`、`turn-history.js`、`daily-usage.js` 和 `diagnostics.js`。`tool-preview.js` 根据已加载的实例配置展示能力，切换实例不会提交更改。`tool-policy.js` 负责全局策略草稿和保存。语法与交互检查见[定向回归](testing.md#定向回归)。
+[views/setup/](../views/setup/) 直接分发原生 HTML/CSS/JS，无需构建工具。[index.html](../views/setup/index.html) 以 `type="module"` 加载 [app.js](../views/setup/app.js)，由 `mountSetupPage()` 装配模块、协调切页、轮询与页面生命周期。[modules/](../views/setup/modules/) 中的 `state.js`、`dom.js`、`custom-select.js`、`theme.js`、`api.js`、`clipboard.js` 和 `formatters.js` 提供共享状态、DOM、自绘下拉控件、主题、bridge 请求、复制和格式化。功能模块为 `risk-notice.js`、`providers.js`、`tool-preview.js`、`tool-policy.js`、`environment.js`、`quota.js`、`monitor.js`、`sessions.js`、`turn-history.js`、`daily-usage.js` 和 `diagnostics.js`。`tool-preview.js` 根据已加载的实例配置展示能力（实验模式已加载开启时标注「普通模式预览」），切换实例不会提交更改。`tool-policy.js` 维护精简的独立实验模式卡片（「完整 AGY Agent 模式」+「实验性功能」+ 开关）与普通策略草稿：配合 `onboarding.py::policy()` 实时读取 `current_settings()` 返回的 `enable_tools` / `saved_enable_tools` / `experimental_native_agent` / `saved_experimental_native_agent` 展示待重载提示，并在实验开关已加载开启或正在编辑时锁定普通工具控件；普通工具列表仅展示分组、工具名与开关（无冗长说明段落）。语法与交互检查见[定向回归](testing.md#定向回归)。
 
 设置页通过 `AstrBotPluginView` 调用相对接口，不访问父页面 DOM 或 Dashboard token，本地存储仅用于非敏感界面偏好（主题、语言及支持新版官方额度查询时的自动刷新开关与间隔）。默认页为运行监控，其余为模型管理、环境与认证、工具权限。受限 iframe 的复制降级见[排障](troubleshooting.md#工具图片与监控)。
 
