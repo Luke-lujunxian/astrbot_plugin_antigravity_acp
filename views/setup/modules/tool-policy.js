@@ -1,6 +1,6 @@
 import {getLanguage, t} from "./i18n.js";
 import {formatPanelError, isAuthDeniedError, parseBridgeError} from "./api.js";
-import {activeLogin, toolCapabilityLabels, toolPolicyChoiceLabels, toolSourceSections} from "./formatters.js";
+import {activeLogin, toolCapabilityLabels, toolPolicyChoiceLabels, toolSourceTitles} from "./formatters.js";
 import {mountToolPreview} from "./tool-preview.js";
 
 const toolNames = {
@@ -66,6 +66,9 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
         renderToolPolicy();
       }
       return;
+    }
+    if (toolPolicyFeedback.kind === "ok" && toolPolicyServer?.reload_required && !policyData.reload_required) {
+      toolPolicyFeedback = {message: "", kind: ""};
     }
     toolPolicyServer = policyData;
     if (!toolPolicyDirty || nativeDraft !== null) {
@@ -148,14 +151,14 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
     );
 
     if (masterKnown && !masterEnabled) {
-      masterAlert.textContent = t("全局工具总闸当前已关闭，以下工具策略均不生效。如需启用，请在 AstrBot 插件配置中开启工具总闸并重载插件。");
+      masterAlert.textContent = t("工具总闸已关闭");
       masterAlert.hidden = false;
     } else {
       masterAlert.hidden = true;
     }
 
     if (policy.reload_required && (!known || saved === loaded || policy.tools.some(row => row.reload_required))) {
-      reloadAlert.textContent = t("已保存新的内置工具策略，请重载插件使其生效。");
+      reloadAlert.textContent = t("已保存，重载插件后生效");
       reloadAlert.hidden = false;
     } else {
       reloadAlert.hidden = true;
@@ -191,11 +194,10 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
     for (const src of orderedSources) {
       const items = grouped.get(src);
       if (!items?.length) continue;
-      const secInfo = toolSourceSections[src] || {title: t("其他工具（{0}）", [src]), desc: ""};
+      const title = Object.hasOwn(toolSourceTitles, src) ? t(toolSourceTitles[src]) : t("其他工具（{0}）", [src]);
       const groupEl = el("div", "tool-group");
       const gHead = el("div", "tool-group-head");
-      gHead.append(el("h3", "", t(secInfo.title)));
-      if (secInfo.desc) gHead.append(el("p", "small", secInfo.desc));
+      gHead.append(el("h3", "", title));
       groupEl.append(gHead);
 
       const primaryRows = [];
@@ -219,7 +221,7 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
         titleRow.append(el("strong", "", name));
         if (tool.id) titleRow.append(el("code", "", tool.id));
 
-        // 待重载时优先显示切换方向。其余限制由能力标签和具体说明表达。
+        // 待重载时优先显示切换方向。其余限制由能力标签表达。
         if (tool.capability && tool.capability !== "supported"
           && !(tool.capability === "experimental" && rowReloadRequired && masterEnabled)) {
           const capInfo = toolCapabilityLabels[tool.capability] || {text: t("能力未知"), state: "warn"};
@@ -308,22 +310,6 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
 
         top.append(info, controlWrap);
         row.append(top);
-
-        // 精简提示：仅在存在事后拦截或可执行高风险范围时保留一行诚实说明
-        const isPostObservation = tool.pre_execution_approval === false || tool.enforcement === "post_observation";
-        const limitationText = typeof tool.limitation === "string" ? tool.limitation.trim() : "";
-        if (isPostObservation && tool.risk === "network") {
-          const noteText = currentVal === "allow"
-            ? t("CLI 可自动联网搜索，计入工具调用次数。插件只能事后拦截，超限时尽量中止，已发出的请求无法撤回。")
-            : t("CLI 可能自动联网搜索。关闭时只能事后拦截，发现时请求可能已经发出。开启后计入工具调用次数。");
-          row.append(el("div", "tool-risk-note", noteText));
-        } else if (limitationText) {
-          row.append(el("div", "tool-risk-note", limitationText));
-        } else if (isPostObservation) {
-          row.append(el("div", "tool-risk-note", t("事后拦截：发现时操作可能已执行，无法在执行前拦住。")));
-        } else if (tool.risk === "high" && (editable || currentVal === "allow_once")) {
-          row.append(el("div", "tool-risk-note", t("仅限隔离工作区顶层 .txt，支持按行读取与无 MCP 独立启用，与 MCP 共用调用次数上限。")));
-        }
 
         if (isLockedDeny && tool.capability === "unsupported") {
           lockedUnsupportedRows.push(row);

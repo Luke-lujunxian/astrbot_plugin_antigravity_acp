@@ -24,7 +24,7 @@ from .config import VALID_THOUGHT_LEVELS
 from .quota import QuotaService
 from .turn_history import HISTORY_ID, valid_history_id
 from .errors import AUTH_HINT, PERMISSION_HINTS, AgyError
-from .host_registry import DEFAULT_CONFIG, PROVIDER_TYPE, active_instances
+from .host_registry import DEFAULT_CONFIG, PROVIDER_TYPE, active_instances, current_settings
 from .web_errors import WEB_HEADERS, session_web_error, web_error
 from .session_admin import rebuild_session
 from .session_resume import (
@@ -495,6 +495,7 @@ class Onboarding:
 
     def providers(self):
         _, PROVIDER_TYPE = _provider_defaults()
+        settings = current_settings()
 
         manager = self.context.provider_manager
         route = routing_snapshot(manager)
@@ -518,7 +519,7 @@ class Onboarding:
                     inspect_acp_provider(
                         manager,
                         config,
-                        self.settings,
+                        settings,
                         route=route,
                         source_ids=source_ids,
                     )
@@ -558,16 +559,23 @@ class Onboarding:
             raise cli_changed()
 
     def policy(self):
+        # configure() 替换共享配置，宿主表单保存则可能先于重载。
+        settings = current_settings()
         config = self.config or {}
         policy = tool_policy(
-            self.settings, config.get("builtin_read_file", self.settings.builtin_read_file),
-            self._read_supported(), config.get("builtin_search_web", self.settings.builtin_search_web),
+            settings, config.get("builtin_read_file", settings.builtin_read_file),
+            self._read_supported(), config.get("builtin_search_web", settings.builtin_search_web),
         )
-
-        loaded = self.settings.experimental_native_agent
-        saved = config.get("experimental_native_agent", loaded)
-        policy.update(experimental_native_agent=loaded, saved_experimental_native_agent=saved)
-        policy["reload_required"] |= saved is not loaded
+        saved_tools = config.get("enable_tools", settings.enable_tools)
+        saved_native = config.get("experimental_native_agent", settings.experimental_native_agent)
+        policy.update(
+            saved_enable_tools=saved_tools,
+            experimental_native_agent=settings.experimental_native_agent,
+            saved_experimental_native_agent=saved_native,
+        )
+        policy["reload_required"] |= (
+            saved_tools != settings.enable_tools or saved_native != settings.experimental_native_agent
+        )
         return policy
 
     def save_policy(self, data):
@@ -577,7 +585,7 @@ class Onboarding:
             if data.keys() != {"csrf", native} or type(data[native]) is not bool:
                 raise AgyError("CONFIG", "请单独保存完整 Agent 模式开关。")
             updates = {native: data[native]}
-        elif (self.settings.experimental_native_agent or "csrf" not in data
+        elif (current_settings().experimental_native_agent or "csrf" not in data
                 or not changes or changes - {"read_file", "search_web"}
                 or ("read_file" in changes and data["read_file"] not in ("deny", "allow_once"))
                 or ("search_web" in changes and data["search_web"] not in ("deny", "allow"))):
@@ -631,10 +639,11 @@ class Onboarding:
 
     def snapshot(self, owner=""):
         self._invalidate_changed_cli()
+        policy = self.policy()
         return {
             "risk_notice": {"version": RISK_NOTICE_VERSION, "acknowledged": self.risk_acknowledged,
                             "terms_url": RISK_TERMS_URL},
-            "tool_policy": self.policy(),
+            "tool_policy": policy,
             "cli_revision": self.cli_revision,
             "command_scope_warning": self.command_scope_warning(),
             "csrf": self.csrf, "busy": self.busy, "operation": self.operation,
@@ -648,7 +657,7 @@ class Onboarding:
             "action_error": self.action_error,
             "action_hint": HINTS.get(self.action_error, "操作未完成，请重新检测或查看模型配置。") if self.action_error else "",
             "global_effort": self.settings.thought_level,
-            "global_enable_tools": self.settings.enable_tools,
+            "global_enable_tools": policy["enable_tools"],
             "global_enable_images": self.settings.enable_images,
         }
 

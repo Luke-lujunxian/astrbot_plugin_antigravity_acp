@@ -128,9 +128,9 @@ export const toolCapabilityLabels = {
   unsupported: {text: "暂不支持", state: ""},
 };
 
-export const toolSourceSections = {
-  mcp: {title: "AstrBot MCP 工具", desc: ""},
-  builtin: {title: "AGY CLI 内置工具", desc: ""},
+export const toolSourceTitles = {
+  mcp: "AstrBot MCP 工具",
+  builtin: "AGY CLI 内置工具",
 };
 
 // 契约注册的聊天管理员指令清单

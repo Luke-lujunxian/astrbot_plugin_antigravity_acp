@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 from tests import astrbot_stub  # noqa: F401 -- install the offline host logger
 
-from agy_provider import onboarding as onboarding_module
+from agy_provider import host_registry, onboarding as onboarding_module
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
 from agy_provider.onboarding import Onboarding, ensure_provider_source
@@ -239,11 +239,14 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.context.register_web_api = lambda *args: (
             self.context.registered_web_apis.append(args)
         )
+        self.addCleanup(host_registry.configure, host_registry.current_settings())
+        settings = Settings()
+        host_registry.configure(settings)
         with patch(
             "agy_provider.onboarding.plugin_data_root",
             return_value=Path(self.temp.name),
         ):
-            self.service = Onboarding(self.context, Settings())
+            self.service = Onboarding(self.context, settings)
         self.service.report = {
             "status": "passed",
             "models": [{"id": "gemini-test", "name": "Gemini Test"}],
@@ -433,6 +436,49 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private", str(response))
         self.assertEqual(self.service.config["builtin_read_file"], "allow_once")
 
+    async def test_tool_policy_tracks_saved_and_reloaded_settings_on_existing_service(self):
+        from tests.test_main_init import FakePluginConfig
+
+        config = self.service.config = FakePluginConfig({"enable_tools": False, "experimental_native_agent": False})
+        self.assertFalse(self.service.policy()["reload_required"])
+        config["enable_tools"] = True
+        pending = self.service.policy()
+        self.assertFalse(pending["enable_tools"])
+        self.assertTrue(pending["saved_enable_tools"])
+        self.assertTrue(pending["reload_required"])
+
+        config["builtin_search_web"] = "allow"
+        host_registry.configure(Settings.from_dict(config))
+        self.manager.providers_config.append({
+            "id": "tools", "type": "agy_acp", "enable": True, "modalities": ["text", "tool_use"],
+        })
+        status = (await self.call("status"))["data"]
+        policy = status["tool_policy"]
+        self.assertTrue(status["global_enable_tools"])
+        self.assertTrue(status["providers"][0]["effective_tools"])
+        self.assertFalse(status["providers"][0]["config_drifted"])
+        self.assertTrue(policy["enable_tools"])
+        self.assertFalse(policy["reload_required"])
+        self.assertTrue(next(row for row in policy["tools"] if row["id"] == "search_web")["effective"])
+
+        config["experimental_native_agent"] = True
+        pending = self.service.policy()
+        self.assertFalse(pending["experimental_native_agent"])
+        self.assertTrue(pending["saved_experimental_native_agent"])
+        self.assertTrue(pending["reload_required"])
+        host_registry.configure(Settings.from_dict(config))
+        self.assertTrue(self.service.policy()["experimental_native_agent"])
+        self.assertFalse(self.service.policy()["reload_required"])
+        ordinary = {"csrf": self.service.csrf, "search_web": "deny"}
+        self.assert_web_error(await self.call("tool-policy", ordinary), 400, "CONFIG")
+
+        config.update(enable_tools=False, experimental_native_agent=False)
+        self.assert_web_error(await self.call("tool-policy", ordinary), 400, "CONFIG")
+        host_registry.configure(Settings.from_dict(config))
+        self.assertFalse(self.service.policy()["enable_tools"])
+        self.assertFalse(self.service.policy()["reload_required"])
+        self.assertEqual((await self.call("tool-policy", ordinary))["status_code"], 200)
+
     async def test_native_mode_saved_separately_and_loaded_policy_locked(self):
         from tests.test_main_init import FakePluginConfig
 
@@ -448,7 +494,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         policy = (await self.call("tool-policy", data))["data"]
         self.assertNotIn("GroupMessage", str(policy))
         self.assertEqual((policy[key], policy[saved], policy["reload_required"]), (False, True, True))
-        self.service.settings = Settings.from_dict(self.service.config)
+        host_registry.configure(Settings.from_dict(self.service.config))
         policy = (await self.call("status"))["data"]["tool_policy"]
         self.assertEqual((policy[key], policy[saved], policy["reload_required"]), (True, True, False))
         self.assert_web_error(await self.call("tool-policy", {"csrf": self.service.csrf, "search_web": "allow"}),
@@ -467,7 +513,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
             return next(tool for tool in policy["tools"] if tool["id"] == "search_web")
 
         self.service.config = FakePluginConfig({})
-        self.service.settings = Settings.from_dict({"enable_tools": True})
+        host_registry.configure(Settings(enable_tools=True))
         initial = (await self.call("status"))["data"]["tool_policy"]
         self.assertFalse(initial["reload_required"])
         row = search(initial)
@@ -489,7 +535,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["reload_required"])
         self.assertTrue(search(result)["reload_required"])
         self.assertEqual((search(result)["policy"], search(result)["effective"]), ("allow", False))
-        self.service.settings = Settings.from_dict({**self.service.config, "enable_tools": True})
+        host_registry.configure(Settings.from_dict({**self.service.config, "enable_tools": True}))
         self.assertFalse(self.service.policy()["reload_required"])
         self.assertFalse(search(self.service.policy())["reload_required"])
         self.assertTrue(search(self.service.policy())["effective"])
@@ -1058,6 +1104,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_provider_update_preserves_id_recomputes_modalities_and_repair_fixes_drift(self):
         self.service.settings = Settings(enable_tools=True, enable_images=True, thought_level="medium")
+        host_registry.configure(self.service.settings)
         self.service.efforts_by_model["gemini-test"] = ["low", "medium", "high"]
         self.service._acknowledge_risk()
         resp = await self.call(

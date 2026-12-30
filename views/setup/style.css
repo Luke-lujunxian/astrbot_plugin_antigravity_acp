@@ -2079,14 +2079,6 @@ h2 {
   font-weight: 500;
 }
 
-.tool-risk-note {
-  padding-inline-start: 10px;
-  border-inline-start: 2px solid var(--paused);
-  color: var(--muted);
-  font-size: 12.5px;
-  overflow-wrap: anywhere;
-}
-
 .tool-policy-actions {
   display: flex;
   justify-content: flex-end;

@@ -1079,7 +1079,7 @@ test("instance preview respects chat mode, keeps drafts separate and follows pol
   assert.equal(mode(), "Use global tool switch");
   assert.deepEqual(preview(ui), ["Enabled", "Depends on AstrBot", "Allow (reload pending)", "Unverified"]);
   assert.equal(switchNode().getAttribute("aria-label"), "Web search switch");
-  assert.match(collectNodes(ui.get("tool-policy-list")).map(n => n.textContent).join(" "), /may already have been sent/);
+  assert.doesNotMatch(texts(ui.get("tool-policy-list")).join(" "), /may already have been sent/);
   ui.api.render({...data, providers: [data.providers[1]]});
   assert.equal(picker.value, "chat-model");
   assert.deepEqual(preview(ui), ["Enabled", "Off", "Off", "Off"]);
@@ -1160,10 +1160,10 @@ test("tool policy renders dynamic backend tools, hides switches for unverified/u
   assert.ok(collectNodes(futureRow).some(n => n.textContent === "未验证"));
   assert.ok(collectNodes(searchRow).some(n => n.textContent === "暂不支持"));
 
-  // read_file 有可切换的 拒绝 / 单次允许 按钮及高风险提示
+  // read_file 仅显示标题和拒绝 / 单次允许按钮
   const readBtns = collectNodes(readRow).filter(n => n.tag === "button");
   assert.deepEqual(readBtns.map(b => b.textContent), ["拒绝", "单次允许"]);
-  assert.ok(collectNodes(readRow).some(n => n.className === "tool-risk-note"));
+  assert.deepEqual(readRow.children.map(n => n.className), ["tool-row-top"]);
 
   // 切换为单次允许，标记未保存且后台轮询不会覆盖草稿
   readBtns[1].click();
@@ -1211,6 +1211,7 @@ test("tool policy renders dynamic backend tools, hides switches for unverified/u
   ui.api.render({...data, tool_policy: {...savedPolicy, enable_tools: false}});
   assert.equal(ui.get("tool-policy-master-badge").textContent, "总闸已关闭");
   assert.equal(ui.get("tool-policy-master-alert").hidden, false);
+  assert.equal(ui.get("tool-policy-master-alert").textContent, "工具总闸已关闭");
   const allTexts = collectNodes(ui.get("tool-policy-list")).map(n => n.textContent).filter(Boolean);
   assert.ok(allTexts.includes("未生效（总闸关闭）"));
 });
@@ -1229,9 +1230,10 @@ test("tool policy page stays concise without redundant per-row descriptions or d
   const ui = await boot(data);
   ui.get("tab-btn-tools").onclick();
 
-  assert.doesNotMatch(html, /单个模型是否启用工具在/);
+  assert.doesNotMatch(html, /单个模型是否启用工具在|tool-preview-hint|native-agent-risk|tool-policy-intro/);
   const listNodes = collectNodes(ui.get("tool-policy-list"));
-  assert.equal(listNodes.some(n => n.tag === "p"), false);
+  assert.deepEqual(listNodes.filter(n => n.tag === "h3").map(n => n.textContent), ["AstrBot MCP 工具", "AGY CLI 内置工具"]);
+  assert.equal(listNodes.some(n => n.tag === "p" || n.className === "tool-risk-note"), false);
   const allTexts = listNodes.map(n => n.textContent).filter(Boolean);
   assert.ok(allTexts.includes("宿主管控"));
   assert.ok(allTexts.includes("已拒绝"));
@@ -1608,7 +1610,7 @@ test("admin command help modal opens on demand, lists all 9 contract commands, a
   assert.equal(ui.get("modal-commands").hidden, true);
 });
 
-test("experimental search_web renders independent off-by-default switch, honest post-observation copy, and saves only changed keys", async () => {
+test("experimental search_web renders only an independent off-by-default switch with labels and saves only changed keys", async () => {
   const searchTool = {
     id: "search_web",
     source: "builtin",
@@ -1665,30 +1667,17 @@ test("experimental search_web renders independent off-by-default switch, honest 
   assert.ok(sw);
   assert.equal(sw.getAttribute("aria-checked"), "false");
 
-  // 诚实文案：必须说明事后拦截、请求可能已发出、不能保证百分百拦住、计入工具调用次数，且不得包含虚假承诺或技术术语
-  const noteOff = searchNodes.find(n => n.className === "tool-risk-note")?.textContent || "";
-  assert.match(noteOff, /事后拦截/);
-  assert.match(noteOff, /请求可能已经发出/);
-  assert.match(noteOff, /关闭时只能事后拦截/);
-  assert.match(noteOff, /工具调用次数/);
-  for (const forbidden of ["已阻止", "执行前拒绝", "绝对安全", "post_observation", "tool_max_calls"]) {
-    assert.equal(noteOff.includes(forbidden), false, `Search OFF copy must not contain "${forbidden}"`);
-  }
+  assert.deepEqual(searchRow.children.map(n => n.className), ["tool-row-top"]);
+  assert.ok(!searchTexts.includes(searchTool.limitation));
 
-  // 开启开关 → 文案切换仍诚实、不承诺硬上限；保存只提交 search_web
+  // 开启后仍只显示标题行和开关，保存只提交 search_web
   sw.click();
   assert.equal(ui.get("tool-policy-dirty-badge").hidden, false);
   const searchRowOn = findRow("search_web");
   const swOn = collectNodes(searchRowOn).find(n => n.tag === "button" && n.getAttribute("role") === "switch");
   assert.equal(swOn.getAttribute("aria-checked"), "true");
-  const noteOn = collectNodes(searchRowOn).find(n => n.className === "tool-risk-note")?.textContent || "";
-  assert.match(noteOn, /事后拦截/);
-  assert.match(noteOn, /工具调用次数/);
-  assert.match(noteOn, /尽量中止/);
-  assert.match(noteOn, /无法撤回/);
-  for (const forbidden of ["已阻止", "执行前拒绝", "绝对安全", "post_observation", "tool_max_calls"]) {
-    assert.equal(noteOn.includes(forbidden), false, `Search ON copy must not contain "${forbidden}"`);
-  }
+  assert.deepEqual(searchRowOn.children.map(n => n.className), ["tool-row-top"]);
+  assert.ok(!texts(searchRowOn).includes(searchTool.limitation));
 
   const savedPolicy = {
     enable_tools: true,
@@ -4537,7 +4526,7 @@ test("自绘下拉控件覆盖全部 8 个原生 select，保留数据源同步�
   modelTrigger.click();
   assert.equal(modelListbox.parentElement, null);
   assert.equal(modelTrigger.getAttribute("aria-controls"), null);
-  assert.equal(ui.api.selects.getTrigger("tool-preview-instance").getAttribute("aria-describedby"), "tool-preview-mode tool-preview-hint");
+  assert.equal(ui.api.selects.getTrigger("tool-preview-instance").getAttribute("aria-describedby"), "tool-preview-mode");
   assert.match(ui.api.selects.getTrigger("language-select").className, /custom-select-trigger-ghost/);
   assert.equal(ui.api.selects.getTrigger("language-select").children.find(n => n.id === "language-select-value").textContent, "中文");
   assert.equal(ui.api.selects.getTrigger("model").children.find(n => n.id === "model-value").textContent, "Gemini Test");
@@ -4917,6 +4906,42 @@ test("typeahead is scoped to focused select and reset on all close paths", async
   ui.api.dispose();
 });
 
+test("setup/status 轮询同步总闸、实验模式与普通策略，保留未保存的编辑", async () => {
+  const data = (enabled, native, read = "deny") => ({...base(), global_enable_tools: enabled, tool_policy: {
+    ...policyWith(read), enable_tools: enabled, experimental_native_agent: native, saved_experimental_native_agent: native,
+  }});
+  const ui = await boot(data(false, false));
+  ui.get("tab-btn-tools").onclick();
+  const poll = async latest => {
+    ui.bridge.apiGet = async endpoint => {
+      assert.equal(endpoint, "setup/status");
+      return latest;
+    };
+    await ui.api.poll();
+  };
+  const badge = ui.get("tool-policy-master-badge");
+  const sw = ui.get("native-agent-switch");
+  assert.equal(badge.textContent, "总闸已关闭");
+  await poll(data(true, true));
+  assert.equal(badge.textContent, "总闸已开启");
+  assert.equal(ui.get("tool-policy-master-alert").hidden, true);
+  assert.equal(sw.getAttribute("aria-checked"), "true");
+  assert.ok(policyButtons(ui).every(button => button.disabled));
+
+  await poll(data(true, false, "allow_once"));
+  assert.equal(sw.getAttribute("aria-checked"), "false");
+  assert.equal(policyButtons(ui)[1].getAttribute("aria-pressed"), "true");
+  assert.equal(ui.get("tool-policy-dirty-badge").hidden, true);
+  policyButtons(ui)[0].click();
+  await poll(data(false, false, "allow_once"));
+  assert.equal(badge.textContent, "总闸已关闭");
+  assert.equal(policyButtons(ui)[0].getAttribute("aria-pressed"), "true");
+  assert.equal(ui.get("tool-policy-dirty-badge").hidden, false);
+  ui.get("tool-policy-reset").click();
+  assert.equal(policyButtons(ui)[1].getAttribute("aria-pressed"), "true");
+  assert.equal(ui.requests.length, 0);
+});
+
 test("完整 Agent 独立保存，按加载值锁定普通策略并提示双向重载", async () => {
   const data = (loaded, saved = loaded) => ({...base(), tool_policy: {
     ...policyWith("deny"), experimental_native_agent: loaded, saved_experimental_native_agent: saved,
@@ -4926,7 +4951,7 @@ test("完整 Agent 独立保存，按加载值锁定普通策略并提示双向�
   ui.get("tab-btn-tools").onclick();
   const sw = ui.get("native-agent-switch"), status = ui.get("native-agent-status");
   assert.equal(sw.getAttribute("aria-checked"), "false");
-  assert.equal(sw.getAttribute("aria-describedby"), "native-agent-risk native-agent-status");
+  assert.equal(sw.getAttribute("aria-describedby"), "native-agent-status");
   assert.equal(status.hidden, true);
   assert.equal(status.textContent, "");
   sw.click();
@@ -4951,6 +4976,7 @@ test("完整 Agent 独立保存，按加载值锁定普通策略并提示双向�
   ui.api.render(data(true));
   assert.equal(status.hidden, false);
   assert.equal(status.textContent, "实验会话使用完整权限");
+  assert.equal(ui.get("tool-policy-feedback").hidden, true);
   assert.ok(policyButtons(ui).every(button => button.disabled));
   assert.ok(ui.get("tool-policy-save").disabled && ui.get("tool-policy-reset").disabled);
   await ui.api.saveToolPolicy();
@@ -4990,6 +5016,7 @@ test("完整 Agent 未知和总闸关闭时不误报生效，英文可读", asyn
   ui.api.render({...base(), tool_policy: policy});
   assert.equal(status.hidden, false);
   assert.equal(status.textContent, "Experimental mode on, but tools are off");
+  assert.equal(ui.get("tool-policy-master-alert").textContent, "Global tool switch is off");
   ui.api.render({...base(), tool_policy: {...policy, saved_experimental_native_agent: false}});
   assert.equal(status.textContent, "Saved. Reload plugin to apply");
   ui.api.render({...base(), tool_policy: {...policy, enable_tools: true}});
@@ -4998,9 +5025,12 @@ test("完整 Agent 未知和总闸关闭时不误报生效，英文可读", asyn
   ui.api.render({...base(), tool_policy: {...policy, enable_tools: true, experimental_native_agent: false}});
   policyButtons(ui)[1].click();
   assert.equal(status.textContent, "Save or reset ordinary rules first");
-  assert.equal(en.ui134, "Verified admins only. Requires tools and reload.");
-  assert.equal(en.ui135, "Auto-approves native tools like shell and file writes. Use only in trusted private chats.");
-  for (const key of ["ui59", "ui134", "ui135"]) {
+  assert.deepEqual([zh.ui133, zh.ui134], ["完整 AGY Agent 模式", "实验性功能"]);
+  assert.deepEqual([en.ui133, en.ui134], ["Full AGY Agent Mode", "Experimental"]);
+  for (const key of ["ui59", "ui120", "ui135"]) {
+    assert.ok(!(key in zh) && !(key in en));
+  }
+  for (const key of ["ui133", "ui134"]) {
     assert.ok(html.includes(`data-i18n="${key}">${zh[key]}<`));
   }
 });
