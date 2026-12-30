@@ -44,7 +44,7 @@ CI 独立运行 `python -m tests.host_runner_contract`，将 `AGY_HOST_RUNNER_SO
 
 路由契约测试读取 `AGY_HOST_MANAGER_SOURCE` 指定的 4.29.4 原版 `manager.py`。检查 4.30.0-beta.2 或 4.30.0 正式版时，将 `AGY_HOST_430_RUNNER_SOURCE` 和 `AGY_HOST_430_MANAGER_SOURCE` 分别指向同一版本的 runner 和 manager，再运行 `python -m unittest tests.test_host_replay tests.test_routing -v`。依赖这些源码的用例在缺少源码时可跳过。CLI 与模型由离线夹具模拟。
 
-CI 另行检出 [AstrBot 4.30.0 正式版](https://github.com/AstrBotDevs/AstrBot/tree/b6dfe22bc16042b224f9ca7ea953f822ac949340) 的 runner、manager 和三份模板源码。运行 `python -m tests.host_runner_contract --astrbot-430 <AstrBot 源码根目录>` 可在本地执行同样的七项强制检查。管理员私聊用例加载真实的 fallback、非流式 Provider 调用和任务调度方法，核对作用域、原生工具参数补全、会话切换与 MCP 快照。事件、CLI 与工具执行均由离线夹具提供。文件缺失、SHA-256 不匹配、遗漏或跳过用例均会失败。
+CI 另行检出 [AstrBot 4.30.0 正式版](https://github.com/AstrBotDevs/AstrBot/tree/b6dfe22bc16042b224f9ca7ea953f822ac949340) 的 runner、manager 和三份模板源码。运行 `python -m tests.host_runner_contract --astrbot-430 <AstrBot 源码根目录>` 可在本地执行同样的七项强制检查。管理员私聊用例加载真实的 fallback、非流式 Provider 调用和任务调度方法，核对作用域、原生工具审计告警（`expected_pending`、`execution_before_grant`）、会话切换与 MCP 快照。事件、CLI 与工具执行均由离线夹具提供。文件缺失、SHA-256 不匹配、遗漏或跳过用例均会失败。
 
 4.30.0 正式版另有 `python -m unittest tests.test_astrbot_430_contract -v`，覆盖图片结果索引、压缩 Provider 的无工具边界与会话身份。将 `AGY_HOST_430_RELEASE_RUNNER_SOURCE` 指向官方 `b6dfe22` checkout 下的 `astrbot/core/agent/runners/tool_loop_agent_runner.py`，runner 签名和真实模板检查会从同一源码树取材。未设置时该源码用例跳过。[正式版契约测试](../tests/test_astrbot_430_contract.py)
 
@@ -213,9 +213,14 @@ git diff --check
 
 ### PR #135 完整 AGY Agent 实验模式验证（未合并）
 
-- **离线回归**：Linux Python 3.13 下 Python 全量 **835 项**（811 通过、24 跳过、0 失败）；前端 `node --test tests/setup.test.mjs` **119/119** 通过。
-- **真实环境容器验证**：Linux（AstrBot `4.30.4` / Python `3.12.13` / 官方 AGY CLI `1.6.5`）实测通过默认关闭拦截、非 `admin_builtin_sessions` 收窄会话拦截、终端真实执行与文件落盘、`tool_max_calls` 预算拦截、拒绝/`cancelled` 状态帧序列收敛与跨重启恢复隔离。
-- **状态与边界**：PR #135 当前暂未合并；实验模式仅限隔离环境及可信私聊，原生 Windows/macOS 及多步子代理预算细节仍待更多反馈。
+- **离线回归（`2afc3f0` 历史基线）**：Linux Python 3.13 下 Python 全量 **835 项**（811 通过、24 跳过、0 失败）；前端 `node --test tests/setup.test.mjs` **119/119** 通过。
+- **第一轮修复提交（`ff2fe24`、`d422c2d`）**：补充超预算收尾回归、准入 `reason=` 与脱敏拒绝日志回归、`active is True` 作用域失效检查，以及 AstrBot 4.30.0 固定源码契约新增的两项管理员私聊用例（共七项强制检查）。注：`d422c2d` 时的严格预告参数补全断言已由下方第二轮放宽容错与审计改动替换。
+- **第二轮工作树回归（基于 `d422c2d` 未提交改动，主代理实跑记录）**：
+  - 全量 `python3 -m unittest discover -s tests -p 'test_*.py'`：共 **851 项、24 跳过**；全量并发执行时 `test_session_resume` 中一个 5 秒超时用例出现 1 次环境超时（flake）。
+  - 单独复跑 `python3 -m unittest tests.test_session_resume`：**68 项全部通过**。
+  - 原生工具相关定向套件（`test_admin_builtins`、`test_tools_mode`、`test_host_replay`）：**0 失败**。
+- **真实环境容器验证**：Linux（AstrBot `4.30.4` / Python `3.12.13` / 官方 AGY CLI `1.6.5`）实测通过默认关闭拦截、非 `admin_builtin_sessions` 收窄会话拦截、终端真实执行与文件落盘、`tool_max_calls` 预算拦截、拒绝/`cancelled` 状态帧序列收敛与跨重启恢复隔离（该真实容器验证早于第二轮放宽改动，未重复针对第二轮工作树补跑实机）。
+- **状态与边界**：PR #135 当前暂未合并；放宽帧序与参数校验后更依赖 CLI 自身执行边界，参数执行一致性与未请求权限的内部子代理动作可能只能事后审计不能阻止，建议仅在可信的管理员会话与隔离环境中使用。原生 Windows/macOS、多步子代理预算细节以及真实 CLI 端到端生图能力均未宣称已验证（`generate_image` 日志仅反映宿主 MCP 快照可见性）。
 
 ## 交付报告
 

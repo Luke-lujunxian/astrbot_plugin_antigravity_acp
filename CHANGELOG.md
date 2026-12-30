@@ -6,18 +6,15 @@
 
 - 将 PR #135 由 @buyun14 的初始 `admin_builtin_sessions` 会话白名单重构为默认关闭、与普通策略互斥的独立实验模式（`experimental_native_agent`）。需同时满足 `enable_tools=true`、实例与请求 `agy_tools_mode != "chat"`（请求级只能收窄）、`tool_choice != "none"`、可选三段精确 `admin_builtin_sessions`（空列表不限具体会话 UMO，禁通配符）及活跃原生 runner 核验真实管理员消息（`event_kind="message"`、`event.is_admin()`、宿主 `permissions.is_admin` / `_api_key_allow_admin_role`、`unified_msg_origin == session_id`；忽略 kwargs `is_admin=True`）。
 - 命中后由 `NativeAgentBroker` 全量放行 CLI 原生工具（不再受限于 `BUILTIN_SPECS` 的 29 个已登记工具），宿主 AstrBot MCP 工具照常可用且仍走原有 `ToolSnapshot` 与宿主审批；未命中请求的普通模式行为与 v0.16.1 一致。
-- 仅自动选择唯一 `allow_once`（绝不选 `allow_always`），新增跨轮不可翻案的拒绝账本 `native_denied_ids`（含乱序先到的权限请求），适配 AGY CLI 1.6.5 状态帧序列（首帧 `in_progress` 占位 → `pending` → 授权 → `in_progress` → `completed`；拒绝/`cancelled` 后允许一次无输出 `in_progress` 收尾至 `failed`，`completed` 仍拒绝），并在原生工具推进后锁定 `no_retry` / `no_fallback`。
-- 修复完整 AGY Agent 实验模式下工具超预算导致宿主报错和丢失已输出正文的问题。事前审批工具超限时拒绝本次及本轮后续原生权限请求，让模型在同一轮说明进度。拒绝后正文为空时返回本地说明。事后观测工具超限时中止当前轮，保留正文并提示请求可能已经发出。以上路径均不自动重试或触发 fallback。
+- 仅自动选择唯一 `allow_once`（绝不选 `allow_always`），新增跨轮不可翻案的拒绝账本 `native_denied_ids`（含乱序先到的权限请求），兼容 AGY CLI 1.6.5 等多版本权限帧时序，并在原生工具推进后锁定 `no_retry` / `no_fallback`。
+- 修复完整 AGY Agent 实验模式下工具超预算导致宿主报错和丢失已输出正文的问题。事前审批工具超限时拒绝本次及本轮后续原生权限请求，让模型在同一轮说明进度；拒绝后正文为空时返回本地说明（`TOOL_BUDGET` 区分是否可能已执行；`MAX_SESSION_CALLS` 账本满后不再登记或授权新调用，已登记调用继续推进，空正文返回 `TOOL_BUDGET`）。事后观测工具超限时中止当前轮，保留正文并提示请求可能已经发出。以上路径均不自动重试或触发 fallback。
 - 切换开关、模式或管理员发送者会重建 CLI 会话并更换临时工作目录；实验会话绝不写入或恢复 `experimental_session_resume` 检查点且发包前撤销旧检查点。保持默认 Agent 与 `workspace/AGENTS.md`（避免 custom `--agent` 的 4 倍计费）。
+- 完整 Agent 内放宽原生工具帧序容错与审计（不改变准入 gate 与宿主 MCP 审批边界）：不再要求 `in_progress` 预告后回到 `pending`，参数在授权前/后变化、未授权先输出/完成、拒绝后仍推进、重复授权/拒绝、未知 `toolCallId` 更新、终态后迟到通知及异常工具名/ID 等均只记审计告警而不中止本轮正文；`authorize_permission` 在已观测、未决策、未终态、请求 `status` 为 `pending`/`in_progress` 且名称一致或一方缺失时放行，`record_permission_grant` 以权限帧 `rawInput`（优先）/`args` 冻结最终参数摘要并仅记账一次；原生工具 ID 与宿主工具 ID 混用仍硬抛 `TOOL_PROTOCOL`（`no_retry` / `no_fallback`）。
+- 补充准入与审计诊断：区分 `invalid_umo`、`outside_admin_builtin_sessions`、`sender_not_verified` 准入原因（告警日志输出 `reason=...`，仅在普通模式无既往副作用地以 `BuiltinDenied` 本地提示结束时附加对应中文说明）；已核验实验会话记录当轮 MCP 快照数量、跳过 schema 数与 `generate_image` 是否在快照中可见（不代表端到端原生生图已验证）；结算时按 `(tool, rule)` 去重排序输出脱敏审计日志 `AGY 原生工具审计 tool=<名> rule=<规则>`，实际拒绝保留 `AGY 原生工具拒绝 tool=<名> rule=<规则>`（固定白名单外动态名显示为 `unregistered`），更新 `empty_turn_notice()`（区分是否可能已执行，无拒绝时返回 `None` 走原有 `EMPTY` 逻辑）；收紧 `current_admin_sender()` 要求作用域 `active is True`；统一 `admin_builtin_sessions` 空列表语义（不限会话含群聊，仍须管理员核验）与 `default:FriendMessage:12345` 示例，并补充 AstrBot 4.30.0 固定源码契约检查至七项强制用例。
 - 修复设置页工具策略读取过期配置快照的问题（`policy()` 实时读取 `current_settings()` 并返回 `saved_enable_tools` 与 `saved_experimental_native_agent`），精简「完整 AGY Agent 模式」卡片（仅显示「实验性功能」与开关）和普通列表（仅分组、工具名与开关），实验模式已加载开启时锁定普通策略控件。
-- 风险说明：原生工具具有 CLI 运行账号的系统权限（工作目录不限制访问其他路径），群聊共享历史可能含提示词注入，建议仅在隔离环境的可信私聊开启；部分工具与子代理动作先执行后通知，未单独上报的子调用可能不计入共享 `tool_max_calls`。
+- 风险说明：原生工具具有 CLI 运行账号的系统权限（工作目录不限制访问其他路径），群聊共享历史可能含提示词注入；放宽帧序与参数校验后更依赖 CLI 自身执行边界，参数执行一致性及未请求权限的子代理内部动作可能只能事后审计而不能阻止，建议仅在可信的管理员会话与隔离环境中使用。
 
 ## 0.16.1（2026-12-29）
-
-### Changed（codex/scoped-cli）
-
-- 启用实验性跨重启恢复后，管理员原生 CLI 工具会话仍仅限当前进程复用，并在发包前撤销同一会话的旧恢复记录。
-
 
 ### 中文
 
