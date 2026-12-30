@@ -44,7 +44,7 @@ class _OneAttempt:
         yield _Attempt()
 
 
-def runner_type(official_source=None, *, legacy_tool_schema=False, native_step_budget=False):
+def runner_type(official_source=None, *, legacy_tool_schema=False, native_step_budget=False, native_provider_430=False):
     class Runner:
         async def reset(self, provider, request, tool_schema_mode="full"):
             self.provider = provider
@@ -85,6 +85,8 @@ def runner_type(official_source=None, *, legacy_tool_schema=False, native_step_b
         module = ast.parse(Path(official_source).read_text(encoding="utf-8"))
         cls = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "ToolLoopAgentRunner")
         targets = {"_iter_llm_responses_with_fallback"}
+        if native_provider_430:
+            targets.update({"_iter_llm_responses", "_recorded_responses", "_await_or_stop", "_func_tool_for_provider"})
         if native_step_budget:
             targets.add("step_until_done")
             Runner.MAX_STEPS_REACHED_PROMPT = next(
@@ -119,7 +121,8 @@ def runner_type(official_source=None, *, legacy_tool_schema=False, native_step_b
                      "time": time, "ContextConfig": SimpleNamespace, "AgentStats": SimpleNamespace,
                      "ContextManager": lambda config: config, "AgentState": SimpleNamespace(IDLE="idle"),
                      "EstimateTokenCounter": Mock, "bind_checkpoint_messages": list,
-                     "Message": dict}
+                     "Message": dict, "new_event_id": Mock(), "uuid": Mock(), "TurnStatus": Mock(),
+                     "RuntimeErrorInfo": SimpleNamespace}
         # Deferred annotations avoid importing AstrBot/typing/tenacity modules.
         code = "from __future__ import annotations\n" + "\n".join(ast.unparse(method) for method in methods)
         exec(compile(code, str(official_source), "exec"), namespace)

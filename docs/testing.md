@@ -44,7 +44,7 @@ CI 独立运行 `python -m tests.host_runner_contract`，将 `AGY_HOST_RUNNER_SO
 
 路由契约测试读取 `AGY_HOST_MANAGER_SOURCE` 指定的 4.29.4 原版 `manager.py`。检查 4.30.0-beta.2 或 4.30.0 正式版时，将 `AGY_HOST_430_RUNNER_SOURCE` 和 `AGY_HOST_430_MANAGER_SOURCE` 分别指向同一版本的 runner 和 manager，再运行 `python -m unittest tests.test_host_replay tests.test_routing -v`。依赖这些源码的用例在缺少源码时可跳过。CLI 与模型由离线夹具模拟。
 
-CI 另行检出 [AstrBot 4.30.0 正式版](https://github.com/AstrBotDevs/AstrBot/tree/b6dfe22bc16042b224f9ca7ea953f822ac949340) 的 runner、manager 和三份模板源码。运行 `python -m tests.host_runner_contract --astrbot-430 <AstrBot 源码根目录>` 可在本地执行同样的五项强制检查。文件缺失、SHA-256 不匹配、遗漏或跳过用例均会失败。
+CI 另行检出 [AstrBot 4.30.0 正式版](https://github.com/AstrBotDevs/AstrBot/tree/b6dfe22bc16042b224f9ca7ea953f822ac949340) 的 runner、manager 和三份模板源码。运行 `python -m tests.host_runner_contract --astrbot-430 <AstrBot 源码根目录>` 可在本地执行同样的七项强制检查。管理员私聊用例加载真实的 fallback、非流式 Provider 调用和任务调度方法，核对作用域、原生工具参数补全、会话切换与 MCP 快照。事件、CLI 与工具执行均由离线夹具提供。文件缺失、SHA-256 不匹配、遗漏或跳过用例均会失败。
 
 4.30.0 正式版另有 `python -m unittest tests.test_astrbot_430_contract -v`，覆盖图片结果索引、压缩 Provider 的无工具边界与会话身份。将 `AGY_HOST_430_RELEASE_RUNNER_SOURCE` 指向官方 `b6dfe22` checkout 下的 `astrbot/core/agent/runners/tool_loop_agent_runner.py`，runner 签名和真实模板检查会从同一源码树取材。未设置时该源码用例跳过。[正式版契约测试](../tests/test_astrbot_430_contract.py)
 

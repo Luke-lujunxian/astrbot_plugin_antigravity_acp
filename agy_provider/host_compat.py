@@ -54,7 +54,7 @@ _replay_scope: ContextVar[Any] = ContextVar("agy_replay_scope", default=None)
 def current_admin_sender(provider, signal, session_id) -> str | None:
     """Verify the sender against the active native runner, never provider kwargs."""
     scope = _replay_scope.get()
-    if (not scope or scope.get("blocked") is not None or scope.get("active") is False
+    if (not scope or scope.get("blocked") is not None or scope.get("active") is not True
             or not isinstance(signal, asyncio.Event) or signal.is_set()):
         return None
     runner = scope["runner"]

@@ -281,6 +281,12 @@ class AgyProvider(Provider):
         exit_status = "cancelled"
         exit_code: str | None = "CANCELLED"
         try:
+            if turn_ctx.native_sender_hash:
+                logger.info(
+                    "AGY 完整 Agent 已核验 mcp_tool_count=%s schema_skipped=%s generate_image=%s",
+                    len(turn_ctx.snapshot.tools), len(turn_ctx.snapshot.skipped),
+                    "generate_image" in turn_ctx.snapshot.to_wire,
+                )
             async for event in events:
                 if event.kind == "text":
                     meter.observe_chunk(event.kind, event.text, streaming=streaming)
@@ -381,6 +387,12 @@ class AgyProvider(Provider):
             notice = format_builtin_denied_notice(
                 exc, has_tools=bool(turn_ctx.snapshot.tools or turn_ctx.allow_builtins or turn_ctx.native_sender_hash),
             )
+            if turn_ctx.native_block_reason:
+                notice += {
+                    "sender_not_verified": "本轮未能核实管理员消息，未启用完整 Agent。",
+                    "outside_admin_builtin_sessions": "当前会话不在完整 Agent 的会话白名单内。",
+                    "invalid_umo": "本轮缺少有效的完整会话标识，未启用完整 Agent。",
+                }[turn_ctx.native_block_reason]
             done_seen = True
             if streaming:
                 yield LLMResponse(role="assistant", completion_text=notice, is_chunk=True)

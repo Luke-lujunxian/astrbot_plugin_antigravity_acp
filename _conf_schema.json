@@ -196,7 +196,7 @@
     "description": "完整 Agent 模式的可选会话范围（空列表不限会话）",
     "type": "list",
     "default": [],
-    "hint": "每项填写唯一的完整三段 UMO，例如 qq:FriendMessage:12345。禁止通配符。空列表仍须通过管理员核验。关闭模式请关闭 experimental_native_agent 并重载。"
+    "hint": "首段为 AstrBot 平台实例 ID。限定私聊示例为 default:FriendMessage:12345，请按实际 UMO 填写。禁止空白、重复与通配符。空列表不限会话（含群聊），仍须核验当前发送者为管理员。关闭模式请关闭 experimental_native_agent 并重载。"
   },
   "experimental_session_resume": {
     "description": "跨重启恢复会话（实验性，默认关闭）",

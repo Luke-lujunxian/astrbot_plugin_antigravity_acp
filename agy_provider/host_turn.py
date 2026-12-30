@@ -51,6 +51,7 @@ class PreparedHostTurn:
     meter: TurnMeter
     claimed_half_open: ProbeLease | None
     queue_deadline: float
+    native_block_reason: str = ""
     persistable: bool = True
 
 
@@ -255,6 +256,7 @@ async def prepare_host_turn(
     tool_preflight_pending = False
     allow_builtins = False
     native_sender_hash = ""
+    native_block_reason = ""
     request = None
     continuation = bool(tool_calls_result)
     final_notice = max_steps_notice(provider, signal) if func_tool is None else None
@@ -322,12 +324,17 @@ async def prepare_host_turn(
             provider._warn_host_turn("AGY enable_tools=false，未向 CLI 提供宿主工具。")
             provider.warned_tools = True
         # 完整 Agent 自带原生工具能力，独立于普通读取与搜索策略。请求只能收窄实例许可。
-        if (settings.experimental_native_agent and tools_for_prompt
-                and valid_umo(session_id)
-                and (not settings.admin_builtin_sessions or session_id in settings.admin_builtin_sessions)):
-            sender = current_admin_sender(provider, signal, session_id)
-            if sender:
+        if settings.experimental_native_agent and tools_for_prompt:
+            if not valid_umo(session_id):
+                native_block_reason = "invalid_umo"
+            elif settings.admin_builtin_sessions and session_id not in settings.admin_builtin_sessions:
+                native_block_reason = "outside_admin_builtin_sessions"
+            elif sender := current_admin_sender(provider, signal, session_id):
                 native_sender_hash = digest(sender)
+            else:
+                native_block_reason = "sender_not_verified"
+            if native_block_reason:
+                provider._warn_host_turn("AGY 完整 Agent 未启用，沿用普通策略 reason=%s", native_block_reason)
         allow_builtins = bool(tools_for_prompt and not native_sender_hash and builtin_tools_configured(settings))
         tool_preflight_pending = tools_for_prompt and func_tool is not None
         snapshot = ToolSnapshot(func_tool if tools_for_prompt else None)
@@ -530,6 +537,7 @@ async def prepare_host_turn(
         raise
 
     return PreparedHostTurn(
+        native_block_reason=native_block_reason,
         key=key,
         persistable=bool(key is not None and not temporary_run),
         signal=signal,

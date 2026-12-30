@@ -439,6 +439,8 @@ def settle_turn_exit(runtime, session, state: TurnExecutionState, hooks: TurnHoo
         state.local_meter.observe_client(state.client)
         state.local_meter.auto_builtin_possible |= getattr(state.client, "auto_builtin_possible", False)
         if state.broker:
+            if isinstance(state.broker, NativeAgentBroker) and state.broker.last_denial:
+                hooks.warn("AGY 原生工具拒绝 tool=%s rule=%s", *state.broker.last_denial)
             state.broker.end_turn()
     short_circuited = (
         isinstance(state.failure_exc, AgyError) and state.failure_exc.no_retry

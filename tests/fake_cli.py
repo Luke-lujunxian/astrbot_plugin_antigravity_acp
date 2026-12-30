@@ -103,7 +103,10 @@ def native_tool(name, index, mode):
         record("native_permission", outcome=decision.get("optionId", decision["outcome"]))
         return decision
 
-    update("in_progress", initial=True)
+    if mode == "native-preview":
+        update("in_progress", initial=True, args={}, rawInput={})
+    else:
+        update("in_progress", initial=True)
     update("pending")
     request_call = {**call, "status": "pending", "sessionUpdate": "tool_call"}
     if name == "run_command":
@@ -279,7 +282,7 @@ for line in sys.stdin:
         future_native = cur in {"future-native-approve", "future-native-reject", "future-native-failure"}
         if future_native:
             cur = cur.removeprefix("future-")
-        if cur in {"admin-native", "native-chain", "native-failure", "native-replay",
+        if cur in {"admin-native", "native-preview", "native-chain", "native-failure", "native-replay",
                    "native-approve", "native-reject", "native-cancel"}:
             names = {"admin-native": ["invoke_subagent"], "native-approve": ["run_command", "write_file"],
                      "native-reject": ["run_command"], "native-cancel": ["run_command"]}.get(

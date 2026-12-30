@@ -108,6 +108,8 @@ AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。�
 
 [NativeAgentBroker](../agy_provider/native_agent.py) 将 `mcp_` 前缀、`call_mcp_tool` 和宿主快照中的裸 wire 名交给 `ToolBroker`。同名的已知 CLI 内置工具优先于裸名。宿主 MCP 仍须核对当前快照与参数并经宿主审批，快照收窄后移除的工具不能改走原生授权。其余有效工具名均进入原生账本，**不再受限于 `BUILTIN_SPECS` 的 29 个已登记工具名单**，覆盖全部 CLI 原生工具（包括未来未登记的新工具）。每轮清空 `native_calls`，跨轮保留有界的 `native_seen` 与 `native_denied_ids` 集合；任一集合达阈值触发 `tool_ledger_limit` 重建。
 
+事前审批工具可以在无输出的 `in_progress` 首帧省略参数或只给出部分参数。仅首次转到 `pending` 时可补充顶层字段，原字段（含嵌套值）必须逐项匹配。预告仅保留摘要，超过 128 个顶层字段的对象只支持完整摘要匹配。进入 `pending` 时必须已观察到参数对象，之后锁定完整摘要。权限请求不能代替参数观察。
+
 仅 `BUILTIN_SPECS` 明确标记 `post_observation` 的工具（如 `search_web`）可免事前审批；其余原生工具（包括未登记工具）按 `pre_permission` 处理。已适配 AGY CLI 1.6.5 状态帧序列：首帧 `tool_call(in_progress)` 仅作占位（`awaiting_pending`），须转为 `tool_call_update(pending)` 且核对活跃调用的 ID、名称、无输出和全部参数摘要后，才可自动选择唯一的 `allow_once`（绝不选 `allow_always`）；授权后允许 `in_progress` → `completed`。拒绝/`cancelled` 后仅容忍一次无输出的 `in_progress` 占位（`denial_progress_seen`）并收敛至 `failed`，`completed` 或带输出更新均抛 `BuiltinDenied`。`native_denied_ids` 跨轮保留且不可翻案，即使权限请求早于首次观察到达，补发通知也不能重新获批。
 
 `may_auto_execute()` 在清算前序文本与用量之前即标记潜在副作用；一旦 `replay_blocked` 置位，[turn_runner.py](../agy_provider/turn_runner.py) 在异常时强制 `no_retry = no_fallback = True`。参数篡改、未授权执行和重放拒绝 ID 仍抛出 `BuiltinDenied`。

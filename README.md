@@ -123,7 +123,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 
 **默认关闭，高风险。** 开启后，这是**与普通会话工具策略互斥的独立运行模式**，不是叠加在普通会话上的白名单补丁。原生工具拥有 CLI 运行账号的系统权限，独立工作目录无法阻止访问其他路径；群聊共享历史、网页和工具结果可能含提示词注入。建议仅在隔离环境中为可信私聊启用。
 
-1. 在 AstrBot 插件配置中开启工具总闸 `enable_tools`。`admin_builtin_sessions`（默认空列表）仅作可选会话 UMO 收窄：留空表示不限定具体会话，非空时须逐项精确匹配三段非空完整 UMO（如 `["qq:FriendMessage:12345"]`），不支持空白、重复与通配符 `*`。
+1. 在 AstrBot 插件配置中开启工具总闸 `enable_tools`。`admin_builtin_sessions`（默认空列表）仅作可选会话 UMO 收窄：留空表示不限定具体会话，非空时须逐项精确匹配三段非空完整 UMO，不支持空白、重复与通配符 `*`。首段填写 AstrBot 平台实例 ID。若实例名为 `default`，只允许指定管理员私聊时可填 `["default:FriendMessage:12345"]`，请替换为实际 UMO。空列表也允许通过管理员核验的群聊消息。
 2. 在「首次设置 → 工具权限」的独立卡片「完整 AGY Agent 模式」（仅显示「实验性功能」与开关）中开启并点击「保存实验开关」，或在插件配置中设置 `experimental_native_agent=true`。面板区分“已保存”与“已加载”的总闸和实验开关状态，不一致时提示「已保存，重载插件后生效」；重载后生效。实验开关按已加载值开启（或正在切换开关）时，普通工具策略锁定/置灰不可编辑，关闭并重载后解锁；普通列表只展示分组、工具名与开关。停用时请关闭该开关、保存并重载——清空 `admin_builtin_sessions` 不会关闭实验模式，反而会扩大适用会话范围。
 3. 必须同时满足以下全部条件才会进入实验模式：`experimental_native_agent=true`、`enable_tools=true`、实例与请求的 `agy_tools_mode` 均不为 `chat`（请求级只能收窄不能扩大）、`tool_choice != "none"`、会话 UMO 匹配 `admin_builtin_sessions`（若非空），且由活跃原生 runner 核实当前消息为 AstrBot 管理员真实用户消息（`event.is_admin()` 为 `True`、宿主 `permissions.is_admin` / `_api_key_allow_admin_role` 允许、`unified_msg_origin == session_id`、`event_kind == "message"`）。插件忽略调用参数传入的 `is_admin=True`，排除后台唤醒、直接调用 Provider 及缺少 `event_kind="message"` 的事件（如 AstrBot 4.29.4 基础事件）。
 

@@ -23,9 +23,149 @@ from tests.fixture_env import fake_cli_controls
 from tests.test_tools_mode import _load_provider_module, _tool
 
 UMO = "qq:GroupMessage:42"
+PRIVATE_UMO = "default:FriendMessage:10001"
 
 
 class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_admin_runner_and_mcp_snapshot(self):
+        from tests.test_host_replay import runner_type
+
+        self.enterContext(fake_cli_controls())
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(sys.modules, _load_provider_module(root)))
+        sys.modules.pop("agy_provider.provider", None)
+        mod = importlib.import_module("agy_provider.provider")
+        from agy_provider.host_compat import (
+            _replay_scope, current_admin_sender, install_host_compat, uninstall_host_compat,
+        )
+
+        self.addCleanup(mod.configure, Settings())
+        mod.configure(Settings(enable_tools=True, experimental_native_agent=True, auth_bridge=False,
+                               builtin_search_web="allow", builtin_read_file="allow_once",
+                               eager_mcp_tools=("spawn_agent",), tool_max_calls=32))
+        self.enterContext(patch("agy_provider.sessions.discover", return_value=LaunchInfo("fake", "1.6.5", False)))
+        self.enterContext(patch("agy_provider.sessions.launch_args", return_value=[
+            sys.executable, str(Path(__file__).with_name("fake_cli.py")), "echo",
+        ]))
+        scenario = root / "mode"
+        self.enterContext(patch.dict(os.environ, {"AGY_SCENARIO_FILE": str(scenario)}))
+        provider = mod.AgyProvider({"id": "private", "model": "gemini-test"}, {})
+        log = self.enterContext(patch.object(mod, "logger"))
+        self.addAsyncCleanup(provider.terminate)
+        source = os.environ.get("AGY_HOST_430_RUNNER_SOURCE")
+        Runner = runner_type(source, native_provider_430=bool(source))
+        captured = []
+        original = provider.text_chat
+
+        async def chat(**payload):
+            captured.append((_replay_scope.get(), current_admin_sender(
+                provider, payload["abort_signal"], payload["session_id"])))
+            return await original(**payload)
+
+        provider.text_chat = chat
+        if not source:
+            async def responses(self, **kwargs):
+                yield await asyncio.create_task(self.provider.text_chat(
+                    contexts=self.run_context.messages, session_id=self.req.session_id,
+                    func_tool=self.req.func_tool, abort_signal=self._abort_signal))
+
+            Runner._iter_llm_responses = responses
+        install_host_compat(Runner, logger=Mock())
+        self.addCleanup(uninstall_host_compat, Runner)
+        runner = Runner()
+        runner.provider, runner.fallback_providers = provider, []
+        runner.EMPTY_OUTPUT_RETRY_ATTEMPTS = 3
+        runner.EMPTY_OUTPUT_RETRY_WAIT_MIN_S, runner.EMPTY_OUTPUT_RETRY_WAIT_MAX_S = 1, 4
+        runner._abort_signal, runner._steering_signal = asyncio.Event(), asyncio.Event()
+        runner.streaming, runner.tool_schema_mode, runner.request_max_retries = False, "full", 0
+        runner._events = SimpleNamespace(active=False)
+        runner._message_parts, runner._message_indices = [], {}
+        runner._conversation_event_sink = None
+        runner._flush_pending_response = AsyncMock()
+        runner._sanitize_contexts_for_provider = list
+        sender = PRIVATE_UMO.split(":")[-1]
+        event = SimpleNamespace(event_kind="message", unified_msg_origin=PRIVATE_UMO,
+                                is_admin=lambda: admin, get_sender_id=lambda: sender, get_extra=lambda key: None)
+        context = SimpleNamespace(event=event, permissions=SimpleNamespace(is_admin=True))
+        history = []
+        runner.run_context = SimpleNamespace(messages=history, context=context)
+        runner.req = SimpleNamespace(session_id=PRIVATE_UMO, conversation=None, model=None, extra_user_content_parts=[],
+                                     func_tool=SimpleNamespace(tools=[_tool("spawn_agent"), _tool("generate_image")]))
+
+        async def ask(mode):
+            scenario.write_text(mode)
+            history.append({"role": "user", "content": "fixture"})
+            stream = runner._iter_llm_responses_with_fallback()
+            try:
+                reply = await anext(stream)
+                self.assertIsNone(_replay_scope.get())
+                scope, verified = captured[-1]
+                self.assertIs(scope["active"], False)
+                self.assertEqual(verified, sender if admin else None)
+                self.assertEqual(reply.role, "assistant", reply.completion_text)
+                history.append({"role": "assistant", "content": reply.completion_text})
+            finally:
+                await stream.aclose()
+            return next(iter(provider.runtime.sessions.values()))
+
+        admin = False
+        ordinary = await ask("echo")
+        old_home = ordinary.home
+        self.assertFalse(ordinary.native_agent_active)
+        self.assertEqual(log.warning.call_args.args[-1], "sender_not_verified")
+        self.assertNotIn(sender, str(log.warning.call_args))
+        admin = True
+        session = await ask("native-preview")
+        self.assertNotEqual(session.home, old_home)
+        broker = session.broker
+        self.assertIsInstance(broker, NativeAgentBroker)
+        self.assertEqual(log.info.call_args.args[1:], (2, 0, True))
+        self.assertEqual(provider.runtime.telemetry.history[-1]["tool_calls"], 2)
+        tools = (await broker.dispatch({"method": "tools/list"}))["tools"]
+        self.assertEqual({t["name"]: "_meta" in t for t in tools}, {"generate_image": False, "spawn_agent": True})
+        self.assertIs((await ask("admin-native")).broker, broker)
+        admin = False
+        self.assertFalse((await ask("echo")).native_agent_active)
+        self.assertTrue(broker.closed)
+
+    async def test_inherited_scope_expires_between_advances_and_after_close(self):
+        from contextvars import copy_context
+        from agy_provider.host_compat import (
+            _replay_scope, current_admin_sender, install_host_compat, uninstall_host_compat,
+        )
+        from tests.test_host_replay import Response, runner_type
+
+        Runner = runner_type(os.environ.get("AGY_HOST_430_RUNNER_SOURCE"))
+        captured = []
+
+        async def responses(self, **kwargs):
+            for chunk in (True, False):
+                captured.append(copy_context())
+                yield Response(is_chunk=chunk, completion_text="fixture", role="assistant")
+
+        Runner._iter_llm_responses = responses
+        install_host_compat(Runner, owner="test", logger=Mock())
+        self.addCleanup(uninstall_host_compat, Runner)
+        runner = Runner()
+        provider = runner.provider = SimpleNamespace(agy_plugin_owner="test", provider_config={})
+        runner.fallback_providers = []
+        runner.EMPTY_OUTPUT_RETRY_ATTEMPTS = 3
+        runner.EMPTY_OUTPUT_RETRY_WAIT_MIN_S, runner.EMPTY_OUTPUT_RETRY_WAIT_MAX_S = 1, 4
+        signal = runner._abort_signal = asyncio.Event()
+        runner.req = SimpleNamespace(session_id=PRIVATE_UMO)
+        event = SimpleNamespace(event_kind="message", unified_msg_origin=PRIVATE_UMO,
+                                is_admin=lambda: True, get_sender_id=lambda: "sender")
+        runner.run_context = SimpleNamespace(messages=["test"], context=SimpleNamespace(event=event))
+        stream = runner._iter_llm_responses_with_fallback()
+        try:
+            for _ in range(2):
+                await asyncio.create_task(anext(stream))
+                self.assertIsNone(_replay_scope.get())
+                self.assertIsNone(captured[-1].run(current_admin_sender, provider, signal, PRIVATE_UMO))
+        finally:
+            await stream.aclose()
+        self.assertIsNone(captured[0].run(current_admin_sender, provider, signal, PRIVATE_UMO))
+
     def test_sessions_require_exact_origins(self):
         for bad in (UMO, ["*"], ["qq:GroupMessage:*"], ["qq::42"], [None], [UMO, UMO],
                     ["qq:g:42:1"], ["qq:g:  "], ["qq:g:4*2"], [" " + UMO]):
@@ -92,7 +232,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
             _abort_signal=signal,
             run_context=SimpleNamespace(context=SimpleNamespace(event=event)),
         )
-        token = _replay_scope.set({"runner": runner})
+        token = _replay_scope.set({"runner": runner, "active": True, "blocked": None})
         self.addCleanup(_replay_scope.reset, token)
         history = []
 
@@ -173,7 +313,9 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         event.unified_msg_origin = "qq:GroupMessage:43"
         self.assertFalse((await ask())[1])
         runner.req.session_id = event.unified_msg_origin
-        self.assertFalse((await ask(origin=event.unified_msg_origin))[1])
+        with patch.object(provider, "_warn_host_turn") as warn:
+            self.assertFalse((await ask(origin=event.unified_msg_origin))[1])
+            self.assertEqual(warn.call_args.args[-1], "outside_admin_builtin_sessions")
 
     def test_native_permission_requires_matching_pending_call_and_one_budget_slot(self):
         broker = NativeAgentBroker(
@@ -243,7 +385,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
                                 is_admin=lambda: True, get_sender_id=lambda: "sender")
         runner = SimpleNamespace(req=SimpleNamespace(session_id=UMO), _abort_signal=signal,
                                  run_context=SimpleNamespace(context=SimpleNamespace(event=event)))
-        token = _replay_scope.set({"runner": runner})
+        token = _replay_scope.set({"runner": runner, "active": True, "blocked": None})
         self.addCleanup(_replay_scope.reset, token)
         for master, switch in ((True, False), (False, True), (True, True)):
             mod.configure(Settings(enable_tools=master, experimental_native_agent=switch, auth_bridge=False,
@@ -320,7 +462,7 @@ class NativeBudgetTests(unittest.IsolatedAsyncioTestCase):
         event = SimpleNamespace(event_kind="message", unified_msg_origin=UMO,
                                 is_admin=lambda: True, get_sender_id=lambda: "sender")
         runner.run_context = SimpleNamespace(messages=["test"], context=SimpleNamespace(event=event))
-        token = _replay_scope.set({"runner": runner})
+        token = _replay_scope.set({"runner": runner, "active": True, "blocked": None})
         self.addCleanup(_replay_scope.reset, token)
         kwargs = dict(prompt="test", session_id=UMO, abort_signal=signal)
         if with_mcp:
@@ -396,6 +538,63 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.call = dict(name="run_command", rawInput={"test": 1}, toolCallId="one",
                          sessionUpdate="tool_call", status="pending")
         self.progress = dict(sessionUpdate="tool_call_update", toolCallId="one", status="in_progress")
+
+    def test_preview_can_add_fields_only_on_first_pending(self):
+        partial = {"options": {"size": 1}}
+        full = {**partial, "task": "synthetic"}
+        call = self.call | {"name": "invoke_subagent", "rawInput": full}
+        start = call | {"status": "in_progress", "rawInput": partial}
+        pending = self.progress | {"status": "pending"}
+        self.broker.observe(start)
+        self.assertFalse(self.broker.authorize_permission(call))
+        for changed in ({}, {"options": {"size": True}}, {"options": {"size": 1, "extra": 2}}):
+            with self.assertRaisesRegex(BuiltinDenied, "preview_args_changed"):
+                self.broker.observe(pending | {"args": changed})
+        with self.assertRaisesRegex(BuiltinDenied, "invalid_args"):
+            self.broker.observe(pending | {"args": partial, "rawInput": full})
+        self.broker.observe(pending | {"args": full})
+        self.assertEqual(self.broker.count, 1)
+        self.assertFalse(self.broker.authorize_permission(call | {"rawInput": partial}))
+        with self.assertRaisesRegex(BuiltinDenied, "args_changed"):
+            self.broker.observe(pending | {"rawInput": {**full, "extra": 1}})
+        self.broker.record_permission_grant(call)
+        self.assertFalse(self.broker.authorize_permission(call))
+        with self.assertRaisesRegex(BuiltinDenied, "args_changed"):
+            self.broker.observe(self.progress | {"args": partial})
+        self.broker.observe(self.progress | {"status": "completed", "args": full})
+
+    def test_preview_without_args_requires_observed_object_before_grant(self):
+        start = self.call | {"status": "in_progress", "name": "generate_image"}
+        del start["rawInput"]
+        pending = self.progress | {"status": "pending"}
+        for change in ({"args": None}, {"rawInput": []}, {"name": "search_web"}, {"status": "pending"}):
+            with self.assertRaises(BuiltinDenied):
+                self.broker.observe(start | change)
+        self.called.reset_mock()
+        self.broker.observe(start)
+        with self.assertRaisesRegex(BuiltinDenied, "invalid_args"):
+            self.broker.observe(pending)
+        self.assertFalse(self.broker.authorize_permission(start | {"status": "pending"}))
+        self.broker.observe(pending | {"rawInput": {}})
+        self.broker.record_permission_grant(start | {"status": "pending", "args": {}})
+        self.called.assert_called_once()
+
+    def test_preview_denial_diagnostics_and_replay(self):
+        start = self.call | {"status": "in_progress", "name": "private\nvalue", "rawInput": {}}
+        self.broker.observe(start)
+        self.broker.record_permission_denial(start)
+        with self.assertRaises(BuiltinDenied) as caught:
+            self.broker.observe(self.progress | {"status": "pending", "args": {"secret": 1}})
+        self.assertNotIsInstance(caught.exception, NativeTurnNotice)
+        self.assertNotIn("private", str(caught.exception))
+        self.assertNotIn("secret", str(caught.exception))
+        self.assertEqual(self.broker.last_denial, ("unregistered", "preview_args_changed"))
+        self.assertTrue(caught.exception.no_retry and caught.exception.no_fallback)
+        self.broker.end_turn()
+        self.broker.begin_turn()
+        self.broker.turn_active = True
+        with self.assertRaisesRegex(BuiltinDenied, "id_replay"):
+            self.broker.observe(start)
 
     async def native_stdio(self, mode):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -781,6 +980,8 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(client._permission_option(valid | {"options": [once, once]}))
         self.assertEqual(client._permission_option(valid), ("one", "temporary"))
         await client._reject_request(dict(id=1, method="session/request_permission", params=params))
+        self.assertEqual(self.broker.last_denial, ("run_command", "missing_unique_allow_once"))
+        self.assertIn("单次授权", self.broker.empty_turn_notice().user_notice)
         self.assertEqual(client._write.call_args.args[0]["result"]["outcome"], {"outcome": "cancelled"})
         self.assertIsNone(client._permission_option(valid))
         self.broker.observe(self.progress | {"status": "failed"})
