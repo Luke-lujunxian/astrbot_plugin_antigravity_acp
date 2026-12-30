@@ -115,6 +115,8 @@ def decide_reuse(
     temporary: bool = False,
     tombstone: object = None,
     allow_builtins: object = _UNSET,
+    native_agent_enabled: object = _UNSET,
+    native_sender_hash: object = _UNSET,
     continuation: bool = False,
     finalizing: bool = False,
     late_tool_result: bool = False,
@@ -153,6 +155,15 @@ def decide_reuse(
             reasons.append("model_changed")
         if effort is not _UNSET and getattr(session, "effort", "") != effort:
             reasons.append("effort_changed")
+        if (native_agent_enabled is not _UNSET
+                and native_agent_enabled != getattr(session, "native_agent_enabled", False)):
+            reasons.append("native_agent_setting_changed")
+        if native_sender_hash is not _UNSET:
+            previous_sender = getattr(session, "native_sender_hash", "")
+            if bool(previous_sender) != bool(native_sender_hash):
+                reasons.append("native_agent_mode_changed")
+            elif previous_sender != native_sender_hash:
+                reasons.append("native_agent_sender_changed")
         if snapshot is not _UNSET:
             req_tool_hash = (
                 snapshot.fingerprint
@@ -163,7 +174,7 @@ def decide_reuse(
                 reasons.append("tool_hash_changed")
         if (
             allow_builtins is not _UNSET
-            and getattr(session, "allow_builtins", False) != allow_builtins
+            and getattr(session, "allow_builtins", False) != bool(allow_builtins)
             and "tool_hash_changed" not in reasons
         ):
             reasons.append("tool_hash_changed")
@@ -269,6 +280,8 @@ def classify_rebuild(
     effort: object = _UNSET,
     snapshot: object = _UNSET,
     allow_builtins: object = _UNSET,
+    native_agent_enabled: object = _UNSET,
+    native_sender_hash: object = _UNSET,
     continuation: bool = False,
     finalizing: bool = False,
     late_tool_result: bool = False,
@@ -277,5 +290,6 @@ def classify_rebuild(
     return decide_reuse(
         session, request, model, effort, snapshot,
         temporary=temporary, tombstone=tombstone, allow_builtins=allow_builtins,
+        native_agent_enabled=native_agent_enabled, native_sender_hash=native_sender_hash,
         continuation=continuation, finalizing=finalizing, late_tool_result=late_tool_result,
     ).reasons

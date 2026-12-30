@@ -21,7 +21,7 @@ from tests.fixture_env import fake_cli_controls
 from tests.test_tools_mode import _load_provider_module, _tool
 
 from agy_provider import session_resume
-from agy_provider.config import AdminBuiltins, Settings
+from agy_provider.config import Settings
 from agy_provider.errors import AgyError, classified_error
 from agy_provider.messages import digest, normalize
 from agy_provider.models import select
@@ -127,11 +127,16 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_admin_native_turn_skips_resume_and_revokes_prior_checkpoint(self):
         old_home = await self.suspend(allow_builtins=True)
-        runtime = self.runtime()
+        runtime = self.runtime(experimental_native_agent=True)
+        scenario = self.root / "scenario"
+        scenario.write_text("native-chain")
+        self.enterContext(patch.dict(os.environ, {"AGY_SCENARIO_FILE": str(scenario)}))
         with patch.object(runtime.resume_store, "consume", wraps=runtime.resume_store.consume) as consume:
-            session = await self.turn(runtime, request(self.history), allow_builtins=AdminBuiltins(digest("A")))
+            session = await self.turn(runtime, request(self.history), native_sender_hash=digest("A"))
             consume.assert_not_called()
-        self.assertTrue(session.broker.admin_tools)
+        self.assertTrue(session.native_agent_active)
+        self.assertEqual([e["outcome"] for e in self.events("native_permission")], ["once", "once"])
+        self.assertEqual(runtime.telemetry.history[-1]["tool_calls"], 2)
         self.assertNotEqual(session.home, old_home)
         self.assertIsNone(session.persisted_slot_id)
         self.assertFalse(session.resume_clean)
@@ -140,6 +145,37 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         await runtime.close()
         self.assertFalse(home.exists())
         self.assertIsNone(runtime.resume_store.get(KEY))
+
+        scenario.write_text("echo")
+        ordinary = await self.turn(self.runtime(), request(self.history), allow_builtins=True)
+        self.assertFalse(ordinary.native_agent_active)
+        self.assertNotIn(ordinary.home, (old_home, home))
+        self.assertFalse(self.events("resume"))
+
+    async def test_native_revocation_failure_blocks_prompt_even_if_resume_disabled(self):
+        await self.suspend()
+        for enabled in (False, True):
+            runtime = self.runtime(experimental_native_agent=True, experimental_session_resume=enabled)
+            with patch.object(runtime.resume_store, "delete", side_effect=OSError), self.assertRaises(AgyError) as cm:
+                await self.turn(runtime, request(self.history), native_sender_hash=digest("A"))
+            self.assertEqual(cm.exception.code, "CLOSED")
+            self.assertTrue(cm.exception.no_retry)
+            self.assertEqual(len(self.events("prompt")), 1)
+            await runtime.close()
+
+    async def test_native_duplicate_and_previous_turn_permissions_cancelled_over_stdio(self):
+        runtime = self.runtime(experimental_native_agent=True)
+        scenario = self.root / "scenario"
+        scenario.write_text("native-replay")
+        self.enterContext(patch.dict(os.environ, {"AGY_SCENARIO_FILE": str(scenario)}))
+        first = await self.turn(runtime, native_sender_hash=digest("A"))
+        broker = first.broker
+        history = [self.history[0], message("assistant", "fake answer")]
+        second = await self.turn(runtime, request(history), native_sender_hash=digest("A"))
+        self.assertIs(broker, second.broker)
+        self.assertEqual([e["outcome"] for e in self.events("native_permission")],
+                         ["once", "cancelled"] * 2 + ["once", "cancelled", "cancelled"] * 2)
+        self.assertFalse(second.resume_clean)
 
     async def test_restart_restores_model_effort_and_new_broker_without_replay(self):
         first = self.runtime()

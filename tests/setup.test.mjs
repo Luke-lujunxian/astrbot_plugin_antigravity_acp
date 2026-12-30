@@ -4916,3 +4916,91 @@ test("typeahead is scoped to focused select and reset on all close paths", async
   assert.equal(ui.get("model").value, "p");
   ui.api.dispose();
 });
+
+test("完整 Agent 独立保存，按加载值锁定普通策略并提示双向重载", async () => {
+  const data = (loaded, saved = loaded) => ({...base(), tool_policy: {
+    ...policyWith("deny"), experimental_native_agent: loaded, saved_experimental_native_agent: saved,
+    reload_required: loaded !== saved,
+  }});
+  const ui = await boot(data(false));
+  ui.get("tab-btn-tools").onclick();
+  const sw = ui.get("native-agent-switch"), status = ui.get("native-agent-status");
+  assert.equal(sw.getAttribute("aria-checked"), "false");
+  assert.equal(sw.getAttribute("aria-describedby"), "native-agent-risk native-agent-status");
+  assert.equal(status.hidden, true);
+  assert.equal(status.textContent, "");
+  sw.click();
+  assert.equal(ui.get("tool-policy-save").textContent, "保存实验开关");
+  assert.ok(policyButtons(ui).every(button => button.disabled));
+  ui.api.render(data(false));
+  assert.equal(sw.getAttribute("aria-checked"), "true");
+  ui.bridge.apiPost = async (endpoint, body) => {
+    ui.requests.push({endpoint, body});
+    return data(false, true).tool_policy;
+  };
+  await ui.api.saveToolPolicy();
+  assert.deepEqual(ui.requests, [{endpoint: "setup/tool-policy",
+    body: {csrf: "test-nonce", experimental_native_agent: true}}]);
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "已保存，重载插件后生效");
+  assert.ok(policyButtons(ui).every(button => !button.disabled));
+  policyButtons(ui)[1].click();
+  assert.equal(status.textContent, "请先保存或重置普通策略");
+  ui.get("tool-policy-reset").click();
+  assert.equal(status.textContent, "已保存，重载插件后生效");
+  ui.api.render(data(true));
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "实验会话使用完整权限");
+  assert.ok(policyButtons(ui).every(button => button.disabled));
+  assert.ok(ui.get("tool-policy-save").disabled && ui.get("tool-policy-reset").disabled);
+  await ui.api.saveToolPolicy();
+  assert.equal(ui.requests.length, 1);
+  sw.click();
+  ui.bridge.apiPost = async (endpoint, body) => {
+    assert.deepEqual(body, {csrf: "test-nonce", experimental_native_agent: false});
+    return data(true, false).tool_policy;
+  };
+  await ui.api.saveToolPolicy();
+  assert.equal(status.textContent, "已保存，重载插件后生效");
+  assert.ok(policyButtons(ui).every(button => button.disabled));
+  ui.api.render(data(false));
+  assert.equal(status.hidden, true);
+  assert.equal(status.textContent, "");
+  policyButtons(ui)[1].click();
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "请先保存或重置普通策略");
+  assert.equal(sw.disabled, true);
+  sw.click();
+  assert.equal(sw.getAttribute("aria-checked"), "false");
+  ui.get("tool-policy-reset").click();
+  assert.equal(sw.disabled, false);
+  assert.equal(status.hidden, true);
+  assert.equal(status.textContent, "");
+});
+
+test("完整 Agent 未知和总闸关闭时不误报生效，英文可读", async () => {
+  const ui = await boot(base(), {language: "en-US"});
+  const status = ui.get("native-agent-status");
+  assert.equal(ui.get("native-agent-switch").disabled, true);
+  assert.equal(status.hidden, false);
+  assert.equal(status.className, "alert alert-warn");
+  assert.equal(status.textContent, "Status unknown");
+  const policy = {...policyWith("deny"), enable_tools: false, experimental_native_agent: true,
+    saved_experimental_native_agent: true};
+  ui.api.render({...base(), tool_policy: policy});
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "Experimental mode on, but tools are off");
+  ui.api.render({...base(), tool_policy: {...policy, saved_experimental_native_agent: false}});
+  assert.equal(status.textContent, "Saved. Reload plugin to apply");
+  ui.api.render({...base(), tool_policy: {...policy, enable_tools: true}});
+  assert.equal(status.textContent, "Full native access for experimental sessions");
+  assert.ok(policyButtons(ui).every(button => button.disabled));
+  ui.api.render({...base(), tool_policy: {...policy, enable_tools: true, experimental_native_agent: false}});
+  policyButtons(ui)[1].click();
+  assert.equal(status.textContent, "Save or reset ordinary rules first");
+  assert.equal(en.ui134, "Verified admins only. Requires tools and reload.");
+  assert.equal(en.ui135, "Auto-approves native tools like shell and file writes. Use only in trusted private chats.");
+  for (const key of ["ui59", "ui134", "ui135"]) {
+    assert.ok(html.includes(`data-i18n="${key}">${zh[key]}<`));
+  }
+});

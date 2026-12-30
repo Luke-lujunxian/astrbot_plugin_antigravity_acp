@@ -3,10 +3,10 @@
 import asyncio
 import inspect
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .builtin_tools import builtin_tools_configured
-from .config import AdminBuiltins, VALID_THOUGHT_LEVELS
+from .config import VALID_THOUGHT_LEVELS, valid_umo
 from .errors import AgyError
 from .failure_guard import ProbeLease
 from .host_compat import current_admin_sender, max_steps_notice
@@ -37,7 +37,8 @@ class PreparedHostTurn:
     diagnostic_model: str
     effort: str
     snapshot: ToolSnapshot
-    allow_builtins: bool | AdminBuiltins
+    allow_builtins: bool
+    native_sender_hash: str = field(repr=False)
     request: ConversationInput
     request_fingerprint: str
     continuation: bool
@@ -253,6 +254,7 @@ async def prepare_host_turn(
     snapshot = ToolSnapshot(None)
     tool_preflight_pending = False
     allow_builtins = False
+    native_sender_hash = ""
     request = None
     continuation = bool(tool_calls_result)
     final_notice = max_steps_notice(provider, signal) if func_tool is None else None
@@ -305,9 +307,12 @@ async def prepare_host_turn(
             raise AgyError(
                 "TOOL_CHOICE", "只支持 auto/none；required 和指定函数不可可靠实现。"
             )
-        tools_for_prompt = resolve_tools_mode(
-            provider.settings.enable_tools, provider_mode, tool_choice
-        )
+        settings = provider.settings
+        tools_for_prompt = resolve_tools_mode(settings.enable_tools, provider_mode, tool_choice)
+        if settings.experimental_native_agent and tools_for_prompt:
+            tools_for_prompt = resolve_tools_mode(
+                settings.enable_tools, kwargs.get("agy_tools_mode", "inherit"), tool_choice
+            )
         tools_allowed_in_history = resolve_tools_mode(
             provider.settings.enable_tools, provider_mode, "auto"
         )
@@ -316,11 +321,14 @@ async def prepare_host_turn(
         if func_tool and not provider.settings.enable_tools and not provider.warned_tools:
             provider._warn_host_turn("AGY enable_tools=false，未向 CLI 提供宿主工具。")
             provider.warned_tools = True
-        allow_builtins = bool(tools_for_prompt and builtin_tools_configured(provider.settings))
-        if tools_for_prompt and session_id in provider.settings.admin_builtin_sessions:
+        # 完整 Agent 自带原生工具能力，独立于普通读取与搜索策略。请求只能收窄实例许可。
+        if (settings.experimental_native_agent and tools_for_prompt
+                and valid_umo(session_id)
+                and (not settings.admin_builtin_sessions or session_id in settings.admin_builtin_sessions)):
             sender = current_admin_sender(provider, signal, session_id)
             if sender:
-                allow_builtins = AdminBuiltins(digest(sender))
+                native_sender_hash = digest(sender)
+        allow_builtins = bool(tools_for_prompt and not native_sender_hash and builtin_tools_configured(settings))
         tool_preflight_pending = tools_for_prompt and func_tool is not None
         snapshot = ToolSnapshot(func_tool if tools_for_prompt else None)
         tool_preflight_pending = False
@@ -422,6 +430,7 @@ async def prepare_host_turn(
         )
         if finalizing:
             allow_builtins = False
+            native_sender_hash = ""
             # 保留中的原提示词在关闭前仍持有自己的计量器。
             prior_delivery |= meter is not None and meter.replay_blocked
             meter = None
@@ -456,7 +465,7 @@ async def prepare_host_turn(
             meter = provider.runtime.telemetry.start_turn(
                 provider=provider.provider_id,
                 session_key_raw=key,
-                mode="tools" if (snapshot.tools or allow_builtins) else "chat",
+                mode="tools" if (snapshot.tools or allow_builtins or native_sender_hash) else "chat",
                 model=diagnostic_model,
                 effort=effort,
                 system_bytes=request.system_bytes,
@@ -498,7 +507,8 @@ async def prepare_host_turn(
             meter = provider.runtime.telemetry.start_turn(
                 provider=provider.provider_id,
                 session_key_raw=key,
-                mode="tools" if (snapshot.tools or allow_builtins or tool_preflight_pending) else "chat",
+                mode="tools" if (snapshot.tools or allow_builtins or native_sender_hash
+                                 or tool_preflight_pending) else "chat",
                 model=diagnostic_model,
                 effort=effort if isinstance(effort, str) and effort in VALID_THOUGHT_LEVELS else "",
             )
@@ -530,6 +540,7 @@ async def prepare_host_turn(
         effort=effort,
         snapshot=snapshot,
         allow_builtins=allow_builtins,
+        native_sender_hash=native_sender_hash,
         request=request,
         request_fingerprint=request_fingerprint,
         continuation=continuation,

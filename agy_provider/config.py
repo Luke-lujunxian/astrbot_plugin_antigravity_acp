@@ -13,11 +13,9 @@ EXPLICIT_THOUGHT_LEVELS = ("low", "medium", "high", "xhigh")
 VALID_THOUGHT_LEVELS = ("default", *EXPLICIT_THOUGHT_LEVELS)
 
 
-@dataclass(frozen=True)
-class AdminBuiltins:
-    """Bind elevated tool access to one verified sender within a session."""
-
-    sender_hash: str = field(repr=False)
+def valid_umo(value: object) -> bool:
+    return (isinstance(value, str) and value.isprintable() and value.count(":") == 2
+            and "*" not in value and " " not in value and all(value.split(":")))
 
 
 @dataclass(frozen=True)
@@ -38,6 +36,7 @@ class Settings:
     history_bytes: int = 160000
     max_output_bytes: int = 4194304
     enable_tools: bool = False
+    experimental_native_agent: bool = False
     admin_builtin_sessions: tuple[str, ...] = field(default=(), repr=False)
     builtin_read_file: str = "deny"
     builtin_search_web: str = "deny"
@@ -99,6 +98,7 @@ class Settings:
         defaults = cls()
         for key in (
             "enable_tools",
+            "experimental_native_agent",
             "enable_images",
             "auth_bridge",
             "experimental_session_resume",
@@ -110,14 +110,10 @@ class Settings:
                 raise AgyError("CONFIG", f"{key} 必须是布尔值。")
             parsed[key] = value
         sessions = values.get("admin_builtin_sessions", ())
-        if not isinstance(sessions, (list, tuple)) or any(
-            not isinstance(item, str) or "*" in item
-            or len(parts := item.strip().split(":", 2)) != 3
-            or not all(part.strip() for part in parts)
-            for item in sessions
-        ):
-            raise AgyError("CONFIG", "admin_builtin_sessions 必须是完整的会话 UMO 列表，不支持通配符。")
-        parsed["admin_builtin_sessions"] = tuple(item.strip() for item in sessions)
+        if (not isinstance(sessions, (list, tuple)) or not all(map(valid_umo, sessions))
+                or len(set(sessions)) != len(sessions)):
+            raise AgyError("CONFIG", "admin_builtin_sessions 须为不重复的三段完整 UMO 列表，禁止空白与通配符。")
+        parsed["admin_builtin_sessions"] = tuple(sessions)
         read_policy = values.get("builtin_read_file", "deny")
         if read_policy not in ("deny", "allow_once"):
             raise AgyError("CONFIG", "builtin_read_file 应为 deny/allow_once。")

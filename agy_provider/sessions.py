@@ -14,7 +14,7 @@ from astrbot.api import logger
 
 from .auth import bridge_auth
 from .builtin_tools import BuiltinDenied, is_known_builtin, supports_read
-from .config import AdminBuiltins, Settings
+from .config import Settings
 from .errors import AgyError, classified_error
 from .failure_guard import FailureGuard, ProbeLease
 from .messages import (
@@ -27,6 +27,7 @@ from .messages import (
     tool_continuation_tail,
 )
 from .models import catalog, select
+from .native_agent import NativeAgentBroker
 from .paths import remove_tree_robust, windows_long_path
 from .process import (
     LaunchInfo,
@@ -87,7 +88,9 @@ class Session:
     client: AcpClient | None = None
     broker: ToolBroker | None = None
     tool_hash: str = ""
-    allow_builtins: bool | AdminBuiltins = False
+    allow_builtins: bool = False
+    native_agent_enabled: bool = False
+    native_sender_hash: str = field(default="", repr=False)
     home: Path | None = None
     system_hash: str = ""
     system_structured: bool = False
@@ -137,7 +140,7 @@ class Session:
     def _save_home(self, record):
         store, home = self._resume_store, self.home
         scrub_auth_file(home)
-        if (record.expires_at <= time.time()
+        if (self.native_agent_active or record.expires_at <= time.time()
                 or current_epoch(self._auth_data_root) != record.auth_epoch
                 or verify_persisted_home(store.root, record.slot_id) != home
                 or file_sha256(home / "workspace" / "AGENTS.md") != record.agents_md_hash
@@ -192,6 +195,10 @@ class Session:
         self.last_discard_wall = 0.0
         self._resume_store = self._auth_data_root = None
         self.home = None
+
+    @property
+    def native_agent_active(self) -> bool:
+        return bool(self.native_sender_hash)
 
     @property
     def expected(self) -> list[str]:
@@ -262,6 +269,8 @@ class Session:
             self.model = ""
             self.effort = ""
             self.tool_hash = ""
+            self.native_sender_hash = ""
+            self.native_agent_enabled = False
             self.finalization_signal = None
             self.timed_out_tool = None
             self.cli_identity = None
@@ -458,7 +467,7 @@ class Runtime:
     ) -> None:
         if session:
             session.clear_checkpoint()
-        if self.resume_enabled and key:
+        if key and (self.resume_enabled or (strict and session and session.native_agent_active)):
             try:
                 await self._run_disk(
                     self.resume_store.delete, _resume_key(key),
@@ -483,7 +492,7 @@ class Runtime:
                     session.last_discard_wall = max(session.last_discard_wall, float(max_updated_at))
 
     def build_resume_record(self, session, key, provider_id) -> PersistedSessionRecord | None:
-        if (not self.resume_enabled or not key or not session.persisted_slot_id
+        if (session.native_agent_active or not self.resume_enabled or not key or not session.persisted_slot_id
                 or not session.client or not is_safe_session_id(getattr(session.client, "session_id", None))
                 or not session.cli_identity or not session.agents_md_hash
                 or not 1 <= len(session.host_expected) <= MAX_HOST_EXPECTED_HASHES):
@@ -527,7 +536,8 @@ class Runtime:
 
     def checkpoint_resumable(self, session, key, provider_id) -> None:
         session.clear_checkpoint()
-        if (not self.resume_enabled or not session.persistable or session.temporary or session.retire_on_release
+        if (session.native_agent_active or not self.resume_enabled or not session.persistable
+                or session.temporary or session.retire_on_release
                 or session.timed_out_tool is not None or session.finalization_signal is not None
                 or (session.broker and (session.broker.delivery_uncertain
                                         or getattr(session.broker, "pending", None)
@@ -820,11 +830,12 @@ class Runtime:
         system: str,
         snapshot=None,
         *,
-        allow_builtins: bool | AdminBuiltins = False,
+        allow_builtins: bool = False,
+        native_sender_hash: str = "",
     ) -> dict:
         async with session.lifecycle:
             return await self._open_unlocked(
-                session, system, snapshot, allow_builtins=allow_builtins
+                session, system, snapshot, allow_builtins=allow_builtins, native_sender_hash=native_sender_hash,
             )
 
     async def _open_unlocked(
@@ -833,7 +844,8 @@ class Runtime:
         system: str,
         snapshot=None,
         *,
-        allow_builtins: bool | AdminBuiltins = False,
+        allow_builtins: bool = False,
+        native_sender_hash: str = "",
     ) -> dict:
         start_epoch = self.model_epoch
         session.auth_generation = self.auth_generation
@@ -857,10 +869,14 @@ class Runtime:
             raise AgyError("CLOSED", "插件已停用。")
         if session.retire_on_release or session.auth_generation != self.auth_generation:
             raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
+        if native_sender_hash:
+            if not (self.settings.experimental_native_agent and self.settings.enable_tools
+                    and is_sha256_hex(native_sender_hash) and not allow_builtins):
+                raise AgyError("TOOL_CONTEXT", "完整 Agent 模式与当前工具策略不匹配。")
+            session.native_sender_hash = native_sender_hash
         flags = self._tool_flags(info, snapshot, allow_builtins)
         has_mcp, read_allowed, search_allowed = flags
-        admin_tools = isinstance(allow_builtins, AdminBuiltins) and self.settings.enable_tools
-        tools_mode = any(flags) or admin_tools
+        tools_mode = any(flags) or session.native_agent_active
 
         def create_home():
             if session.home is None:
@@ -868,7 +884,7 @@ class Runtime:
             populate_home(
                 session.home, system, tools_mode=tools_mode, settings=self.settings,
                 read_allowed=read_allowed, search_allowed=search_allowed, has_mcp=has_mcp,
-                admin_tools=admin_tools,
+                native_agent=session.native_agent_active,
             )
             if session.persisted_slot_id:
                 session.agents_md_hash = file_sha256(session.home / "workspace" / "AGENTS.md") or ""
@@ -880,7 +896,7 @@ class Runtime:
 
         try:
             # 管理员权限绑定当前发送者，仅在内存复用。仍须在发包前撤销同一会话的旧检查点。
-            if self.resume_enabled and session.persistable and not session.temporary and not admin_tools:
+            if self.resume_enabled and session.persistable and not session.temporary and not session.native_agent_active:
                 await _join_owned(asyncio.create_task(allocate()))
             await self._run_disk(create_home)
             if self.stopped:
@@ -944,11 +960,10 @@ class Runtime:
         if record and not client.supports_resume:
             raise AgyError("UNSUPPORTED", "当前 CLI 未声明会话恢复能力。")
         servers = []
-        admin_tools = isinstance(allow_builtins, AdminBuiltins) and self.settings.enable_tools
-        if any(flags) or admin_tools:
-            broker = session.broker = ToolBroker(
-                snapshot or ToolSnapshot(None), self.settings, admin_tools=admin_tools,
-            )
+        session.native_agent_enabled = self.settings.experimental_native_agent
+        if any(flags) or session.native_agent_active:
+            broker_type = NativeAgentBroker if session.native_agent_active else ToolBroker
+            broker = session.broker = broker_type(snapshot or ToolSnapshot(None), self.settings)
             if read_allowed and client.verified_read:
                 broker.read_workspace = workspace
             broker.client = client
@@ -982,7 +997,7 @@ class Runtime:
         self, session, key, provider_id, request, model, effort, snapshot, *,
         allow_builtins, tombstone, select_fn,
     ):
-        if isinstance(allow_builtins, AdminBuiltins):
+        if session.native_agent_active:
             return None
         if not self.can_try_resume(key, tombstone) or session.temporary or not session.persistable:
             return None
@@ -1208,7 +1223,8 @@ class Runtime:
         request_fingerprint: str | None = None,
         continuation: bool = False,
         claimed_half_open: ProbeLease | None = None,
-        allow_builtins: bool | AdminBuiltins = False,
+        allow_builtins: bool = False,
+        native_sender_hash: str = "",
         host_signal: asyncio.Event | None = None,
         finalizing: bool = False,
         late_tool_result: bool = False,
@@ -1231,6 +1247,7 @@ class Runtime:
             continuation=continuation,
             claimed_half_open=claimed_half_open,
             allow_builtins=allow_builtins,
+            native_sender_hash=native_sender_hash,
             host_signal=host_signal,
             finalizing=finalizing,
             late_tool_result=late_tool_result,

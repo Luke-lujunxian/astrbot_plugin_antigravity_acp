@@ -13,6 +13,8 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
   const {$, badge, el} = dom;
   const renderPreview = mountToolPreview({Option, dom, store, isToolReloadRequired});
   let toolPolicyServer = null, toolPolicyDraft = {}, toolPolicyDirty = false, toolPolicySaving = false;
+  let nativeDraft = null;
+  const nativeSwitch = $("native-agent-switch");
   let toolPolicyFeedback = {message: "", kind: ""}, toolPolicyRenderSig = "";
 
   function isToolEditable(tool) {
@@ -48,7 +50,8 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
 
   function recomputeToolPolicyDirty() {
     const tools = Array.isArray(toolPolicyServer?.tools) ? toolPolicyServer.tools : [];
-    toolPolicyDirty = tools.some(t => isToolEditable(t) && toolPolicyDraft[t.id] !== t.policy);
+    if (nativeDraft === toolPolicyServer?.saved_experimental_native_agent) nativeDraft = null;
+    toolPolicyDirty = nativeDraft !== null || tools.some(t => isToolEditable(t) && toolPolicyDraft[t.id] !== t.policy);
   }
 
   function syncToolPolicyFromServer(policyData) {
@@ -65,7 +68,7 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
       return;
     }
     toolPolicyServer = policyData;
-    if (!toolPolicyDirty && !toolPolicySaving) {
+    if (!toolPolicyDirty || nativeDraft !== null) {
       const nextDraft = {};
       for (const tool of policyData.tools) {
         if (isToolEditable(tool)) nextDraft[tool.id] = tool.policy;
@@ -89,6 +92,27 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
 
     const busy = store.actionPending || store.resyncing || Boolean(store.setup?.busy) || activeLogin(store.setup?.login);
     const policy = toolPolicyServer;
+
+    const loaded = policy?.experimental_native_agent;
+    const saved = policy?.saved_experimental_native_agent;
+    const known = typeof loaded === "boolean" && typeof saved === "boolean";
+    const editingNative = nativeDraft !== null;
+    const ordinaryLocked = loaded === true || editingNative;
+    const ordinaryDirty = !editingNative && toolPolicyDirty;
+    const enabled = known && (nativeDraft ?? saved);
+    nativeSwitch.disabled = !known || ordinaryDirty || busy || Boolean(toolPolicySaving) || !store.setup?.csrf;
+    nativeSwitch.setAttribute("aria-checked", String(enabled));
+    $("native-agent-state").textContent = !known ? t("状态未知") : enabled ? t("开启") : t("关闭");
+    const status = $("native-agent-status");
+    let message = "";
+    if (!known) message = t("状态未知");
+    else if (ordinaryDirty) message = t("请先保存或重置普通策略");
+    else if (saved !== loaded) message = t("已保存，重载插件后生效");
+    else if (loaded && policy.enable_tools === false) message = t("实验模式已开启，但工具总闸关闭");
+    else if (loaded) message = t("实验会话使用完整权限");
+    status.className = loaded || !known || loaded !== saved ? "alert alert-warn" : "hint-text";
+    status.textContent = message;
+    status.hidden = !message;
 
     // 保存反馈区
     if (toolPolicyFeedback.message) {
@@ -130,7 +154,7 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
       masterAlert.hidden = true;
     }
 
-    if (policy.reload_required) {
+    if (policy.reload_required && (!known || saved === loaded || policy.tools.some(row => row.reload_required))) {
       reloadAlert.textContent = t("已保存新的内置工具策略，请重载插件使其生效。");
       reloadAlert.hidden = false;
     } else {
@@ -139,12 +163,13 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
 
     const tools = Array.isArray(policy.tools) ? policy.tools : [];
     const hasEditable = tools.some(isToolEditable);
-    actionsEl.hidden = !hasEditable;
-    resetBtn.disabled = !toolPolicyDirty || toolPolicySaving;
-    saveBtn.disabled = !toolPolicyDirty || toolPolicySaving || busy || !store.setup?.csrf;
-    saveBtn.textContent = toolPolicySaving ? t("保存中…") : t("保存策略");
+    actionsEl.hidden = !hasEditable && !editingNative;
+    resetBtn.disabled = !toolPolicyDirty || Boolean(toolPolicySaving);
+    saveBtn.disabled = !toolPolicyDirty || Boolean(toolPolicySaving) || busy || !store.setup?.csrf
+      || (editingNative ? !known : ordinaryLocked);
+    saveBtn.textContent = toolPolicySaving ? t("保存中…") : editingNative ? t("保存实验开关") : t("保存策略");
 
-    const sig = JSON.stringify([getLanguage(), policy, toolPolicyDraft, toolPolicySaving, busy]);
+    const sig = JSON.stringify([getLanguage(), policy, toolPolicyDraft, toolPolicySaving, busy, ordinaryLocked]);
     if (toolPolicyRenderSig === sig) return;
     toolPolicyRenderSig = sig;
 
@@ -241,7 +266,7 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
           sw.setAttribute("role", "switch");
           sw.setAttribute("aria-checked", String(isOn));
           sw.setAttribute("aria-label", t("{0}开关", [name]));
-          sw.disabled = toolPolicySaving || busy;
+          sw.disabled = ordinaryLocked || toolPolicySaving || busy;
           const thumb = el("span", "tool-switch-thumb");
           thumb.setAttribute("aria-hidden", "true");
           sw.append(thumb);
@@ -264,7 +289,7 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
             btn.classList.toggle("is-active", active);
             if (active && choice === "allow_once" && tool.risk === "high") btn.classList.add("is-danger");
             btn.setAttribute("aria-pressed", String(active));
-            btn.disabled = toolPolicySaving || busy;
+            btn.disabled = ordinaryLocked || toolPolicySaving || busy;
             btn.addEventListener("click", () => {
               toolPolicyDraft[tool.id] = choice;
               recomputeToolPolicyDirty();
@@ -333,17 +358,19 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
     if (!store.isLive() || store.resyncing || store.actionPending || !store.setup?.csrf || !toolPolicyServer || toolPolicySaving || !toolPolicyDirty) return;
     const tools = Array.isArray(toolPolicyServer.tools) ? toolPolicyServer.tools : [];
     const payload = {csrf: store.setup.csrf};
-    let count = 0;
+    if (nativeDraft !== null) {
+      if (typeof toolPolicyServer.saved_experimental_native_agent !== "boolean") return;
+      payload.experimental_native_agent = nativeDraft;
+    } else if (toolPolicyServer.experimental_native_agent) return;
     for (const tool of tools) {
-      if (isToolEditable(tool)) {
+      if (nativeDraft === null && isToolEditable(tool)) {
         const nextVal = toolPolicyDraft[tool.id] ?? tool.policy;
         if (nextVal !== tool.policy) {
           payload[tool.id] = nextVal;
-          count++;
         }
       }
     }
-    if (!count) return;
+    if (Object.keys(payload).length === 1) return;
 
     const write = store.ticket();
     store.advanceWrite();
@@ -365,6 +392,7 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
         if (isToolEditable(tool)) nextDraft[tool.id] = tool.policy;
       }
       toolPolicyDraft = nextDraft;
+      nativeDraft = null;
       toolPolicyDirty = false;
       toolPolicyFeedback = {
         message: saved.reload_required ? t("工具策略已保存，请重载插件使其生效。") : t("工具策略已保存。"),
@@ -412,11 +440,19 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
       if (isToolEditable(tool)) nextDraft[tool.id] = tool.policy;
     }
     toolPolicyDraft = nextDraft;
+    nativeDraft = null;
     toolPolicyDirty = false;
     toolPolicyFeedback = {message: "", kind: ""};
     renderToolPolicy();
   }
 
+  nativeSwitch.onclick = () => {
+    if (nativeSwitch.disabled) return;
+    nativeDraft = !(nativeDraft ?? toolPolicyServer.saved_experimental_native_agent);
+    toolPolicyFeedback = {message: "", kind: ""};
+    recomputeToolPolicyDirty();
+    renderToolPolicy();
+  };
   $("tool-policy-save").onclick = saveToolPolicy;
   $("tool-policy-reset").onclick = resetToolPolicyDraft;
   function invalidatePolicy({clear = false} = {}) {
@@ -424,6 +460,7 @@ export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
     if (clear) {
       toolPolicyServer = null;
       toolPolicyDraft = {};
+      nativeDraft = null;
       toolPolicyDirty = false;
       toolPolicyFeedback = {message: "", kind: ""};
       toolPolicyRenderSig = "";

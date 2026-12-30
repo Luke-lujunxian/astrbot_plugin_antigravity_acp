@@ -249,6 +249,7 @@ class AgyProvider(Provider):
                 request_fingerprint=turn_ctx.request_fingerprint,
                 claimed_half_open=turn_ctx.claimed_half_open,
                 allow_builtins=turn_ctx.allow_builtins,
+                native_sender_hash=turn_ctx.native_sender_hash,
                 queue_deadline=turn_ctx.queue_deadline,
                 finalizing=turn_ctx.finalizing,
                 entry_owner=entry_owner,
@@ -269,6 +270,7 @@ class AgyProvider(Provider):
                 host_signal=signal,
                 claimed_half_open=turn_ctx.claimed_half_open,
                 allow_builtins=turn_ctx.allow_builtins,
+                native_sender_hash=turn_ctx.native_sender_hash,
                 queue_deadline=turn_ctx.queue_deadline,
             )
         events = abortable(source, signal)
@@ -362,7 +364,7 @@ class AgyProvider(Provider):
                 raise
             # 运行时已退休失败会话并记录用量，交付本地终态提示后允许用户继续提问。
             notice = format_builtin_denied_notice(
-                exc, has_tools=bool(turn_ctx.snapshot.tools or turn_ctx.allow_builtins),
+                exc, has_tools=bool(turn_ctx.snapshot.tools or turn_ctx.allow_builtins or turn_ctx.native_sender_hash),
             )
             done_seen = True
             if streaming:

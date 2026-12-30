@@ -58,7 +58,7 @@ export const zh = {
   "ui56": "状态未知",
   "ui57": "未保存",
   "ui58": "实例模式 →",
-  "ui59": "AstrBot 负责审批宿主工具。下方是普通会话策略，保存后请重载插件。插件配置中的 admin_builtin_sessions 允许指定会话的管理员使用全部已登记的原生工具，包括终端和文件写入。",
+  "ui59": "AstrBot 审批宿主工具。下方为普通会话策略，重载后生效。",
   "ui60": "恢复已保存",
   "ui61": "保存策略",
   "ui62": "设置进度",
@@ -129,7 +129,14 @@ export const zh = {
   "ui129": "稍后",
   "ui130": "确认",
   "ui131": "未能保存确认，请刷新页面核对状态后再试。",
-  "ui132": "近 24h 实发 {0} · 峰值/时 {1} · 重试 {2} · 风险信号 {3}"
+  "ui132": "近 24h 实发 {0} · 峰值/时 {1} · 重试 {2} · 风险信号 {3}",
+  "ui133": "实验性：完整 AGY Agent 模式",
+  "ui134": "仅管理员可用，需开启工具总闸，重载后生效。",
+  "ui135": "自动批准原生工具（含终端、写文件），请仅在可信私聊开启。",
+  "ui136": "请先保存或重置普通策略",
+  "ui137": "已保存，重载插件后生效",
+  "ui138": "实验模式已开启，但工具总闸关闭",
+  "ui139": "实验会话使用完整权限"
 };
 export const en = {
   "ui1": "Connecting…",
@@ -190,7 +197,7 @@ export const en = {
   "ui56": "Status unknown",
   "ui57": "Unsaved",
   "ui58": "Instance modes →",
-  "ui59": "AstrBot handles approval for host tools. These rules apply to ordinary sessions after reload. The admin_builtin_sessions plugin setting lets administrators use all registered native tools, including shell and file writes, in listed sessions.",
+  "ui59": "AstrBot approves host tools. Ordinary session rules below apply after reload.",
   "ui60": "Restore saved settings",
   "ui61": "Save policy",
   "ui62": "Setup progress",
@@ -261,9 +268,25 @@ export const en = {
   "ui129": "Later",
   "ui130": "Confirm",
   "ui131": "Could not save your confirmation. Refresh the page and check the status before trying again.",
-  "ui132": "Last 24h · Sent {0} · Peak/hour {1} · Retry turns {2} · Risk signals {3}"
+  "ui132": "Last 24h · Sent {0} · Peak/hour {1} · Retry turns {2} · Risk signals {3}",
+  "ui133": "Experimental full AGY Agent mode",
+  "ui134": "Verified admins only. Requires tools and reload.",
+  "ui135": "Auto-approves native tools like shell and file writes. Use only in trusted private chats.",
+  "ui136": "Save or reset ordinary rules first",
+  "ui137": "Saved. Reload plugin to apply",
+  "ui138": "Experimental mode on, but tools are off",
+  "ui139": "Full native access for experimental sessions"
 };
 export const messages = {
+  [zh.ui136]: en.ui136,
+  [zh.ui137]: en.ui137,
+  [zh.ui138]: en.ui138,
+  [zh.ui139]: en.ui139,
+  "保存实验开关": "Save experimental mode",
+  "完整 Agent 开关变更": "Full Agent setting changed",
+  "完整 Agent 模式切换": "Full Agent mode changed",
+  "完整 Agent 管理员变更": "Full Agent administrator changed",
+  "普通模式预览": "Ordinary mode preview",
   "账号受限或使用违规": "Account restriction or policy violation",
   "请停止重试，在官方客户端核对账号状态与服务条款。": "Stop retrying and check your account status and terms in the official client.",
   "当前地区不受支持，请核对官方服务可用范围。": "Check official availability. This region is unsupported.",

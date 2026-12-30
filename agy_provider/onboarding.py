@@ -559,24 +559,37 @@ class Onboarding:
 
     def policy(self):
         config = self.config or {}
-        return tool_policy(
+        policy = tool_policy(
             self.settings, config.get("builtin_read_file", self.settings.builtin_read_file),
             self._read_supported(), config.get("builtin_search_web", self.settings.builtin_search_web),
         )
 
+        loaded = self.settings.experimental_native_agent
+        saved = config.get("experimental_native_agent", loaded)
+        policy.update(experimental_native_agent=loaded, saved_experimental_native_agent=saved)
+        policy["reload_required"] |= saved is not loaded
+        return policy
+
     def save_policy(self, data):
         changes = data.keys() - {"csrf"}
-        if ("csrf" not in data or not changes or changes - {"read_file", "search_web"}
+        native = "experimental_native_agent"
+        if native in changes:
+            if data.keys() != {"csrf", native} or type(data[native]) is not bool:
+                raise AgyError("CONFIG", "请单独保存完整 Agent 模式开关。")
+            updates = {native: data[native]}
+        elif (self.settings.experimental_native_agent or "csrf" not in data
+                or not changes or changes - {"read_file", "search_web"}
                 or ("read_file" in changes and data["read_file"] not in ("deny", "allow_once"))
                 or ("search_web" in changes and data["search_web"] not in ("deny", "allow"))):
             raise AgyError("CONFIG", "工具策略参数无效。")
-        if data.get("read_file") == "allow_once" and not self._read_supported():
-            raise AgyError("UNSUPPORTED", "请先完成受支持 CLI 的版本检测。")
+        else:
+            if data.get("read_file") == "allow_once" and not self._read_supported():
+                raise AgyError("UNSUPPORTED", "请先完成受支持 CLI 的版本检测。")
+            updates = {f"builtin_{name}": data[name] for name in changes}
         config = self.config
         save = getattr(config, "save_config", None)
         if not callable(save):
             raise RuntimeError("无法保存插件配置。")
-        updates = {f"builtin_{name}": data[name] for name in ("read_file", "search_web") if name in changes}
         previous = {key: config[key] for key in updates if key in config}
         try:
             config.update(updates)
@@ -999,7 +1012,11 @@ class Onboarding:
                 if (request.content_type or "").split(";", 1)[0].strip().lower() != "application/json":
                     raise AgyError("CONFIG", "此操作需要 JSON 请求。")
                 raw = await _request_raw(request)
-                parser = {"session-rebuild": _rebuild_body, "risk-ack": _risk_body}.get(action, _parse_json_data)
+                parser = {
+                    "session-rebuild": _rebuild_body,
+                    "risk-ack": _risk_body,
+                    "tool-policy": _strict_json,
+                }.get(action, _parse_json_data)
                 data = parser(raw)
                 if (
                     not isinstance(data, dict)

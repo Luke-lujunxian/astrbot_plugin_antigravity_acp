@@ -691,11 +691,12 @@ class AcpClient:
         if not isinstance(kind, str):
             raise AgyError("PROTOCOL", "ACP 通知类型无效。")
         if kind in ("tool_call", "tool_call_update"):
-            is_search = (
-                self.tool_broker.is_search_call(update) if self.tool_broker is not None
-                else update.get("name") == "search_web"
-            )
-            if is_search:
+            broker = self.tool_broker
+            if broker is None:
+                auto_possible = update.get("name") == "search_web"
+            else:
+                auto_possible = getattr(broker, "may_auto_execute", broker.is_search_call)(update)
+            if auto_possible:
                 self.auto_builtin_possible = True
                 if self.on_auto_builtin is not None:
                     self.on_auto_builtin()

@@ -433,6 +433,33 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private", str(response))
         self.assertEqual(self.service.config["builtin_read_file"], "allow_once")
 
+    async def test_native_mode_saved_separately_and_loaded_policy_locked(self):
+        from tests.test_main_init import FakePluginConfig
+
+        key = "experimental_native_agent"
+        saved = "saved_experimental_native_agent"
+        self.service.config = FakePluginConfig({"admin_builtin_sessions": ["qq:GroupMessage:42"]})
+        data = {"csrf": self.service.csrf, key: True}
+        duplicate = json.dumps(data).replace(f'"{key}": true', f'"{key}": false, "{key}": true')
+        self.assert_web_error(await self.call("tool-policy", raw=duplicate.encode()), 400, "CONFIG")
+        for change in ({key: 1}, {key: "true"}, {"read_file": "deny"}, {"admin_builtin_sessions": []}):
+            self.assert_web_error(await self.call("tool-policy", data | change), 400, "CONFIG")
+        self.assertEqual(self.service.config.save_calls, 0)
+        policy = (await self.call("tool-policy", data))["data"]
+        self.assertNotIn("GroupMessage", str(policy))
+        self.assertEqual((policy[key], policy[saved], policy["reload_required"]), (False, True, True))
+        self.service.settings = Settings.from_dict(self.service.config)
+        policy = (await self.call("status"))["data"]["tool_policy"]
+        self.assertEqual((policy[key], policy[saved], policy["reload_required"]), (True, True, False))
+        self.assert_web_error(await self.call("tool-policy", {"csrf": self.service.csrf, "search_web": "allow"}),
+                              400, "CONFIG")
+        self.service.config.save_error = OSError()
+        self.assert_web_error(await self.call("tool-policy", data | {key: False}), 500, "INTERNAL")
+        self.assertIs(self.service.config[key], True)
+        self.service.config.save_error = None
+        policy = (await self.call("tool-policy", data | {key: False}))["data"]
+        self.assertEqual((policy[key], policy[saved], policy["reload_required"]), (True, False, True))
+
     async def test_search_policy_is_experimental_and_reload_applies_it(self):
         from tests.test_main_init import FakePluginConfig
 

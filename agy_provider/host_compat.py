@@ -54,7 +54,8 @@ _replay_scope: ContextVar[Any] = ContextVar("agy_replay_scope", default=None)
 def current_admin_sender(provider, signal, session_id) -> str | None:
     """Verify the sender against the active native runner, never provider kwargs."""
     scope = _replay_scope.get()
-    if scope is None or not isinstance(signal, asyncio.Event) or signal.is_set():
+    if (not scope or scope.get("blocked") is not None or scope.get("active") is False
+            or not isinstance(signal, asyncio.Event) or signal.is_set()):
         return None
     runner = scope["runner"]
     if (
@@ -68,7 +69,7 @@ def current_admin_sender(provider, signal, session_id) -> str | None:
     permissions = getattr(context, "permissions", None)
     if (
         getattr(event, "unified_msg_origin", None) != session_id
-        or getattr(event, "event_kind", "message") != "message"
+        or getattr(event, "event_kind", None) != "message"
         or getattr(event, "get_extra", lambda key: None)("_api_key_allow_admin_role") is False
         or (permissions is not None and getattr(permissions, "is_admin", None) is not True)
     ):
@@ -185,12 +186,14 @@ def _install_replay_guard(runner_cls, state):
                 while True:
                     # Set/reset around each advance, never across a yield:
                     # hosts may advance a generator from different tasks.
+                    scope["active"] = True
                     token = _replay_scope.set(scope)
                     try:
                         response = await anext(source)
                     except StopAsyncIteration:
                         return
                     finally:
+                        scope["active"] = False
                         _replay_scope.reset(token)
                     if scope["blocked"] is not None:
                         self.provider = scope["provider"]
