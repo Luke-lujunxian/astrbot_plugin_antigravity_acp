@@ -123,6 +123,14 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider.runtime.telemetry.history[-1]["tool_calls"], 2)
         tools = (await broker.dispatch({"method": "tools/list"}))["tools"]
         self.assertEqual({t["name"]: "_meta" in t for t in tools}, {"generate_image": False, "spawn_agent": True})
+        with patch("agy_provider.sessions.logger") as audit:
+            self.assertIs((await ask("native-subagent-progress")).broker, broker)
+            self.assertEqual(history[-1]["content"], "invoke_subagent succeeded")
+            audit.warning.assert_any_call("AGY 原生工具审计 tool=%s rule=%s", "invoke_subagent", "expected_pending")
+            self.assertIs((await ask("native-subagent-completed")).broker, broker)
+            self.assertEqual(history[-1]["content"], "completed without permission")
+            audit.warning.assert_any_call("AGY 原生工具审计 tool=%s rule=%s", "invoke_subagent", "execution_before_grant")
+            self.assertNotIn("synthetic", str(audit.warning.call_args_list))
         self.assertIs((await ask("admin-native")).broker, broker)
         admin = False
         self.assertFalse((await ask("echo")).native_agent_active)
@@ -317,7 +325,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await ask(origin=event.unified_msg_origin))[1])
             self.assertEqual(warn.call_args.args[-1], "outside_admin_builtin_sessions")
 
-    def test_native_permission_requires_matching_pending_call_and_one_budget_slot(self):
+    def test_native_permission_requires_observed_id_and_one_budget_slot(self):
         broker = NativeAgentBroker(
             ToolSnapshot(),
             Settings(enable_tools=True, tool_max_calls=1, experimental_native_agent=True),
@@ -331,23 +339,15 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
             sessionUpdate="tool_call",
         )
         broker.observe(call)
-        for change in (
-            dict(name="write_file"),
-            dict(rawInput={}),
-            dict(args={}),
-            dict(toolCallId="other"),
-            dict(status="in_progress"),
-        ):
-            self.assertFalse(
-                broker.authorize_permission(call | change, verified_read=False)
-            )
-        self.assertFalse(broker.authorize_permission({k: v for k, v in call.items() if k != "rawInput"}))
+        for change in (dict(name="write_file"), dict(toolCallId="other"), dict(status="completed")):
+            self.assertFalse(broker.authorize_permission(call | change))
+        for change in (dict(rawInput={}), dict(args={}), dict(status="in_progress")):
+            self.assertTrue(broker.authorize_permission(call | change))
+        self.assertTrue(broker.authorize_permission({k: v for k, v in call.items() if k != "rawInput"}))
         broker.record_permission_denial(call)
-        self.assertFalse(broker.authorize_permission(call, verified_read=False))
-        with self.assertRaises(BuiltinDenied):
-            broker.observe(
-                call | dict(status="completed", sessionUpdate="tool_call_update")
-            )
+        self.assertFalse(broker.authorize_permission(call))
+        broker.observe(call | dict(status="completed", sessionUpdate="tool_call_update"))
+        self.assertIn(("run_command", "execution_after_denial"), broker.native_warnings)
         second = call | dict(toolCallId="two")
         broker.observe(second)
         self.assertTrue(broker.budget_exhausted)
@@ -360,10 +360,11 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         broker.turn_active = True
         self.assertFalse(broker.budget_exhausted)
         self.assertIsNone(broker.empty_turn_notice())
-        with self.assertRaises(BuiltinDenied):
-            broker.observe(call)
-        with self.assertRaises(BuiltinDenied):
-            broker.observe(call | dict(name=" ", toolCallId="three"))
+        broker.observe(call)
+        self.assertIn(("run_command", "id_replay"), broker.native_warnings)
+        self.assertFalse(broker.authorize_permission(call))
+        broker.observe(call | dict(name=" ", toolCallId="three"))
+        self.assertTrue(broker.authorize_permission(call | dict(toolCallId="three")))
 
     async def test_empty_scope_master_switch_and_failure_after_stdio_native_side_effects(self):
         self.enterContext(fake_cli_controls())
@@ -539,62 +540,49 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
                          sessionUpdate="tool_call", status="pending")
         self.progress = dict(sessionUpdate="tool_call_update", toolCallId="one", status="in_progress")
 
-    def test_preview_can_add_fields_only_on_first_pending(self):
+    def test_permission_freezes_final_args_despite_preview_changes(self):
         partial = {"options": {"size": 1}}
-        full = {**partial, "task": "synthetic"}
+        full = {"options": {"size": 2}, "task": "synthetic"}
         call = self.call | {"name": "invoke_subagent", "rawInput": full}
-        start = call | {"status": "in_progress", "rawInput": partial}
-        pending = self.progress | {"status": "pending"}
-        self.broker.observe(start)
-        self.assertFalse(self.broker.authorize_permission(call))
-        for changed in ({}, {"options": {"size": True}}, {"options": {"size": 1, "extra": 2}}):
-            with self.assertRaisesRegex(BuiltinDenied, "preview_args_changed"):
-                self.broker.observe(pending | {"args": changed})
-        with self.assertRaisesRegex(BuiltinDenied, "invalid_args"):
-            self.broker.observe(pending | {"args": partial, "rawInput": full})
-        self.broker.observe(pending | {"args": full})
-        self.assertEqual(self.broker.count, 1)
-        self.assertFalse(self.broker.authorize_permission(call | {"rawInput": partial}))
-        with self.assertRaisesRegex(BuiltinDenied, "args_changed"):
-            self.broker.observe(pending | {"rawInput": {**full, "extra": 1}})
+        self.broker.observe(call | {"status": "in_progress", "rawInput": partial})
+        self.broker.observe(self.progress | {"args": {"options": {}}})
+        self.broker.observe(self.progress | {"status": "pending", "args": partial, "rawInput": {}})
+        self.assertTrue(self.broker.authorize_permission(call))
         self.broker.record_permission_grant(call)
-        self.assertFalse(self.broker.authorize_permission(call))
-        with self.assertRaisesRegex(BuiltinDenied, "args_changed"):
-            self.broker.observe(self.progress | {"args": partial})
+        self.broker.observe(self.progress | {"args": partial})
         self.broker.observe(self.progress | {"status": "completed", "args": full})
+        self.assertEqual(self.broker.native_calls["one"].args_hash, digest(full))
+        self.assertFalse(self.broker.authorize_permission(call))
+        for rule in ("preview_args_changed", "invalid_args", "permission_args_changed", "args_changed"):
+            self.assertIn(("invoke_subagent", rule), self.broker.native_warnings)
+        self.called.assert_called_once_with(observed=True)
 
-    def test_preview_without_args_requires_observed_object_before_grant(self):
-        start = self.call | {"status": "in_progress", "name": "generate_image"}
-        del start["rawInput"]
-        pending = self.progress | {"status": "pending"}
-        for change in ({"args": None}, {"rawInput": []}, {"name": "search_web"}, {"status": "pending"}):
-            with self.assertRaises(BuiltinDenied):
-                self.broker.observe(start | change)
-        self.called.reset_mock()
-        self.broker.observe(start)
-        with self.assertRaisesRegex(BuiltinDenied, "invalid_args"):
-            self.broker.observe(pending)
-        self.assertFalse(self.broker.authorize_permission(start | {"status": "pending"}))
-        self.broker.observe(pending | {"rawInput": {}})
-        self.broker.record_permission_grant(start | {"status": "pending", "args": {}})
+    def test_preview_without_args_or_name_can_be_completed_at_grant(self):
+        self.broker.observe(self.progress | {"sessionUpdate": "tool_call"})
+        self.broker.observe(self.progress | {"rawInput": []})
+        permission = self.call | {"name": "generate_image", "status": "in_progress"}
+        self.assertTrue(self.broker.authorize_permission(permission))
+        self.broker.record_permission_grant(permission)
+        native = self.broker.native_calls["one"]
+        self.assertEqual((native.name, native.args_hash), ("generate_image", digest({"test": 1})))
         self.called.assert_called_once()
 
     def test_preview_denial_diagnostics_and_replay(self):
         start = self.call | {"status": "in_progress", "name": "private\nvalue", "rawInput": {}}
         self.broker.observe(start)
         self.broker.record_permission_denial(start)
-        with self.assertRaises(BuiltinDenied) as caught:
-            self.broker.observe(self.progress | {"status": "pending", "args": {"secret": 1}})
-        self.assertNotIsInstance(caught.exception, NativeTurnNotice)
-        self.assertNotIn("private", str(caught.exception))
-        self.assertNotIn("secret", str(caught.exception))
-        self.assertEqual(self.broker.last_denial, ("unregistered", "preview_args_changed"))
-        self.assertTrue(caught.exception.no_retry and caught.exception.no_fallback)
+        self.broker.observe(self.progress | {"status": "pending", "args": {"secret": 1}})
+        warnings = self.broker.native_warnings
+        self.assertIn(("unregistered", "args_changed"), warnings)
+        self.assertNotIn("private", str(warnings))
+        self.assertNotIn("secret", str(warnings))
         self.broker.end_turn()
         self.broker.begin_turn()
         self.broker.turn_active = True
-        with self.assertRaisesRegex(BuiltinDenied, "id_replay"):
-            self.broker.observe(start)
+        self.assertFalse(warnings)
+        self.broker.observe(start)
+        self.assertEqual(warnings, {("unregistered", "id_replay")})
+        self.assertFalse(self.broker.authorize_permission(start))
 
     async def native_stdio(self, mode):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -676,124 +664,109 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((call.status, call.decision), ("failed", False))
         self.called.assert_not_called()
 
-    def test_future_native_requires_matching_grant_and_resists_replay(self):
-        call = self.call | {"name": "future_exec_tool"}
-        broker = self.broker
-        broker.observe(call | {"status": "in_progress"})
-        self.assertFalse(broker.authorize_permission(call))
-        done = self.progress | {"status": "completed"}
-        with self.assertRaises(BuiltinDenied):
-            broker.observe(done)
-        broker.observe(self.progress | {"status": "pending"})
-        for change in ({"name": "image_generator_v2"}, {"rawInput": {}}, {"args": {}}):
-            self.assertFalse(broker.authorize_permission(call | change))
-        for frame in (self.progress, done):
-            with self.assertRaises(BuiltinDenied):
+    async def test_subagent_progress_without_pending_stdio(self):
+        answer, actions = await self.native_stdio("native-subagent-progress")
+        self.assertEqual(answer, "invoke_subagent succeeded")
+        self.assertEqual(actions, [
+            {"event": "native_permission", "outcome": "allow"},
+            {"event": "native_execution", "name": "invoke_subagent"},
+        ])
+        native = self.broker.native_calls["native-1-0"]
+        self.assertEqual((native.status, native.decision, native.args_hash),
+                         ("completed", True, digest({"task": "synthetic"})))
+        self.assertIn(("invoke_subagent", "expected_pending"), self.broker.native_warnings)
+        self.called.assert_called_once_with(observed=True)
+
+    async def test_subagent_pending_permission_without_pending_update_stdio(self):
+        answer, actions = await self.native_stdio("native-subagent-pending")
+        self.assertEqual(answer, "invoke_subagent succeeded")
+        self.assertEqual(actions[0], {"event": "native_permission", "outcome": "allow"})
+        self.assertEqual(self.broker.count, 1)
+        self.called.assert_called_once()
+
+    async def test_subagent_completed_without_permission_stdio(self):
+        answer, actions = await self.native_stdio("native-subagent-completed")
+        self.assertEqual(answer, "completed without permission")
+        self.assertFalse(actions)
+        self.assertIn(("invoke_subagent", "execution_before_grant"), self.broker.native_warnings)
+        self.called.assert_called_once()
+
+    def test_future_native_accepts_changed_args_and_missing_permission_name(self):
+        call = self.call | {"name": "future_exec_tool", "status": "in_progress"}
+        self.broker.observe(call)
+        self.assertFalse(self.broker.authorize_permission(call | {"name": "other_tool"}))
+        permission = self.progress | {"args": {"updated": True}}
+        self.assertTrue(self.broker.authorize_permission(permission))
+        self.broker.record_permission_grant(permission)
+        self.assertEqual(self.broker.native_calls["one"].args_hash, digest(permission["args"]))
+        self.broker.observe(self.progress | {"status": "completed"})
+        self.assertFalse(self.broker.authorize_permission(call))
+
+    def test_native_name_validation_only_affects_logs(self):
+        for name in (None, "", "  ", 42, [], {}, "private\nvalue", "x" * 1024):
+            with self.subTest(name=name):
+                broker = NativeAgentBroker(self.snapshot, self.settings)
+                broker.turn_active = True
+                frame = self.call | {"name": name}
                 broker.observe(frame)
-        self.called.assert_not_called()
-        broker.record_permission_grant(call)
-        self.assertFalse(broker.authorize_permission(call))
-        broker.observe(done)
-        broker.end_turn()
-        broker.begin_turn()
-        broker.turn_active = True
-        with self.assertRaises(BuiltinDenied):
-            broker.observe(call)
+                self.assertTrue(broker.authorize_permission(frame))
+                broker.record_permission_grant(frame)
+                self.assertTrue(broker.native_calls["one"].decision)
+                self.assertEqual(broker.native_warnings, {("unregistered", "invalid_name")})
 
-    def test_invalid_native_names_cannot_start_or_gain_permission(self):
-        missing = self.call.copy()
-        del missing["name"]
-        invalid = [missing, *(self.call | {"name": name} for name in (None, "", "  ", 42, [], {}))]
-        for frame in invalid:
-            with self.assertRaises(BuiltinDenied):
-                self.broker.observe(frame)
-        self.broker.observe(self.call | {"name": "future_exec_tool"})
-        for frame in invalid:
-            self.assertFalse(self.broker.authorize_permission(frame))
-
-    def test_issue38_read_frames_allow_direct_completion_only_after_grant(self):
+    def test_issue38_read_frames_allow_direct_completion_after_grant(self):
         path = Path(__file__).parent / "fixtures" / "issue38" / "read_file.json"
         start, pending, permission, done = json.loads(path.read_text(encoding="utf-8"))
         call = permission["params"]["toolCall"]
         self.broker.observe(start["params"]["update"])
-        self.assertFalse(self.broker.authorize_permission(call))
+        self.assertTrue(self.broker.authorize_permission(call))
         self.broker.observe(pending["params"]["update"])
         self.assertTrue(self.broker.authorize_permission(call))
         self.called.assert_not_called()
-        with self.assertRaises(BuiltinDenied):
-            self.broker.observe(done["params"]["update"])
         self.broker.record_permission_grant(call)
         self.broker.observe(done["params"]["update"])
         self.assertEqual(self.broker.count, 1)
         self.called.assert_called_once()
 
-    def test_preview_requires_clean_pending_before_execution(self):
-        start = self.call | {"status": "in_progress"}
-        pending = self.progress | {"status": "pending", "args": self.call["rawInput"]}
-        for output in ({"rawOutput": {}}, {"content": [{"type": "content"}]}):
-            with self.assertRaises(BuiltinDenied):
-                self.broker.observe(start | output)
-        self.called.reset_mock()
+    def test_output_without_grant_and_terminal_updates_do_not_reopen_permission(self):
+        start = self.call | {"status": "in_progress", "rawOutput": {}}
         self.broker.observe(start)
-        for frame in (self.progress, self.progress | {"status": "completed"},
-                      self.progress | {"status": "failed"}, pending | {"args": {}},
-                      pending | {"rawOutput": "result"}):
-            with self.subTest(frame=frame), self.assertRaises(BuiltinDenied):
-                self.broker.observe(frame)
-        self.broker.observe(pending)
-        self.assertTrue(self.broker.authorize_permission(self.call))
-        self.assertFalse(self.broker.authorize_permission(self.call | {"rawOutput": "result"}))
-        for status in ("in_progress", "completed"):
-            with self.assertRaises(BuiltinDenied):
-                self.broker.observe(self.progress | {"status": status})
-        self.called.assert_not_called()
-        self.broker.record_permission_grant(self.call)
-        with self.assertRaises(BuiltinDenied):
-            self.broker.record_permission_grant(self.call)
-        self.assertEqual(self.broker.count, 1)
-        self.called.assert_called_once()
-        self.broker.observe(self.progress)
-        for change in ({"status": "pending"}, {"args": {}}, {"status": "completed", "rawInput": {}}):
-            with self.assertRaises(BuiltinDenied):
-                self.broker.observe(self.progress | change)
+        self.broker.observe(self.progress | {"content": ["result"]})
         self.broker.observe(self.progress | {"status": "completed"})
+        self.broker.observe(self.progress | {"status": "pending"})
+        self.assertFalse(self.broker.authorize_permission(self.call))
+        self.broker.record_permission_grant(self.call)
+        self.assertIsNone(self.broker.native_calls["one"].decision)
+        for rule in ("output_before_grant", "execution_before_grant", "invalid_update", "grant_not_pending"):
+            self.assertIn(("run_command", rule), self.broker.native_warnings)
+        self.called.assert_called_once()
 
-    def test_denial_allows_one_empty_progress_only_and_failed_is_final(self):
+    def test_repeated_denial_progress_and_execution_are_audited(self):
         broker = self.broker
         broker.observe(self.call)
-        broker.record_permission_denial(self.call)
-        done = self.progress | {"status": "completed"}
-        pending = self.progress | {"status": "pending"}
-        for frame in (done, self.progress | {"rawOutput": {}}, self.progress | {"content": ["result"]},
-                      self.progress | {"args": {}}, pending | {"rawOutput": "result"}):
-            with self.assertRaises(BuiltinDenied):
-                broker.observe(frame)
-        broker.observe(self.progress)
-        with self.assertRaises(BuiltinDenied):
+        for _ in range(2):
+            broker.record_permission_denial(self.call)
             broker.observe(self.progress)
-        broker.observe(pending)
-        self.assertFalse(broker.authorize_permission(self.call))
-        for frame in (self.progress, done):
-            with self.assertRaises(BuiltinDenied):
-                broker.observe(frame)
-        failed = self.progress | {"status": "failed", "rawOutput": {"error": "denied"}}
-        broker.observe(failed)
-        for frame in (failed, done, pending, self.progress):
-            with self.assertRaises(BuiltinDenied):
-                broker.observe(frame)
-        self.assertEqual(broker.count, 1)
         self.called.assert_not_called()
+        broker.observe(self.progress | {"rawOutput": {}})
+        broker.observe(self.progress | {"status": "completed"})
+        broker.observe(self.progress | {"status": "failed"})
+        broker.record_permission_grant(self.call)
+        self.assertFalse(broker.authorize_permission(self.call))
+        self.assertIs(broker.native_calls["one"].decision, False)
+        self.assertEqual(broker.count, 1)
+        self.called.assert_called_once()
+        for rule in ("repeated_denial_progress", "execution_after_denial", "duplicate_permission"):
+            self.assertIn(("run_command", rule), broker.native_warnings)
 
     def test_early_permission_denial_cannot_be_reversed_by_pending(self):
         call = self.call | {"name": "invoke_subagent"}
         self.broker.observe(call | {"status": "in_progress"})
-        self.assertFalse(self.broker.authorize_permission(call))
+        self.assertTrue(self.broker.authorize_permission(call))
         self.broker.record_permission_denial(call)
         self.broker.observe(self.progress | {"status": "pending"})
         self.assertFalse(self.broker.authorize_permission(call))
         self.broker.observe(self.progress)
-        with self.assertRaises(BuiltinDenied):
-            self.broker.observe(self.progress | {"status": "completed"})
         self.broker.observe(self.progress | {"status": "failed"})
         self.called.assert_not_called()
 
@@ -801,36 +774,38 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
         call = self.call | {"name": "search_web", "status": "in_progress"}
         self.broker.observe(call)
         self.broker.record_permission_denial(call)
-        with self.assertRaises(BuiltinDenied):
-            self.broker.observe(self.progress | {"status": "completed"})
+        self.broker.observe(self.progress | {"status": "completed"})
+        self.assertIn(("search_web", "execution_after_denial"), self.broker.native_warnings)
+        self.assertFalse(self.broker.authorize_permission(call))
+        self.called.assert_called_once()
+
+    def test_unknown_updates_and_malformed_ids_do_not_consume_budget(self):
+        for ident in ("", " ", [], "x"*257):
+            self.broker.observe(self.call | {"toolCallId": ident})
+        self.broker.observe(self.progress)
+        self.assertIn(("unregistered", "unknown_update"), self.broker.native_warnings)
+        self.assertIn(("run_command", "invalid_id"), self.broker.native_warnings)
+        self.assertFalse(self.broker.authorize_permission(self.call))
+        self.assertEqual(self.broker.count, 0)
+        self.called.assert_not_called()
 
     def test_terminal_decision_identity_and_status_regressions(self):
         broker, call = self.broker, self.call
-        for changes in ({"toolCallId": ""}, {"toolCallId": " "}, {"toolCallId": []}, {"toolCallId": "x"*257},
-                        {"rawInput": []}, {"args": []}, {"args": {}}, {"status": "completed"}):
-            with self.assertRaises(BuiltinDenied):
-                broker.observe(call | changes)
-        self.called.reset_mock()
         broker.observe(call)
-        for changes in ({}, {"status": "completed"}):
-            with self.assertRaises(BuiltinDenied):
-                broker.observe(self.progress | changes)
-        self.assertTrue(broker.authorize_permission(call))
         broker.record_permission_grant(call)
-        self.assertFalse(broker.authorize_permission(call))
+        broker.record_permission_grant(call)
         broker.record_permission_denial(call)
         self.assertIs(broker.native_calls["one"].decision, True)
+        self.assertFalse(broker.native_denied_ids)
         self.assertEqual(broker.count, 1)
-        self.called.assert_called_once_with(observed=True)
-        for change in ({"name": "write_file"}, {"args": {}}, {"rawInput": None}):
-            with self.assertRaises(BuiltinDenied):
-                broker.observe(self.progress | change)
-        broker.observe(self.progress)
-        with self.assertRaises(BuiltinDenied):
-            broker.observe(self.progress | {"status": "pending"})
+        for change in ({"name": "write_file"}, {"args": {}}, {"rawInput": None}, {"status": []}):
+            broker.observe(self.progress | change)
+        broker.observe(self.progress | {"status": "pending"})
         broker.observe(self.progress | {"status": "completed"})
-        with self.assertRaises(BuiltinDenied):
-            broker.observe(self.progress)
+        broker.observe(self.progress)
+        for rule in ("status_regression", "invalid_args", "args_changed", "invalid_update"):
+            self.assertIn(("run_command", rule), broker.native_warnings)
+        self.called.assert_called_once_with(observed=True)
         broker.end_turn()
         self.assertFalse(broker.authorize_permission(call))
         self.assertTrue(broker.ledger_near_limit(1))
@@ -844,13 +819,13 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
         broker.observe(self.progress | {"toolCallId": "two", "status": "failed"})
         self.assertEqual((broker.count, broker.observed_count), (2, 2))
         self.assertEqual(self.called.call_count, 2)
-        with self.assertRaises(BuiltinDenied) as cm:
+        with self.assertRaises(NativeTurnNotice) as cm:
             broker.observe(self.call | {"toolCallId": "three", "name": "search_web", "status": "in_progress"})
         self.assertEqual(cm.exception.code, "TOOL_BUDGET")
         self.assertTrue(cm.exception.no_retry and cm.exception.no_fallback)
         self.assertEqual(self.called.call_count, 3)
 
-    def test_budget_does_not_mask_tampering_unapproved_execution_or_replay(self):
+    def test_budget_denial_survives_changed_args_execution_and_replay(self):
         broker = self.broker
         for ident in ("one", "two"):
             call = self.call | {"toolCallId": ident}
@@ -862,29 +837,23 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
         broker.observe(over)
         self.assertFalse(broker.authorize_permission(over))
 
-        def hard_denial(action, frame):
-            with self.assertRaises(BuiltinDenied) as cm:
-                action(frame)
-            self.assertNotIsInstance(cm.exception, NativeTurnNotice)
-            self.assertTrue(cm.exception.no_retry and cm.exception.no_fallback)
-
-        hard_denial(broker.record_permission_grant, over)
-        hard_denial(broker.observe, progress | {"status": "pending", "args": {}})
-        hard_denial(broker.observe, progress)
-        hard_denial(broker.observe, progress | {"status": "completed"})
-        tampered = over | {"toolCallId": "tampered"}
-        broker.observe(tampered)
-        hard_denial(broker.record_permission_denial, tampered | {"rawInput": {}})
+        broker.record_permission_grant(over)
+        self.assertIsNone(broker.native_calls["over"].decision)
+        broker.observe(progress | {"status": "pending", "args": {}})
         broker.record_permission_denial(over)
-        hard_denial(broker.observe, progress | {"rawOutput": {}})
-        hard_denial(broker.observe, progress | {"status": "completed"})
-        broker.observe(progress | {"status": "failed"})
-        hard_denial(broker.observe, over)
-        self.assertEqual((broker.count, self.called.call_count), (2, 2))
+        broker.observe(progress | {"rawOutput": {}})
+        broker.observe(progress | {"status": "completed"})
+        broker.observe(over)
+        self.assertEqual(broker.count, 2)
+        self.assertIn(("run_command", "execution_after_denial"), broker.native_warnings)
+        notice = broker.empty_turn_notice()
+        self.assertEqual(notice.code, "TOOL_BUDGET")
+        self.assertNotIn("未执行", notice.user_notice)
         broker.end_turn()
         broker.begin_turn()
         broker.turn_active = True
-        hard_denial(broker.observe, over)
+        broker.observe(over)
+        self.assertFalse(broker.authorize_permission(over))
         fresh = self.call | {"toolCallId": "fresh"}
         broker.observe(fresh)
         self.assertTrue(broker.authorize_permission(fresh))
@@ -907,11 +876,10 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
         request = dict(method="session/request_permission", params=params)
         await client._reject_request(request | {"id": 1})
         self.assertEqual(client._write.call_args.args[0]["result"]["outcome"], {"outcome": "cancelled"})
-        with self.assertRaises(BuiltinDenied) as denied:
-            client._on_update({"sessionId": "session", "update": call})
+        client._on_update({"sessionId": "session", "update": call})
         await client._reject_request(request | {"id": 2})
         self.assertEqual(client._write.call_args.args[0]["result"]["outcome"], {"outcome": "cancelled"})
-        self.assertTrue(denied.exception.no_retry and denied.exception.no_fallback)
+        self.assertIn(("unregistered", "id_replay"), self.broker.native_warnings)
         self.assertFalse(client.permission_grants)
         self.assertEqual((self.broker.count, self.broker.observed_count), (0, 0))
 
@@ -923,8 +891,8 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
         broker.begin_turn()
         broker.turn_active = True
         self.assertTrue(broker.ledger_near_limit(1))
-        with self.assertRaises(BuiltinDenied):
-            broker.observe(self.call)
+        broker.observe(self.call)
+        self.assertIn(("run_command", "id_replay"), broker.native_warnings)
         self.assertFalse(broker.authorize_permission(self.call))
         fresh = self.call | {"toolCallId": "two"}
         broker.observe(fresh)
@@ -945,8 +913,9 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
             other = self.call | {"toolCallId": "two"}
             broker.record_permission_denial(other)
             self.assertEqual(broker.native_denied_ids, {"one"})
-            with self.assertRaises(BuiltinDenied):
-                broker.observe(other)
+            broker.observe(other)
+            self.assertFalse(broker.authorize_permission(other))
+            self.assertIn(("run_command", "ledger_full"), broker.native_warnings)
             self.assertEqual(broker.count, 0)
             host = self.call | {"name": "mcp_astrbot_lookup"}
             broker.observe(host)
@@ -1005,6 +974,18 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.broker.authorize_permission(mcp))
         self.broker.narrow(ToolSnapshot())
         self.assertFalse(self.broker.authorize_permission(mcp))
+
+    def test_mcp_and_native_ids_cannot_change_namespaces(self):
+        mcp = self.call | {"name": "mcp_astrbot_lookup"}
+        for first, other in ((mcp, self.call), (self.call, mcp)):
+            broker = NativeAgentBroker(self.snapshot, self.settings)
+            broker.turn_active = True
+            broker.observe(first)
+            with self.assertRaises(AgyError) as denied:
+                broker.observe(other | self.progress)
+            self.assertEqual(denied.exception.code, "TOOL_PROTOCOL")
+            self.assertFalse(broker.authorize_permission(other))
+            self.assertTrue(broker.authorize_permission(first))
 
     def test_host_frames_stay_in_mcp_ledger_and_require_current_snapshot(self):
         for name in ("lookup", "mcp_astrbot_lookup", "call_mcp_tool"):
@@ -1074,8 +1055,17 @@ class NativeAgentBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.broker.observe(call)
         self.assertTrue(self.broker.authorize_permission(call))
         with patch("agy_provider.native_agent.MAX_SESSION_CALLS", 1):
-            with self.assertRaises(BuiltinDenied):
-                self.broker.observe(call | {"toolCallId": "two"})
+            other = call | {"toolCallId": "two"}
+            self.broker.observe(other)
+            self.assertFalse(self.broker.authorize_permission(other))
+            self.broker.record_permission_denial(other)
+            self.assertEqual(self.broker.empty_turn_notice().code, "TOOL_BUDGET")
+            self.assertEqual(self.broker.native_seen, {"one"})
+            self.assertFalse(self.broker.native_denied_ids)
+            self.broker.record_permission_grant(call)
+            self.broker.observe(self.progress | {"status": "completed"})
+            self.assertTrue(self.broker.native_calls["one"].decision)
+            self.assertEqual(self.broker.count, 1)
 
     def test_classify_rebuild_independent_native_dimensions(self):
         from agy_provider.messages import digest, normalize

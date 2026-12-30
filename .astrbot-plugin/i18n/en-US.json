@@ -94,8 +94,8 @@
       "hint": "Verified admins only. Requires enable_tools and reload. Auto-approves native tools like shell and file writes. Use only in trusted private chats."
     },
     "admin_builtin_sessions": {
-      "description": "Optional session limits for full Agent mode (empty allows any session)",
-      "hint": "Enter unique three-part origins such as qq:FriendMessage:12345. No wildcards. Administrator checks still apply with an empty list. Turn off experimental_native_agent and reload to disable the mode."
+      "description": "Optional session limits for full Agent mode (empty allows any session, including group chats)",
+      "hint": "Enter unique three-part origins such as default:FriendMessage:12345 (first part is the AstrBot platform instance ID). No wildcards. Administrator checks still apply with an empty list. Turn off experimental_native_agent and reload to disable the mode."
     },
     "experimental_session_resume": {
       "description": "Resume sessions after restart (experimental, off by default)",

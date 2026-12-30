@@ -103,12 +103,17 @@ def native_tool(name, index, mode):
         record("native_permission", outcome=decision.get("optionId", decision["outcome"]))
         return decision
 
-    if mode == "native-preview":
+    subagent = mode.startswith("native-subagent-")
+    if mode == "native-preview" or subagent:
         update("in_progress", initial=True, args={}, rawInput={})
     else:
         update("in_progress", initial=True)
-    update("pending")
-    request_call = {**call, "status": "pending", "sessionUpdate": "tool_call"}
+    update("in_progress" if subagent else "pending")
+    if mode == "native-subagent-completed":
+        update("completed", rawOutput={"text": "synthetic"})
+        return "completed without permission"
+    status = "in_progress" if mode == "native-subagent-progress" else "pending"
+    request_call = {**call, "status": status, "sessionUpdate": "tool_call"}
     if name == "run_command":
         del request_call["rawInput"]  # args alone must still match the observation.
     expected = {"outcome": "selected", "optionId": allow}
@@ -122,7 +127,8 @@ def native_tool(name, index, mode):
         if prompt_seq > 1:
             permission({**request_call, "toolCallId": f"native-1-{index}"}, {"outcome": "cancelled"})
 
-    update("in_progress")
+    if not subagent:
+        update("in_progress")
     approved = decision.get("optionId") == allow
     if approved:
         record("native_execution", name=name)
@@ -282,11 +288,15 @@ for line in sys.stdin:
         future_native = cur in {"future-native-approve", "future-native-reject", "future-native-failure"}
         if future_native:
             cur = cur.removeprefix("future-")
-        if cur in {"admin-native", "native-preview", "native-chain", "native-failure", "native-replay",
-                   "native-approve", "native-reject", "native-cancel"}:
+        if cur.startswith("native-subagent-") or cur in {
+            "admin-native", "native-preview", "native-chain", "native-failure", "native-replay",
+            "native-approve", "native-reject", "native-cancel",
+        }:
             names = {"admin-native": ["invoke_subagent"], "native-approve": ["run_command", "write_file"],
                      "native-reject": ["run_command"], "native-cancel": ["run_command"]}.get(
                          cur, ["invoke_subagent", "run_command"])
+            if cur.startswith("native-subagent-"):
+                names = ["invoke_subagent"]
             if future_native:
                 names = ["future_exec_tool"]
             native_results = [native_tool(name, index, cur) for index, name in enumerate(names)]
@@ -578,7 +588,7 @@ for line in sys.stdin:
         else:
             echo = cur in {"echo", "no-image", "slash-commands", "slash-commands-late", "variant-catalog"}
             answer = f"reply:{prompt_seq}" if echo else "fake answer"
-            if cur in {"native-approve", "native-reject", "native-cancel"}:
+            if cur.startswith("native-subagent-") or cur in {"native-approve", "native-reject", "native-cancel"}:
                 answer = ", ".join(native_results)
             for kind, text in (
                 ("agent_thought_chunk", "fake reasoning"),
