@@ -28,6 +28,7 @@ PURE_LEAF_MODULES = (
 
 CORE_RUNTIME_MODULES = (
     "tools",
+    "native_agent",
     "transport",
     "tool_turn",
     "turn_runner",

@@ -30,6 +30,8 @@ RELEASE_FILES = {
     "astr_agent_runtime/tools/computer_tools/util.py": "758c086a7f4a2493a67867ef87167bfbbebf8da21c33c20da629ce66a4c1117f",
 }
 RELEASE_TESTS = (
+    "tests.test_admin_builtins.NativeAgentTests.test_private_admin_runner_and_mcp_snapshot",
+    "tests.test_admin_builtins.NativeAgentTests.test_inherited_scope_expires_between_advances_and_after_close",
     "tests.test_astrbot_430_contract.AstrBot430ContractTests.test_official_430_source_templates_and_runner_signatures",
     "tests.test_astrbot_430_contract.AstrBot430ContractTests.test_tool_result_index_validation_matches_430_and_4294",
     "tests.test_astrbot_430_contract.AstrBot430ContractTests.test_summary_provider_forces_tool_choice_none_and_reset_wrapper_wraps_compressor",

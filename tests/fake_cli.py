@@ -72,6 +72,72 @@ def send(obj):
     print(json.dumps({"jsonrpc": "2.0", **obj}), flush=True)
 
 
+def native_tool(name, index, mode):
+    """Simulate ACP 1.6.5. Only the selected allow_once branch simulates work."""
+    kind, args = {
+        "run_command": ("execute", {"CommandLine": "synthetic", "WaitMsBeforeAsync": 10,
+                                    "toolSummary": "fixture"}),
+        "write_file": ("edit", {"Path": "fixture.txt", "Content": "synthetic"}),
+        "invoke_subagent": ("other", {"task": "synthetic"}),
+        "future_exec_tool": ("execute", {"version": 2}),
+    }[name]
+    call = {"toolCallId": f"native-{prompt_seq}-{index}", "name": name, "kind": kind,
+            "args": args, "rawInput": args}
+    # Keep alternate IDs in the session reuse tests to check selection by kind.
+    allow = "once" if mode in {"native-chain", "native-replay"} else "allow"
+
+    def update(status, *, initial=False, **extra):
+        frame = {**call, "sessionUpdate": "tool_call" if initial else "tool_call_update",
+                 "status": status, **extra}
+        send({"method": "session/update", "params": {"sessionId": "fake-session", "update": frame}})
+
+    def permission(frame, expected):
+        send({"id": "712", "method": "session/request_permission", "params": {
+            "sessionId": "fake-session", "toolCall": frame,
+            "options": [{"optionId": allow, "kind": "allow_once", "name": "Allow"},
+                        {"optionId": "deny", "kind": "reject_once", "name": "Deny"}]}})
+        reply = json.loads(next(sys.stdin))
+        decision = reply["result"]["outcome"]
+        if reply["id"] != "712" or decision != expected:
+            raise SystemExit(24)
+        record("native_permission", outcome=decision.get("optionId", decision["outcome"]))
+        return decision
+
+    subagent = mode.startswith("native-subagent-")
+    if mode == "native-preview" or subagent:
+        update("in_progress", initial=True, args={}, rawInput={})
+    else:
+        update("in_progress", initial=True)
+    update("in_progress" if subagent else "pending")
+    if mode == "native-subagent-completed":
+        update("completed", rawOutput={"text": "synthetic"})
+        return "completed without permission"
+    status = "in_progress" if mode == "native-subagent-progress" else "pending"
+    request_call = {**call, "status": status, "sessionUpdate": "tool_call"}
+    if name == "run_command":
+        del request_call["rawInput"]  # args alone must still match the observation.
+    expected = {"outcome": "selected", "optionId": allow}
+    if mode == "native-reject":
+        expected = {"outcome": "selected", "optionId": "deny"}
+    elif mode == "native-cancel" or (mode.startswith("native-budget") and index > 0):
+        expected = {"outcome": "cancelled"}
+    decision = permission(request_call, expected)
+    if mode == "native-replay":
+        permission(request_call, {"outcome": "cancelled"})
+        if prompt_seq > 1:
+            permission({**request_call, "toolCallId": f"native-1-{index}"}, {"outcome": "cancelled"})
+
+    if not subagent:
+        update("in_progress")
+    approved = decision.get("optionId") == allow
+    if approved:
+        record("native_execution", name=name)
+    result = {"text": name + (" succeeded" if approved else " denied")}
+    update("completed" if approved else "failed", rawOutput=result,
+           content=[{"type": "content", "content": {"type": "text", **result}}])
+    return result["text"]
+
+
 def advertise_commands(session_id, *names):
     send({"method": "session/update", "params": {
         "sessionId": session_id,
@@ -199,6 +265,44 @@ for line in sys.stdin:
             record("prompt", seq=prompt_seq, texts=texts,
                    block_types=[b.get("type") for b in blocks if isinstance(b, dict)])
         cur = active_scenario()
+        native_results = []
+        if cur.startswith("native-budget"):
+            native_tool("run_command", 0, cur)
+            if cur == "native-budget-search":
+                for part in ("第一条命令", "已完成。"):
+                    send({"method": "session/update", "params": {"sessionId": "fake-session", "update": {
+                        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": part}}}})
+                send({"method": "session/update", "params": {"sessionId": "fake-session", "update": {
+                    "toolCallId": "over", "name": "search_web", "sessionUpdate": "tool_call",
+                    "status": "in_progress", "rawInput": {"query": "synthetic"}}}})
+                continue  # Wait for session/cancel.
+            native_tool("run_command", 1, cur)
+            if cur == "native-budget-third":
+                native_tool("write_file", 2, cur)
+            if cur != "native-budget-empty":
+                send({"method": "session/update", "params": {"sessionId": "fake-session", "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "第一条命令已完成。后续操作未获授权。"}}}})
+            send({"id": request["id"], "result": {"stopReason": "end_turn"}})
+            continue
+        future_native = cur in {"future-native-approve", "future-native-reject", "future-native-failure"}
+        if future_native:
+            cur = cur.removeprefix("future-")
+        if cur.startswith("native-subagent-") or cur in {
+            "admin-native", "native-preview", "native-chain", "native-failure", "native-replay",
+            "native-approve", "native-reject", "native-cancel",
+        }:
+            names = {"admin-native": ["invoke_subagent"], "native-approve": ["run_command", "write_file"],
+                     "native-reject": ["run_command"], "native-cancel": ["run_command"]}.get(
+                         cur, ["invoke_subagent", "run_command"])
+            if cur.startswith("native-subagent-"):
+                names = ["invoke_subagent"]
+            if future_native:
+                names = ["future_exec_tool"]
+            native_results = [native_tool(name, index, cur) for index, name in enumerate(names)]
+            if cur == "native-failure":
+                send({"id": request["id"], "error": {"code": -32603, "message": "synthetic failure"}})
+                continue
         if cur in {"builtin-search", "builtin-search-over-budget"}:
             for index in range(2 if cur == "builtin-search-over-budget" else 1):
                 call = {"toolCallId": f"search-{prompt_seq}-{index}", "name": "search_web", "kind": "search"}
@@ -484,6 +588,8 @@ for line in sys.stdin:
         else:
             echo = cur in {"echo", "no-image", "slash-commands", "slash-commands-late", "variant-catalog"}
             answer = f"reply:{prompt_seq}" if echo else "fake answer"
+            if cur.startswith("native-subagent-") or cur in {"native-approve", "native-reject", "native-cancel"}:
+                answer = ", ".join(native_results)
             for kind, text in (
                 ("agent_thought_chunk", "fake reasoning"),
                 ("agent_message_chunk", answer),

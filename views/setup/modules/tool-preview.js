@@ -74,10 +74,11 @@ export function mountToolPreview({Option, dom: {$, kvItem, syncSelects}, store, 
     const values = current ? previewValues(current, setup, state, isToolReloadRequired) : [];
     const mode = current?.tools_mode;
     const modeText = current && (Object.hasOwn(toolsModeLabels, mode) ? t(toolsModeLabels[mode]) : t("模式未知"));
-    const nextValues = JSON.stringify([current?.id, modeText, state, values]);
+    const preview = current && setup?.tool_policy?.experimental_native_agent ? t("普通模式预览") : "";
+    const nextValues = JSON.stringify([current?.id, modeText, state, preview, values]);
     if (nextValues === valuesSig) return;
     valuesSig = nextValues;
-    $("tool-preview-mode").textContent = [modeText, state].filter(Boolean).join(" · ");
+    $("tool-preview-mode").textContent = [modeText, state, preview].filter(Boolean).join(" · ");
     list.hidden = !current;
     list.replaceChildren(...values.map(([label, value]) => kvItem(label, value)));
   }

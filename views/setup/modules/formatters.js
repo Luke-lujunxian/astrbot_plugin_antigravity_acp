@@ -29,6 +29,9 @@ export const rebuildReasonLabels = {
   system_changed: "系统提示变更",
   model_changed: "底层模型变更",
   effort_changed: "思考档位变更",
+  native_agent_setting_changed: "完整 Agent 开关变更",
+  native_agent_mode_changed: "完整 Agent 模式切换",
+  native_agent_sender_changed: "完整 Agent 管理员变更",
   tool_hash_changed: "工具列表变更",
   tool_ledger_limit: "工具账本上限",
   history_rewrite: "历史消息重写",
@@ -125,9 +128,9 @@ export const toolCapabilityLabels = {
   unsupported: {text: "暂不支持", state: ""},
 };
 
-export const toolSourceSections = {
-  mcp: {title: "AstrBot MCP 工具", desc: ""},
-  builtin: {title: "AGY CLI 内置工具", desc: ""},
+export const toolSourceTitles = {
+  mcp: "AstrBot MCP 工具",
+  builtin: "AGY CLI 内置工具",
 };
 
 // 契约注册的聊天管理员指令清单

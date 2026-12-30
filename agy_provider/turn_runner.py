@@ -20,6 +20,7 @@ from .messages import (
     text_bytes,
     tool_continuation_tail,
 )
+from .native_agent import NativeAgentBroker, NativeTurnNotice
 from .session_policy import (
     ReuseDecision,
     SentWindow,
@@ -72,6 +73,7 @@ class TurnExecutionState:
     continuation: bool = False
     claimed_half_open: ProbeLease | None = None
     allow_builtins: bool = False
+    native_sender_hash: str = field(default="", repr=False)
     host_signal: asyncio.Event | None = None
     finalizing: bool = False
     late_tool_result: bool = False
@@ -185,6 +187,8 @@ async def prepare_turn_prompt(runtime, session, state: TurnExecutionState, hooks
         temporary=state.temporary,
         tombstone=tombstone,
         allow_builtins=state.allow_builtins,
+        native_agent_enabled=runtime.settings.experimental_native_agent,
+        native_sender_hash=state.native_sender_hash,
         continuation=state.continuation,
         finalizing=state.finalizing,
         late_tool_result=state.late_tool_result,
@@ -217,7 +221,8 @@ async def prepare_turn_prompt(runtime, session, state: TurnExecutionState, hooks
         return plan
 
     resumed = None
-    if (state.persistable and not state.decision.reuse and session.client is None and not state.temporary
+    if (state.persistable and not state.native_sender_hash and not state.decision.reuse
+            and session.client is None and not state.temporary
             and not state.continuation and not state.finalizing and not state.late_tool_result
             and runtime.can_try_resume(state.key, tombstone)):
         resumed = await runtime.try_resume(
@@ -254,9 +259,13 @@ async def prepare_turn_prompt(runtime, session, state: TurnExecutionState, hooks
             else state.request.system
         )
         try:
-            if state.allow_builtins:
+            if state.native_sender_hash:
                 result = await runtime.open(
-                    session, system_for_home, state.snapshot, allow_builtins=True,
+                    session, system_for_home, state.snapshot, native_sender_hash=state.native_sender_hash,
+                )
+            elif state.allow_builtins:
+                result = await runtime.open(
+                    session, system_for_home, state.snapshot, allow_builtins=state.allow_builtins,
                 )
             else:
                 result = await runtime.open(session, system_for_home, state.snapshot)
@@ -353,6 +362,10 @@ def finalize_turn_done(runtime, session, state: TurnExecutionState, hooks: TurnH
                 "RATE_LIMIT",
                 "AGY 上游容量不可用，请稍后重试。",
             )
+        if reason == "end_turn" and state.native_sender_hash and isinstance(state.broker, NativeAgentBroker):
+            notice = state.broker.empty_turn_notice()
+            if notice:
+                raise notice
         if reason == "end_turn" and getattr(session.client, "permission_errors", None):
             if any(is_known_builtin(d.tool_name) for d in session.client.permission_errors):
                 raise BuiltinDenied()
@@ -426,6 +439,11 @@ def settle_turn_exit(runtime, session, state: TurnExecutionState, hooks: TurnHoo
         state.local_meter.observe_client(state.client)
         state.local_meter.auto_builtin_possible |= getattr(state.client, "auto_builtin_possible", False)
         if state.broker:
+            if isinstance(state.broker, NativeAgentBroker):
+                for tool, rule in sorted(state.broker.native_warnings):
+                    hooks.warn("AGY 原生工具审计 tool=%s rule=%s", tool, rule)
+                if state.broker.last_denial:
+                    hooks.warn("AGY 原生工具拒绝 tool=%s rule=%s", *state.broker.last_denial)
             state.broker.end_turn()
     short_circuited = (
         isinstance(state.failure_exc, AgyError) and state.failure_exc.no_retry
@@ -540,6 +558,7 @@ async def run_stream_turn(
     continuation: bool = False,
     claimed_half_open: ProbeLease | None = None,
     allow_builtins: bool = False,
+    native_sender_hash: str = "",
     host_signal: asyncio.Event | None = None,
     finalizing: bool = False,
     late_tool_result: bool = False,
@@ -554,7 +573,7 @@ async def run_stream_turn(
         local_meter = runtime.telemetry.start_turn(
             provider=provider_id,
             session_key_raw=key,
-            mode="tools" if ((snapshot and snapshot.tools) or allow_builtins) else "chat",
+            mode="tools" if ((snapshot and snapshot.tools) or allow_builtins or native_sender_hash) else "chat",
             model=model if model in runtime.model_cache else "",
             effort=effort,
             system_bytes=request.system_bytes,
@@ -567,7 +586,7 @@ async def run_stream_turn(
         local_meter=local_meter, temporary=temporary, provider_id=provider_id, persistable=persistable,
         logical_request_id=logical_request_id, request_fingerprint=request_fingerprint,
         continuation=continuation, claimed_half_open=claimed_half_open,
-        allow_builtins=allow_builtins, host_signal=host_signal,
+        allow_builtins=allow_builtins, native_sender_hash=native_sender_hash, host_signal=host_signal,
         finalizing=finalizing, late_tool_result=late_tool_result,
     )
 
@@ -604,7 +623,7 @@ async def run_stream_turn(
                     raise AgyError("CLOSED", "AGY 会话已失效，无法继续发送。", no_retry=True)
 
             check_prompt_ready()
-            if state.persistable:
+            if state.persistable or state.native_sender_hash:
                 await runtime.discard_persisted(
                     state.key, session=session, max_updated_at=turn_started_wall, strict=True,
                 )
@@ -637,7 +656,7 @@ async def run_stream_turn(
             finally:
                 await turn.aclose()
             # 下游已接收终态且事件源正常收尾后，才允许挂起本轮。
-            if (state.persistable and state.completed and state.done_delivered
+            if (state.persistable and not state.native_sender_hash and state.completed and state.done_delivered
                     and (state.host_signal is None or not state.host_signal.is_set())
                     and not state.local_meter.context["upstream_compaction_detected"]):
                 runtime.checkpoint_resumable(session, state.key, state.provider_id)
@@ -647,6 +666,8 @@ async def run_stream_turn(
             raise
         except BaseException as exc:
             state.failure_exc = exc
+            if state.native_sender_hash and state.local_meter.replay_blocked and isinstance(exc, AgyError):
+                exc.no_retry = exc.no_fallback = True
             if isinstance(exc, AgyError) and exc.rpc_stage != "idle":
                 state.local_meter.rpc_stage = exc.rpc_stage
             raise
@@ -670,6 +691,14 @@ async def tool_events(client, prompt, broker):
                     event = next_event.result()
                 except StopAsyncIteration:
                     return
+                except NativeTurnNotice:
+                    # generate 已取消失败的 prompt。读取循环可能先于消费者退出，
+                    # 只补交中止前已通过文本护栏的正文，不再取任何工具请求。
+                    while not client.events.empty():
+                        buffered = client.events.get_nowait()
+                        if buffered.kind == "text":
+                            yield buffered
+                    raise
                 yield event
                 next_event = asyncio.create_task(anext(source))
             elif next_call and next_call.done():

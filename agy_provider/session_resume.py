@@ -123,6 +123,8 @@ def policy_fingerprint(settings, *, allow_builtins, read_allowed, search_allowed
         "agy_customizations_mode": settings.agy_customizations_mode,
         "session_reuse_mode": settings.session_reuse_mode,
         "enable_tools": settings.enable_tools,
+        # 关闭时保持 v0.16.1 普通会话的策略指纹。
+        **({"experimental_native_agent": True} if settings.experimental_native_agent else {}),
         "builtin_read_file": settings.builtin_read_file,
         "builtin_search_web": settings.builtin_search_web,
         "enable_images": settings.enable_images,

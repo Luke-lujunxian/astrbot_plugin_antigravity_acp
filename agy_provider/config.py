@@ -13,6 +13,11 @@ EXPLICIT_THOUGHT_LEVELS = ("low", "medium", "high", "xhigh")
 VALID_THOUGHT_LEVELS = ("default", *EXPLICIT_THOUGHT_LEVELS)
 
 
+def valid_umo(value: object) -> bool:
+    return (isinstance(value, str) and value.isprintable() and value.count(":") == 2
+            and "*" not in value and " " not in value and all(value.split(":")))
+
+
 @dataclass(frozen=True)
 class Settings:
     setup_auto_check: bool = True
@@ -31,6 +36,8 @@ class Settings:
     history_bytes: int = 160000
     max_output_bytes: int = 4194304
     enable_tools: bool = False
+    experimental_native_agent: bool = False
+    admin_builtin_sessions: tuple[str, ...] = field(default=(), repr=False)
     builtin_read_file: str = "deny"
     builtin_search_web: str = "deny"
     enable_images: bool = False
@@ -91,6 +98,7 @@ class Settings:
         defaults = cls()
         for key in (
             "enable_tools",
+            "experimental_native_agent",
             "enable_images",
             "auth_bridge",
             "experimental_session_resume",
@@ -101,6 +109,11 @@ class Settings:
             if type(value) is not bool:
                 raise AgyError("CONFIG", f"{key} 必须是布尔值。")
             parsed[key] = value
+        sessions = values.get("admin_builtin_sessions", ())
+        if (not isinstance(sessions, (list, tuple)) or not all(map(valid_umo, sessions))
+                or len(set(sessions)) != len(sessions)):
+            raise AgyError("CONFIG", "admin_builtin_sessions 须为不重复的三段完整 UMO 列表，禁止空白与通配符。")
+        parsed["admin_builtin_sessions"] = tuple(sessions)
         read_policy = values.get("builtin_read_file", "deny")
         if read_policy not in ("deny", "allow_once"):
             raise AgyError("CONFIG", "builtin_read_file 应为 deny/allow_once。")
