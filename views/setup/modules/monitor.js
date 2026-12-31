@@ -1,8 +1,35 @@
 import {getLanguage, t} from "./i18n.js";
 import {isAuthDeniedError, parseBridgeError} from "./api.js";
-import {activeLogin, formatCompactTokens, formatDuration, formatEffortBadge, formatFaultBrief,
+import {activeLogin, diagCount, diagUnknown, riskSignals, formatCompactTokens, formatDuration, formatEffortBadge, formatFaultBrief,
   monitorAgo, monitorCount, monitorPercent, monitorShortTime, monitorTime, panelRouting, toolsModeLabels,
-  turnStatusLabels} from "./formatters.js";
+  rebuildReasonLabels, turnStatusLabels} from "./formatters.js";
+
+const reuseTips = {
+  idle_expired: "若常在较长间隔后继续聊天，可调高空闲回收时间。",
+  pool_evicted: "若经常切换会话，可在内存允许时调高会话池上限。",
+  history_rewrite: "请检查是否有插件在每轮改写旧消息。",
+  history_host_trim: "宿主裁掉旧消息后需要重建。若 AstrBot 仍按轮数截断，请检查 max_turns 和 trim_turns。",
+  system_changed: "请检查人格或插件是否每轮都在更改系统提示。",
+  tool_hash_changed: "请检查每轮提供的工具列表和参数声明是否稳定。",
+};
+
+function trafficHint(traffic) {
+  const signals = riskSignals(traffic);
+  const risks = signals?.every(row => diagCount(row.count) !== diagUnknown)
+    ? signals.reduce((sum, row) => sum + row.count, 0) : null;
+  const values = [traffic?.requests_sent, traffic?.peak_hourly_requests, traffic?.cli_retry_turns, risks];
+  return t("ui132", values.map(value => diagCount(value) === diagUnknown ? t("未知") : monitorCount(value)));
+}
+
+function reuseHint(summary) {
+  const {total, reason, count} = summary?.rebuild_summary || {};
+  if (!Number.isSafeInteger(total) || !Number.isSafeInteger(count) || count < 2 || count > total
+      || typeof reason !== "string" || !Object.hasOwn(rebuildReasonLabels, reason)) return "";
+  const cause = t("近 24 小时的 {0} 次会话重建中，{1} 次主因是{2}。", [
+    monitorCount(total), monitorCount(count), t(rebuildReasonLabels[reason]),
+  ]);
+  return Object.hasOwn(reuseTips, reason) ? cause + " " + t(reuseTips[reason]) : cause;
+}
 
 export function mountMonitor({dom: {$, badge, el, kvItem, svgNode}, store, api, setTimeout, clearTimeout, action, switchTab, recover, sessions, onSnapshot, onDenied}) {
   let monitorTimer, monitorSnapshot, monitorSignature, monitorPending;
@@ -390,6 +417,7 @@ export function mountMonitor({dom: {$, badge, el, kvItem, svgNode}, store, api, 
       }
       head.append(idGroup, badges);
       card.append(head);
+      card.append(el("p", "small hint-text", trafficHint(summary?.traffic)));
 
       if (row.runtime_state !== "active") {
         card.append(el("p", "monitor-empty", row.runtime_state === "configured" ? t("已配置未初始化，暂无运行统计。") : t("运行状态未知。")));
@@ -436,6 +464,8 @@ export function mountMonitor({dom: {$, badge, el, kvItem, svgNode}, store, api, 
           ),
         );
         overview.append(grid);
+        const hint = reuseHint(summary);
+        if (hint) overview.append(el("p", "hint-text reuse-hint", hint));
         if (row.enabled && row.instance_id && sessions) overview.append(sessions.sessionDisclosure(row.instance_id));
 
         const tokenChart = renderTokenChart(summary);

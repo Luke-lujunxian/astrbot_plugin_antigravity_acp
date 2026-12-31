@@ -1,18 +1,21 @@
 # 兼容补丁登记与退役条件
 
-> 插件版本和宿主范围见 [metadata.yaml](../metadata.yaml)。AstrBot 4.30.0 已完成官方 runner/manager 源码契约核对、阶段性适配、staging 冒烟与生产实机验收（2026-12-02：`shanghai` 升级 4.30.0 官方镜像 + 插件 0.10.0，插件加载、host_compat、CLI 检测 `passed`、WebUI 与消息发送由维护者验收通过），宿主范围已放宽到 `>=4.29.4,<4.31`。真实 iframe 完整交互矩阵等其余边界见下。退役前固定宿主、CLI、模型、复现和基线 SHA，按[测试规范](testing.md)核验。
+> 插件版本和宿主范围见 [metadata.yaml](../metadata.yaml)。AstrBot 4.30.0 已完成官方 runner/manager 源码契约核对、阶段性适配、staging 冒烟与生产实机验收（2026-12-02：Linux 生产宿主升级 4.30.0 官方镜像 + 插件 0.10.0，插件加载、host_compat、CLI 检测 `passed`、WebUI 与消息发送由维护者验收通过），宿主范围已放宽到 `>=4.29.4,<4.31`。真实 iframe 完整交互矩阵等其余边界见下。退役前固定宿主、CLI、模型、复现和基线 SHA，按[测试规范](testing.md)核验。
 
 ## 宿主/上游定点兼容
 
 | 编号/位置 | 具体边界 | 保留理由 | 退役或调整的证据门槛 |
 | --- | --- | --- | --- |
+| #135 `native_agent.py` / `transport.py` / `host_compat.py` | AGY CLI `1.6.5`（含后续与子代理变体）在实验性完整 AGY Agent 模式下：准入 gate 不变，宿主 MCP 仍走严格 `ToolBroker` 快照与审批，宿主/原生工具 ID 混用仍硬抛 `TOOL_PROTOCOL`。原生工具改为宽松容错与审计：不再要求 `in_progress` 预告回到 `pending`，授权前后参数变化、提前输出/完成、拒绝后推进、重复授权/拒绝、未知 `toolCallId` 更新、终态后迟到通知及异常名/ID 均仅记 `AGY 原生工具审计 tool=<名> rule=<规则>`（结算去重排序，白名单外记 `unregistered`），不中止本轮正文；`authorize_permission` 在已观测、未决策、未终态、请求 `status` 为 `pending`/`in_progress` 且名称一致或一方缺失时放行，`transport.py` 仍只选唯一 `allow_once`；`record_permission_grant` 以权限帧 `rawInput`（优先）/`args` 冻结最终参数摘要并计一次使用；拒绝 ID 跨轮保留于 `native_denied_ids` 且不可翻案（含乱序先到请求）；`current_admin_sender()` 严格要求 `_replay_scope["active"] is True`。 | 兼容 AGY CLI `1.6.5` 及子代理多变的占位通知、缺失字段与无权限推进帧序，避免误伤正常正文交付；同时保持准入边界、宿主 MCP 审批、ID 混用硬阻断与跨轮拒绝账本。 | 放宽后更依赖 CLI 自身执行边界，参数执行一致性与内部子代理动作可能只能事后审计不能阻止；若后续官方 CLI 稳定收敛原生与子代理帧契约，可在采集真实样本并补正负回归后评估收紧。 |
+| #123 `turn_runner.py` / `mcp_bridge.py` / `transport.py` | 真实 AGY `1.6.1` 在本插件 `"astrbot"` stdio MCP 模式下：懒加载显式携带 `name="call_mcp_tool"`、`kind="execute"`、`ServerName="astrbot"`（无 8 位十六进制后缀）；直调显式携带 `name="mcp_astrbot_<wire>"`、`kind="other"` 并附 `toolSummary`；建连先发 `server/discover`（`2026-07-28`）收到 `-32601` 后回退 `initialize`（`2025-11-25`）。权限拒绝后空正文仍返 `stopReason="end_turn"`：命中已知内置工具（`is_known_builtin`）时抛 `BuiltinDenied`（无既往交付或工具副作用时由 `provider.py` 交付本地终态提示，否则保留 `no_retry=no_fallback=True`）；其他拒绝返回 `TOOL_PERMISSION` 并补齐 `no_retry=True`（零副作用保留 `no_fallback=False`，有副作用或已交付时由 `provider.py` 升级为 `no_fallback=True`）。**不**放宽缺 `name` 或带随机后缀服务名的授权。 | 以真实 `1.6.1` 协议样本证实兼容边界与拒绝后空响应的防重试行为，避免照搬外部命名猜测放宽安全校验。 | 后续 AGY CLI 改变 MCP 通知/权限字段形态或改为显式错误码时，须先以隔离真实抓包登记新样本与负向安全回归后再调整。 |
+| #127 `provider.py` / `turn_runner.py` | AstrBot 4.30.x 流式 runner 收到首个非 chunk 最终帧即关闭生成器；仅在已开启恢复、可持久化流式会话且未中止时推进一次完成终态结算，检查 `host_signal` 和 `done_seen`，不扩大重试或重放范围。 | 防止干净结束被误判为中断而丢失检查点。 | 真实 runner 不再提前关闭或原生保障可靠结算；在同版宿主真实重启、取消、抛错与工具交接回归后评估退役。 |
 | #14 `system_prompt.py::filter_host_capabilities` | 仅过滤已知 AstrBot 4.29.4/4.30 的失实“本地电脑能力”独立行或可验证完整块；未知结构保留 | 宿主声明超出当前受限工具范围的本机能力；原报告曾独立复现内容相关 429 | 宿主真实提供可协商的能力合同，或目标版本不再注入该声明；与原宿主 system 做字节级差异回归，再按宿主版本逐步删除 |
 | #19 `system_prompt.py::_rewrite_safe_mode_rules` | 仅匹配完整 Safe Mode 规则列表内的第 4 条，将 `style/role-play` 等义改成 `style and role-play`，保留规则与语义 | 4.29.4 真实样本出现无明细 429，定点改写在记录的实机链路恢复 | 上游规则文本/服务策略稳定修复；以新旧真实模板和合成规则测试证明无误删、无回归，再撤销 |
 | 4.29.4 `host_compat.py` | 仅拦截本 Provider 触发的交付后 fallback/retry，其他 Provider 自身的运行原样透传。#45 通过 runner 步数和 signal 识别无工具收尾 | 宿主 runner 异常处理可能重复生成，甚至重复有副作用工具 | 目标 AstrBot 版本原生保证不重放；须核对该版本真实 runner 的备用 Provider 调用数，并回归正常收尾、超时恢复与拒绝旧结果 |
 | 4.30 `host_compat.py` / `routing.py` | 按每轮实际候选切换 `tool_schema_mode`、`req.func_tool` 与临时 `session_id`；结束清理按本次 `_abort_signal` 匹配；读取 4.30 的 `agent.runtime=astrbot`、两参数路由解析和 `request.conversation.cid` | 4.30 runner 可取消并重启同一步，混合备用链会中途切换 Provider；旧逻辑会在原生候选上残留 ACP schema，或在 steering 后误清后续 run | 目标版本原生按候选提供 schema 与独立 run 身份；用真实 runner/manager 回归混合链、steering、工具回填与结束清理后，再按版本拆分或退役 |
 | #56 `host_compat.py` / `provider.py` | ACP 请求每步调用宿主计数器，按当前消息估算压缩所需的上下文占用。ACP 累计用量由插件监控与 `/agy cost` 提供 | 4.29.4 将 `LLMResponse.usage.total` 同时用于统计和上下文压缩，累计工具轮用量会让短会话反复压缩 | 核对目标宿主能分开记录用量和上下文，并验证旧会话、工具结果和切换 Provider 后的压缩判断 |
-| #33 `provider.py` / `messages.py` | 仅将确认带临时标记的当前用户文本从预期回放中排除；字典缺标记时按原始附加文本顺序及位置逐项核对 | AstrBot 4.29.4 序列化消息时会丢失私有标记，但持久化时仍会丢弃对应内容 | 宿主向 Provider 保留临时标记或直接提供持久化视图，并通过临时文本、真实编辑、工具回填回归后，可移除字典匹配 |
-| #58 `messages.py` / `transport.py` / `sessions.py` | 历史、工具交换和瞬态上下文的 JSON 包装体将斜杠编码为 `\u002f`。发送前在纯文本中的内置及当前会话通告的命令斜杠后插入 `\u200b`，宿主消息与指纹保持原值。含斜杠的首轮最多等待 250 ms 接收通告，超时使用内置命令名单 | `agy acp` 1.5.20 扫描整个 prompt，且无 `--disable-slash-commands` 参数 | 官方 CLI 提供显式禁用参数，或确认其仅解析显式命令。用真实 CLI 验证历史、工具结果、附加文本与复用轮后可退役 |
+| #33 / #107 `host_turn.py` / `media.py` / `messages.py` | 仅从预期回放排除已确认的当前用户临时文本和图片。对象或字典缺标记时，按原始附加块顺序精确匹配 | AstrBot 4.29.4 至 4.30.5 序列化消息时可能丢失私有标记，持久化时仍会丢弃临时块 | 宿主向 Provider 保留临时标记或直接提供持久化视图，并通过临时图文、真实编辑、工具回填回归后，可移除附加块匹配 |
+| #58 `messages.py` / `transport.py` / `turn_runner.py` | 历史、工具交换和瞬态上下文的 JSON 包装体将斜杠编码为 `\u002f`。发送前在纯文本中的内置及当前会话通告的命令斜杠后插入 `\u200b`，宿主消息与指纹保持原值。含斜杠的首轮最多等待 250 ms 接收通告，超时使用内置命令名单 | `agy acp` 1.5.20 扫描整个 prompt，且无 `--disable-slash-commands` 参数 | 官方 CLI 提供显式禁用参数，或确认其仅解析显式命令。用真实 CLI 验证历史、工具结果、附加文本与复用轮后可退役 |
 | #7 `notices.py` / `errors.py` | 对 CLI 的跨分片重试提示做有界识别，避免把容量告警当正文并做保守分类 | 上游错误不总有稳定结构化字段；用户曾遇到 `API error (attempt N)` 进入回答 | CLI/ACP 提供可靠的结构化错误，且真实告警/部分正文场景全部通过回归；不能仅凭单条日志删除 |
 | #63 `process.py` / `probe.py` / `sessions.py` / `onboarding.py` / `quota.py` | 用已解析路径和文件元数据识别 CLI 替换；检测过程交叉核对版本和帮助，新会话使用当前 CLI，旧报告、权限提示、目录/档位和额度失效；额度探测按 CLI 版本分流 `agy usage --json`（≥ 1.5.22）与兼容 `/usage`（1.5.17～1.5.21） | 官方 CLI 可原子更新，版本、帮助和 ACP 结果属于各自的进程；元数据不一致时不能沿用旧证据，且 ACP 尚无原生额度协议 | 官方提供可绑定本次进程的版本及受协商能力、可确认的 ACP 原生额度接口后，再分别退役探测和门槛；仍需验证更新竞态和在用会话不受影响 |
 | #94 `quota.py` | 额度桶缺少 `reset_time` 时投影为 `null` | 官方 `agy usage --json` 可省略重置时间 | 以官方稳定的数据契约和实际返回样本核对缺省、空值及有时间戳的额度桶 |
@@ -22,20 +25,25 @@
 
 | 位置 | 必须维持的契约 |
 | --- | --- |
-| #12 `transport.py` / `tool_turn.py` | 只允许当前活跃 prompt 中已观测、匹配的 MCP 调用获得一次性许可；宿主审批、工具身份、预算和结果回填继续生效。内置工具按[当前策略](api.md#工具策略)单独处理，固定拒绝项保持拒绝 |
-| #91 / #93 `tools.py` / `transport.py` | 直调与懒加载共用分层权限。CLI 转发的空参数在执行入口按空对象校验。选择性提前加载只影响活动工具清单的声明。以官方 CLI 的实际调用形式核验两条路径。[实测记录](testing.md#v0130-宿主工具与额度回归) |
-| #13 `tools.py` | Gemini wire schema 和宿主原始 schema 分离，模型侧补充兼容字段不应收窄宿主可接受参数；原始参数继续由宿主执行前校验 |
+| #12 `transport.py` / `tool_turn.py` | 只允许当前活跃 prompt 中已观测、匹配的 MCP 调用获得一次性许可；宿主审批、工具身份、预算和结果回填继续生效。内置工具按[当前策略](api.md#工具策略)单独处理，普通模式默认拒绝项保持拒绝（仅实验性完整 AGY Agent 模式对核验通过的管理员会话放行） |
+| #91 / #93 `tool_snapshot.py` / `tools.py` / `transport.py` | 直调与懒加载共用分层权限。CLI 转发的空参数在执行入口按空对象校验。选择性提前加载只影响活动工具清单的声明。以官方 CLI 的实际调用形式核验两条路径。[实测记录](testing.md#v0130-宿主工具与额度回归) |
+| #13 `tool_schema.py` / `tool_snapshot.py` / `tools.py` | Gemini wire schema 和宿主原始 schema 分离，模型侧补充兼容字段不应收窄宿主可接受参数；原始参数继续由宿主执行前校验 |
+| #115 `session_policy.py` / `messages.py` / `turn_runner.py` | 仅前缀完全匹配、普通用户首调且无其他重建原因时桥接最多 8 条、正文合计 16 KiB 的纯文本助手追加消息；转义和总历史预算超限继续冷重建。 |
+| #121 `media.py` / `host_turn.py` / `messages.py` | 可信宿主扩展可选传递 `agy_persisted_user` v1，隔离缓存，仅在成功终态替换对应历史摘要；不改实际发送内容，不覆盖工具续轮，不放宽真实历史裁剪或改写重建。 |
 | #80 `tool_turn.py` / `tools.py` | 同轮可收窄工具清单，但剩余工具定义与权限上下文必须一致；允许已审计结果回填，已移除工具不得再交接或执行，不能在本轮重新加入 |
-| #24 `messages.py` / `media.py` | 历史图仅作哈希占位、当前轮图片才当 ACP 附件；这属于历史重放正确性，不是可以随宿主升级直接删除的兼容层 |
+| #24 / #95 / #101 `messages.py` / `media.py` | 当前附件始终完整校验。历史图片按规范哈希比对，复用时可跳过同会话已验证且未变化的图片解码。重建时仅在轮数、数量、字节和超时预算内附加重新校验通过的本地或内嵌图片。其余保留哈希占位，历史链接不发起下载。 |
+| #101 `sessions.py` | 模型目录探测不得淘汰聊天或绕开并发上限。聊天握手可唤醒等待者，最后一个等待者退出后取消探测。登录状态或 CLI 身份变化后不复用旧目录。 |
 | `failure_guard.py` / `telemetry.py` | 限流/配额冷却与候选 429 遥测是本地防雪崩和观测机制；`content_429_candidate` **不证明**上游 429 的根因 |
 | `media.py` | 图片 CRC、大小、目录和 SSRF 校验是输入安全边界，不能为了兼容截图或解决预检而绕开 |
 | PR #87 [process.py](../agy_provider/process.py) | CLI 各用途按白名单构造环境。Windows 各用途保留 `SYSTEMROOT`、`USERPROFILE`、`APPDATA` 等系统和用户配置目录，键名不区分大小写并统一为大写。macOS 的登录、会话与额度查询保留 `__CF_USER_TEXT_ENCODING`，Linux 的相应用途保留 `XDG_RUNTIME_DIR`、`DBUS_SESSION_BUS_ADDRESS` 及 `DISPLAY`、`WAYLAND_DISPLAY`、`XAUTHORITY`。`probe` 不显式传入这些 POSIX 认证变量。 |
 
 ## 仍需关注的验证边界
 
-- **历史图片预算（#32）**：v0.8.0 历史媒体仅占位并保留指纹，当前附件执行媒体校验及预算；不能以跳过当前图片校验或损坏会话复用指纹作为后续修复。实机证据范围见[状态索引](plan-status.md)。
-- **4.30 其余实机边界**。正式版 `b6dfe22` 与 beta.2 `6ee16ac` 的 manager 文件相同；正式版 runner `step()` 优先读取 `LLMResponse.context_token_usage`，工具图片回填增加 `tool_result_index` 和 `_turn_continuation`。2026-12-02 已完成官方 4.30.0 镜像 staging 冒烟与 `shanghai` 生产升级实机验收（插件 0.10.0 加载、host_compat、CLI 检测与消息发送），宿主范围放宽到 `>=4.29.4,<4.31`。真实 iframe 完整交互矩阵、QQ 端到端工具链、长期高并发与生产延迟分布仍待对应实机证据。
-- **v0.12.0 子进程环境**。`shanghai` 的 Linux 生产容器通过真实 webchat 冒烟。Windows 矩阵与 macOS 合成测试覆盖环境映射。macOS 启动器可自行生成默认 CF 用户编码，测试核对插件传入的值。Windows 的 Job Object、`taskkill` 与 macOS 钥匙串仍待实机验收。见[v0.12.0 验收](testing.md#v0120-cli-子进程环境隔离验收)。
+- **历史图片预算** 从 v0.14.0 开始支持有界回放。v0.15.0 的复用和重建已在 Linux 容器验证。原生 Windows 缺少安全读取本地路径所需的文件接口，设置 `media_roots` 也无法启用。见[实机验收](testing.md#v0150-长对话与会话诊断验收)。
+- **4.30 其余实机边界**。正式版 `b6dfe22` 与 beta.2 `6ee16ac` 的 manager 文件相同；正式版 runner `step()` 优先读取 `LLMResponse.context_token_usage`，工具图片回填增加 `tool_result_index` 和 `_turn_continuation`。2026-12-02 已完成官方 4.30.0 镜像 staging 冒烟与 Linux 容器生产升级实机验收（插件 0.10.0 加载、host_compat、CLI 检测与消息发送），宿主范围放宽到 `>=4.29.4,<4.31`。真实 iframe 完整交互矩阵、QQ 端到端工具链、长期高并发与生产延迟分布仍待对应实机证据。
+- **v0.12.0 子进程环境**。Linux 生产容器通过真实 webchat 冒烟。Windows 矩阵与 macOS 合成测试覆盖环境映射。macOS 启动器可自行生成默认 CF 用户编码，测试核对插件传入的值。Windows 的 Job Object、`taskkill` 与 macOS 钥匙串仍待实机验收。见[v0.12.0 验收](testing.md#v0120-cli-子进程环境隔离验收)。
+- **AGY 1.6.1 与默认关闭的实验性跨重启恢复（#123）**。`experimental_session_resume` 默认关闭，仅面向受信任的单用户、单账号部署模型：插件内登录切换会自动轮换 `auth-epoch-v1.json`、同步撤销存量会话并清理 `resume/`；在插件外部手动执行 `agy login` 换号属于不受支持的操作（官方文档仅约定 `login --status` 登录态退出码，输出含邮箱且无法证明轨迹归属，插件不读取 OAuth 凭据也不调用该命令识别账号）。发包前若检查点撤销失败则直接 fail-closed 阻断发送，防止过期恢复或重放。v0.16.0 已有 Linux Docker / AstrBot 4.30.4 的真实 webchat 三轮（中途重启）恢复及关闭后清盘证据；原生 Windows/macOS、真实多步工具交接跨重启、长期高并发和轨迹级磁盘预算仍未验收。未针对 1.6.1 做 #41 专项探针，`builtin_read_file` 验证版本仍限 1.5.17、1.5.18、1.6.0。[验收与实测边界](testing.md#agy-161-协议与跨重启恢复验收123)
+- **PR #135 实验性完整 AGY Agent 模式**。默认关闭，建议仅在可信的管理员会话与隔离环境中使用；实验会话与 `experimental_session_resume` 严格隔离。放宽原生帧序与参数校验后更依赖 CLI 自身执行边界，参数执行一致性与未请求权限的内部子代理动作可能只能事后审计不能阻止；原生 Windows/macOS、多步子代理未单独上报预算细节以及真实 CLI 端到端生图能力均未宣称已验证。
 - 新版可能让旧补丁不再触发；应先用诊断或测试记录命中率与真实模板，再逐项退役，不要一次性全删。
 
 见[无工具收尾与超时恢复](architecture.md#无工具收尾与超时恢复)和[故障定位索引](troubleshooting.md#故障定位索引)。

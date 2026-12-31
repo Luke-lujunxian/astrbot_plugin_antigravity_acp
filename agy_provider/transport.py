@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,8 +14,6 @@ from .builtin_tools import (
     BuiltinDenied,
     builtin_notice,
     is_known_builtin,
-    read_args_digest,
-    read_target,
     supports_read,
 )
 from .config import Settings
@@ -23,7 +21,6 @@ from .context_usage import ContextUsage
 from .errors import AgyError, classified_error, remote_error
 from .notices import RetryNoticeGuard, TerminalNoticeGuard
 from .process import build_child_env, spawn, stop_process
-from .tools import CALL_MCP_TOOL_NAME
 
 if TYPE_CHECKING:
     from .models import ModelSelection
@@ -32,6 +29,31 @@ _COMMAND_NAME = re.compile(r"[a-z0-9][a-z0-9._:-]{0,63}")
 _MAX_ADVERTISED_COMMANDS = 256
 _MAX_PENDING_COMMAND_SESSIONS = 4
 _COMMAND_DISCOVERY_GRACE = 0.25
+
+
+def _select_unique_allow_once(options: object) -> str | None:
+    """校验权限选项格式，仅返回唯一的一次性授权标识。"""
+    if not isinstance(options, list):
+        return None
+    identifiers = set()
+    once = []
+    for option in options:
+        if not isinstance(option, dict):
+            return None
+        option_id = option.get("optionId")
+        if (
+            not isinstance(option_id, str)
+            or not option_id.strip()
+            or option_id in identifiers
+            or option.get("kind") not in (
+                "allow_once", "allow_always", "reject_once", "reject_always"
+            )
+        ):
+            return None
+        identifiers.add(option_id)
+        if option.get("kind") == "allow_once":
+            once.append(option_id)
+    return once[0] if len(once) == 1 else None
 
 
 @dataclass
@@ -65,6 +87,7 @@ class _AgentTextGuard:
         self.notices = TerminalNoticeGuard()
         self.retries = RetryNoticeGuard()
         self.terminal_notice_count = 0
+        self.terminal_error_code = ""
 
     @property
     def filtered_count(self):
@@ -73,11 +96,12 @@ class _AgentTextGuard:
     def feed(self, text: str, *, final=False) -> str:
         text = self.retries.feed(text, final=final)
         if self.retries.fast_fail_code:
-            raise classified_error(self.retries.fast_fail_code)
+            raise classified_error(self.retries.fast_fail_code, verification=self.retries.verification)
         try:
             text = self.pending + self.notices.feed(text, final=final)
-        except AgyError:
+        except AgyError as exc:
             self.terminal_notice_count += 1
+            self.terminal_error_code = exc.code
             raise
         self.pending = ""
         output = []
@@ -120,6 +144,15 @@ def image_capability(capabilities):
     return prompt.get("image", False)
 
 
+def _extract_tier_id(result):
+    value = result
+    for key in ("_meta", "antigravity", "tier", "id"):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value if isinstance(value, str) and value.strip() and len(value) <= 128 else None
+
+
 class AcpClient:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -133,6 +166,9 @@ class AcpClient:
         self._commands_received = asyncio.Event()
         self._pending_commands: dict[str, frozenset[str]] = {}
         self.capabilities: dict = {}
+        self.supports_resume: bool = False
+        self.supports_close: bool = False
+        self.session_tier_id: str | None = None
         self.failed: AgyError | None = None
         self.failure_event = asyncio.Event()
         self.reader: asyncio.Task | None = None
@@ -144,6 +180,7 @@ class AcpClient:
         self.reusable = True
         self.auto_builtin_possible = False
         self.on_auto_builtin = None
+        self.pre_prompt_guard: Callable[[], None] | None = None
         self.initialized = False
         self.verified_read = False
         self.close_lock = asyncio.Lock()
@@ -203,20 +240,35 @@ class AcpClient:
                                   and supports_read(agent.get("version")))
             self.capabilities = result.get("agentCapabilities", {})
             image_capability(self.capabilities)
+            caps = self.capabilities.get("sessionCapabilities")
+            if not isinstance(caps, dict):
+                caps = self.capabilities.get("session_capabilities")
+            if isinstance(caps, dict):
+                self.supports_resume = isinstance(caps.get("resume"), dict) or caps.get("resume") is True
+                self.supports_close = isinstance(caps.get("close"), dict) or caps.get("close") is True
             self.initialized = True
-        except BaseException:
-            await self.close()
+        except BaseException as original:
+            try:
+                await self.close()
+            except Exception:
+                original.add_note("AGY 握手失败后关闭连接异常。")
             raise
 
+    def invalidate_auth(self) -> None:
+        self._fail(AgyError("AUTH", "登录状态已变化，当前会话已失效。", no_retry=True))
+
     async def _write(self, obj: dict, *, cancelling: bool = False) -> None:
-        if self.failed and not cancelling:
-            raise self.failed
-        if self.closed or not self.proc or self.proc.returncode is not None or not self.proc.stdin:
-            raise AgyError("TRANSPORT", "AGY 连接已关闭。")
         data = (
             json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
         ).encode()
         async with self.write_lock:
+            # 排队期间可能切换登录或关闭连接。检查与写入之间不能让出事件循环。
+            if self.failed and not cancelling:
+                raise self.failed
+            if obj.get("method") == "session/prompt" and self.pre_prompt_guard is not None:
+                self.pre_prompt_guard()
+            if self.closed or not self.proc or self.proc.returncode is not None or not self.proc.stdin:
+                raise AgyError("TRANSPORT", "AGY 连接已关闭。")
             try:
                 self.proc.stdin.write(data)
                 if obj.get("method") == "session/prompt":
@@ -227,13 +279,15 @@ class AcpClient:
             except (BrokenPipeError, ConnectionError):
                 raise AgyError("TRANSPORT", "AGY 输入管道已关闭。") from None
 
-    async def request(self, method: str, params: dict, timeout: int) -> dict:
+    async def request(self, method: str, params: dict, timeout: float) -> dict:
         self.stage = (
             method
             if method
             in {
                 "initialize",
                 "session/new",
+                "session/resume",
+                "session/close",
                 "session/set_config_option",
                 "session/prompt",
             }
@@ -289,7 +343,36 @@ class AcpClient:
         sid = result.get("sessionId")
         if not isinstance(sid, str) or not sid:
             raise AgyError("PROTOCOL", "AGY 没有返回 sessionId。")
+        return self._bind_session(sid, result)
+
+    async def resume_session(
+        self, session_id: str, cwd: Path, mcp_servers: list | None = None,
+    ) -> dict:
+        result = await self.request(
+            "session/resume",
+            {"sessionId": session_id, "cwd": str(cwd), "mcpServers": mcp_servers or []},
+            self.settings.startup_timeout,
+        )
+        if (not isinstance(result, dict) or result.get("sessionId", session_id) != session_id
+                or not isinstance(result.get("configOptions"), list)):
+            raise AgyError("PROTOCOL", "AGY 恢复会话回执无效。", stage="session/resume")
+        return self._bind_session(session_id, result)
+
+    async def close_session(self, timeout: float = 5.0) -> str:
+        if not self.supports_close:
+            return "unsupported"
+        if not self.alive or not self.session_id:
+            return "failed"
+        try:
+            async with asyncio.timeout(timeout):
+                await self.request("session/close", {"sessionId": self.session_id}, timeout)
+        except Exception:
+            return "failed"
+        return "closed"
+
+    def _bind_session(self, sid: str, result: dict) -> dict:
         self.session_id = sid
+        self.session_tier_id = _extract_tier_id(result)
         self.available_commands = self._pending_commands.get(sid, frozenset())
         self._commands_received.clear()
         if sid in self._pending_commands:
@@ -327,6 +410,9 @@ class AcpClient:
             return error
         priority = (
             "CLI_WRAPPER",
+            "POLICY",
+            "VERIFICATION_REQUIRED",
+            "REGION",
             "PROXY_AUTH",
             "PROXY",
             "TLS",
@@ -339,7 +425,11 @@ class AcpClient:
         codes = {code for code, stage in self.stderr_diagnostics if stage == self.stage}
         for code in priority:
             if code in codes:
-                return classified_error(code, stage=self.stage, exit_code=error.exit_code)
+                verification = code == "VERIFICATION_REQUIRED"
+                return classified_error(
+                    "AUTH" if verification else code, verification=verification,
+                    stage=self.stage, exit_code=error.exit_code,
+                )
         return error
 
     async def _transport_error(self, error: AgyError) -> AgyError:
@@ -450,7 +540,10 @@ class AcpClient:
             text = window.decode("utf-8", "replace")
             for line in text.splitlines():
                 # AGY emits this background message even during successful use.
-                code = remote_error(line).code
+                detail = remote_error(line)
+                code = detail.code
+                if code == "AUTH" and detail.no_fallback:
+                    code = "VERIFICATION_REQUIRED"
                 if code == "AUTH" and re.search(r"not.logged.in", line, re.IGNORECASE):
                     continue
                 if code != "UPSTREAM":
@@ -462,11 +555,7 @@ class AcpClient:
             window = window.rsplit(b"\n", 1)[-1] if b"\n" in window else window
 
     def _permission_option(self, params: object) -> tuple[str, str] | None:
-        """Bind a one-time grant to a live observation before returning its option.
-
-        This is not host approval or execution. The later tools/call still passes
-        the broker's session/schema/budget checks and AstrBot's executor. A scoped read additionally reserves its budget before the reply.
-        """
+        """通过当前会话门禁及调用账本核验后，选择唯一的一次性授权选项。"""
         broker = self.tool_broker
         if (
             not self.alive
@@ -489,58 +578,10 @@ class AcpClient:
             return None
         if call.get("status") not in ("pending", "in_progress"):
             return None
-        if call.get("name") == "read_file":
-            observed = broker.read_calls.get(ident)
-            args_key = read_args_digest(call.get("rawInput"))
-            if (not self.verified_read or not observed or observed[1] != "pending"
-                    or call.get("status") != "pending"
-                    or not broker.settings.enable_tools or broker.settings.builtin_read_file != "allow_once"
-                    or read_target(call, broker.read_workspace) != observed[0]
-                    or (ident in broker.read_args and args_key != broker.read_args[ident])
-                    or ident in broker.read_decisions or broker.read_ledger_full
-                    or broker.count >= broker.settings.tool_max_calls):
-                return None
-        else:
-            call_name = call.get("name")
-            name = broker.active_snapshot.notification_name(call_name, call)
-            observed = broker.notifications.get(ident)
-            observed_wrapped = bool(observed[3]) if observed and len(observed) >= 4 else False
-            if (
-                name is None
-                and call_name == CALL_MCP_TOOL_NAME
-                and observed_wrapped
-                and "args" not in call
-                and "rawInput" not in call
-                and observed[0] in broker.active_snapshot.to_wire
-            ):
-                name = observed[0]
-            if (name is None or not observed or observed[0] != name
-                    or (call_name == CALL_MCP_TOOL_NAME) != observed_wrapped
-                    or observed[1] not in ("pending", "in_progress")
-                    or not broker.permission_args_match(ident, call)):
-                return None
-        options = params.get("options")
-        if not isinstance(options, list):
+        if not broker.authorize_permission(call, verified_read=self.verified_read):
             return None
-        identifiers = set()
-        once = []
-        for option in options:
-            if not isinstance(option, dict):
-                return None
-            option_id = option.get("optionId")
-            if (
-                not isinstance(option_id, str)
-                or not option_id.strip()
-                or option_id in identifiers
-                or option.get("kind") not in (
-                    "allow_once", "allow_always", "reject_once", "reject_always"
-                )
-            ):
-                return None
-            identifiers.add(option_id)
-            if option.get("kind") == "allow_once":
-                once.append(option_id)
-        return (ident, once[0]) if len(once) == 1 else None
+        option_id = _select_unique_allow_once(params.get("options"))
+        return (ident, option_id) if option_id is not None else None
 
     async def _reject_request(self, obj: dict) -> None:
         # Deny by default; an allow-once MCP transit grant never executes a tool.
@@ -550,12 +591,7 @@ class AcpClient:
             if grant is not None:
                 ident, option_id = grant
                 self.permission_grants.add(ident)
-                if obj["params"]["toolCall"].get("name") == "read_file":
-                    broker = self.tool_broker
-                    broker.read_decisions[ident] = True
-                    broker.count += 1
-                    if broker.on_builtin_call:
-                        broker.on_builtin_call()
+                self.tool_broker.record_permission_grant(obj["params"]["toolCall"])
                 reply["result"] = {
                     "outcome": {"outcome": "selected", "optionId": option_id}
                 }
@@ -573,9 +609,8 @@ class AcpClient:
                     call = call if isinstance(call, dict) else {}
                     name, ident = call.get("name"), call.get("toolCallId")
                     broker = self.tool_broker
-                    if (broker and isinstance(ident, str) and ident in broker.read_calls
-                            and not broker.read_ledger_full):
-                        broker.read_decisions.setdefault(ident, False)
+                    if broker:
+                        broker.record_permission_denial(call)
                     if len(self.permission_errors) < 128:
                         self.permission_errors.append(PermissionDenial(
                             method="session/request_permission",
@@ -656,11 +691,12 @@ class AcpClient:
         if not isinstance(kind, str):
             raise AgyError("PROTOCOL", "ACP 通知类型无效。")
         if kind in ("tool_call", "tool_call_update"):
-            ident = update.get("toolCallId")
-            if update.get("name") == "search_web" or (
-                isinstance(ident, str) and self.tool_broker is not None
-                and ident in self.tool_broker.search_seen
-            ):
+            broker = self.tool_broker
+            if broker is None:
+                auto_possible = update.get("name") == "search_web"
+            else:
+                auto_possible = getattr(broker, "may_auto_execute", broker.is_search_call)(update)
+            if auto_possible:
                 self.auto_builtin_possible = True
                 if self.on_auto_builtin is not None:
                     self.on_auto_builtin()
@@ -675,6 +711,10 @@ class AcpClient:
             self.context_usage.observe(update)
             return
         if kind in {"current_model_update", "config_option_update"}:
+            selection = self.model_selection
+            if (self.confirmed_model and selection and selection.model == self.confirmed_model
+                    and selection.matches_update(update)):
+                return
             self.context_usage.observe({})
             self.context_usage.model_known = False
             return
@@ -805,6 +845,8 @@ class AcpClient:
                         raise self._diagnose(remote_error(result["error"]))
                     if not isinstance(reason, str):
                         raise AgyError("PROTOCOL", "ACP 终态缺少有效的 stopReason。")
+                    # A final warning may have no newline, even on a failed stop.
+                    remaining = self.text_guard.end_segment()
                     if reason in {
                         "error",
                         "failed",
@@ -817,7 +859,6 @@ class AcpClient:
                         raise self._diagnose(
                             AgyError(code, "AGY agent 执行失败，请检查官方 CLI。")
                         )
-                    remaining = self.text_guard.end_segment()
                     if remaining:
                         yield Event("text", remaining)
                     if self.text_guard.retries.error_code:

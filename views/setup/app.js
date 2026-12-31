@@ -2,10 +2,12 @@ import {getLanguage, mountLanguage, t} from "./modules/i18n.js";
 import {parseBridgeError, isAuthDeniedError, formatPanelError, createApi} from "./modules/api.js";
 import {createSetupStore} from "./modules/state.js";
 import {createDom} from "./modules/dom.js";
+import {mountCustomSelects} from "./modules/custom-select.js";
 import {mountTheme} from "./modules/theme.js";
 import {createClipboard} from "./modules/clipboard.js";
 import {buildDiagnosticReport, mountDiagnosticCopy} from "./modules/diagnostics.js";
 import {mountEnvironment} from "./modules/environment.js";
+import {mountRiskNotice} from "./modules/risk-notice.js";
 import {mountProviders} from "./modules/providers.js";
 import {mountToolPolicy} from "./modules/tool-policy.js";
 import {mountQuota} from "./modules/quota.js";
@@ -21,11 +23,18 @@ export async function mountSetupPage({
 }) {
   const dom = createDom(document);
   const {$, badge, dialogs, el} = dom;
+  const selects = mountCustomSelects({window, document, dom, setTimeout, clearTimeout});
+  dom.setSelectBridge({
+    resolveFocus: selects.resolveFocus,
+    closeAll: selects.closeAll,
+    sync: selects.sync,
+  });
   const store = createSetupStore(document);
   const api = createApi(bridge, {setTimeout, clearTimeout});
   const {copy, copyText, toast, clearFeedback} = createClipboard({document, navigator, $, setTimeout, clearTimeout, store});
   const theme = mountTheme({window, document, $});
   const environment = mountEnvironment({window, dom, store, action, copy, copyText, toast});
+  const risk = mountRiskNotice({dom, store, action});
   const providers = mountProviders({document, Option, dom, store, api, action, showError, recover, copyText});
   const policy = mountToolPolicy({Option, dom, store, api, recover, toast});
   const quota = mountQuota({window, dom, store, api, setTimeout, clearTimeout, recover});
@@ -69,6 +78,7 @@ export async function mountSetupPage({
   }
 
   function closeDialogs() {
+    selects.closeAll(false);
     sessions.closeSessionConfirm();
     providers.closeImpactModal(false);
     providers.closeFormModal(false);
@@ -117,6 +127,7 @@ export async function mountSetupPage({
     if (!data) return;
     const busy = store.actionPending || store.resyncing || data.busy || data.login.busy;
     if (!preserveConnection) setConnection(busy ? "正在同步…" : "已连接 AstrBot", busy ? "busy" : "ok");
+    risk.render();
     environment.renderEnvironment({...data, providers: data.providers ?? []}, busy);
     providers.renderProviders({...data, providers: data.providers ?? []}, busy, {cliChanged});
     policy.renderToolPolicy();
@@ -263,6 +274,7 @@ export async function mountSetupPage({
   }
 
   function pauseRefresh() {
+    selects.closeAll(false);
     clearTimeout(pollTimer);
     pollRead = null;
     recoveryQueued = false;
@@ -284,6 +296,7 @@ export async function mountSetupPage({
 
   function onPageHide({persisted = false} = {}) {
     if (store.disposed) return;
+    risk.later();
     store.hide(persisted);
     connecting = null;
     api.cancelPending();
@@ -309,6 +322,7 @@ export async function mountSetupPage({
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pageshow", onPageShow);
       language.dispose();
+      selects.dispose();
     }
   }
 
@@ -320,6 +334,7 @@ export async function mountSetupPage({
   }
 
   function onKeyDown(event) {
+    if (event.key === "Escape" && selects.handleEscape(event)) return;
     dialogs.handleKey(event, id => {
       if (id === "modal-impact") providers.closeImpactModal();
       else if (id === "modal-form") providers.closeFormModal();
@@ -378,6 +393,7 @@ export async function mountSetupPage({
     $("quota-auto-switch").disabled = true;
     for (const sec of [60, 120, 300]) $(`quota-interval-${sec}`).disabled = true;
     $("quota-body").replaceChildren(el("div", "quota-empty", t("请从 AstrBot 管理面板打开后查看账号额度。")));
+    selects.syncAll();
   }
   const language = mountLanguage({window, document, navigator, onChange: () => {
     if (!store.isLive()) return;
@@ -394,13 +410,15 @@ export async function mountSetupPage({
     quota.renderQuota();
     daily.renderDaily();
     history.renderTurnHistory();
+    selects.syncAll();
   }});
+  selects.syncAll();
   if (bridge) await connect();
   else renderNoBridge();
 
   return {
     dispose: () => onPageHide(),
-    render, action, poll, switchTab,
+    render, action, poll, switchTab, selects,
     providers, monitor, history, quota, daily, toolPolicy: policy,
     renderMonitor: monitor.renderMonitor, refreshMonitor: monitor.refreshMonitor,
     renderTurnHistory: history.renderTurnHistory, toggleTurnHistory: history.toggleTurnHistory, loadTurnHistory: history.loadTurnHistory,

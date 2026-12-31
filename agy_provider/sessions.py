@@ -1,7 +1,6 @@
 """Bounded native process pool; AstrBot history is the source of truth."""
 
 import asyncio
-import re
 import secrets
 import time
 import uuid
@@ -13,6 +12,7 @@ from pathlib import Path
 
 from astrbot.api import logger
 
+from .auth import bridge_auth
 from .builtin_tools import BuiltinDenied, is_known_builtin, supports_read
 from .config import Settings
 from .errors import AgyError, classified_error
@@ -27,9 +27,11 @@ from .messages import (
     tool_continuation_tail,
 )
 from .models import catalog, select
+from .native_agent import NativeAgentBroker
 from .paths import remove_tree_robust, windows_long_path
 from .process import (
     LaunchInfo,
+    _guardrails,
     _join_owned,
     allocate_home,
     cli_changed,
@@ -38,205 +40,48 @@ from .process import (
     launch_args,
     populate_home,
 )
+from .session_policy import (
+    ReuseDecision,
+    SentWindow,
+    _UNSET,
+    _UPSTREAM_CAPACITY_NOTICE_RE,
+    classify_rebuild,
+    check_persisted_reuse,
+    compare_history,
+    decide_reuse,
+    match_persisted_binding,
+    strip_upstream_capacity_notices,
+)
+from .session_resume import (
+    MAX_HOST_EXPECTED_HASHES,
+    MAX_PERSISTED_PER_INSTANCE_FLOOR,
+    RESUME_SCHEMA_VERSION,
+    RESUME_TTL_SECONDS,
+    PersistedSessionRecord,
+    ResumeStore,
+    SlotLease,
+    current_epoch,
+    ensure_strict_settings,
+    file_sha256,
+    is_epoch_rotation_pending,
+    is_resume_disabled_for_data_root,
+    is_safe_session_id,
+    is_sha256_hex,
+    pending_epoch_rotations,
+    policy_fingerprint,
+    scrub_auth_file,
+    verify_persisted_home,
+)
 from .telemetry import TelemetryTracker, TurnMeter
 from .tools import ToolBroker, ToolSnapshot, result_text_bytes
 from .transport import AcpClient, Event, image_capability
-
-_UNSET = object()
-_MAX_LATE_TOOL_RESULT_AGE = 3600
-
-_UPSTREAM_CAPACITY_NOTICE_RE = re.compile(
-    r"^⚠\ufe0f?\s+API error \(attempt \d+\): UNAVAILABLE \(code 503\): "
-    r"No capacity available for model \S+ on the server$"
+from .turn_runner import (
+    _MAX_LATE_TOOL_RESULT_AGE,
+    TimedOutTool,
+    TurnHooks,
+    run_stream_turn,
+    tool_events,
 )
-
-
-def strip_upstream_capacity_notices(text: str) -> tuple[str, int]:
-    """Remove CLI 503 capacity retry lines and extra blank lines around them."""
-    if not text:
-        return text, 0
-    kept: list[str] = []
-    pending_blanks: list[str] = []
-    removed = 0
-    after_notice = False
-    had_blank_before_notice = False
-
-    for line in text.splitlines(keepends=True):
-        stripped = line.strip()
-        if _UPSTREAM_CAPACITY_NOTICE_RE.match(stripped):
-            removed += 1
-            if pending_blanks:
-                had_blank_before_notice = True
-            pending_blanks.clear()
-            after_notice = True
-        elif stripped == "":
-            pending_blanks.append(line)
-        else:
-            if kept:
-                if not after_notice:
-                    kept.extend(pending_blanks)
-                elif pending_blanks or had_blank_before_notice:
-                    kept.append(pending_blanks[0] if pending_blanks else "\n")
-            pending_blanks.clear()
-            after_notice = False
-            had_blank_before_notice = False
-            kept.append(line)
-
-    if removed == 0:
-        return text, 0
-    if not after_notice:
-        kept.extend(pending_blanks)
-    elif kept:
-        kept[-1] = kept[-1].rstrip("\r\n")
-    return "".join(kept), removed
-
-
-@dataclass
-class SentWindow:
-    hashes: list[str] = field(default_factory=list)
-    omitted_messages: int = 0
-    window_hash: str = ""
-
-
-@dataclass
-class ReuseDecision:
-    reuse: bool
-    reasons: list[str]
-    history_relation: str  # exact / host_trim / rewrite / append_gap / unknown
-
-
-def compare_history(expected: list[str], incoming: list[str]) -> str:
-    """Compare incoming host history hashes against session host_expected."""
-    if not expected:
-        return "unknown"
-    if expected == incoming:
-        return "exact"
-    if 0 < len(incoming) < len(expected) and expected[-len(incoming) :] == incoming:
-        return "host_trim"
-    if len(incoming) > len(expected) and incoming[: len(expected)] == expected:
-        return "append_gap"
-    return "rewrite"
-
-
-def classify_rebuild(
-    session,
-    request: ConversationInput,
-    tombstone: object = None,
-    *,
-    temporary: bool = False,
-    model: object = _UNSET,
-    effort: object = _UNSET,
-    snapshot: object = _UNSET,
-    allow_builtins: object = _UNSET,
-) -> list[str]:
-    """Collect all matching rebuild reasons in deterministic diagnostic order."""
-    incoming = request.hashes[:-1]
-    expected = getattr(session, "host_expected", None)
-    if expected is None:
-        expected = getattr(session, "expected", [])
-    history_relation = compare_history(expected, incoming)
-    reasons: list[str] = []
-
-    if temporary:
-        reasons.append("no_identity")
-    elif tombstone:
-        if isinstance(tombstone, str):
-            reasons.append(tombstone)
-        elif isinstance(tombstone, (list, tuple)):
-            reasons.extend(str(item) for item in tombstone if item)
-
-    client = getattr(session, "client", None)
-    if client is None:
-        if not temporary and not tombstone:
-            reasons.append("runtime_restart" if incoming else "cold_start")
-    else:
-        if not getattr(client, "alive", False) or not getattr(client, "reusable", True):
-            reasons.append("process_dead")
-        if (
-            getattr(session, "system_hash", "") != request.system_hash
-            or getattr(session, "system_structured", False)
-            != getattr(request, "system_structured", False)
-            or getattr(request, "force_rebuild", False)
-        ):
-            reasons.append("system_changed")
-        if model is not _UNSET and getattr(session, "model", "") != model:
-            reasons.append("model_changed")
-        if effort is not _UNSET and getattr(session, "effort", "") != effort:
-            reasons.append("effort_changed")
-        if snapshot is not _UNSET:
-            req_tool_hash = (
-                snapshot.fingerprint
-                if (snapshot is not None and getattr(snapshot, "tools", None))
-                else ""
-            )
-            if getattr(session, "tool_hash", "") != req_tool_hash:
-                reasons.append("tool_hash_changed")
-        if (
-            allow_builtins is not _UNSET
-            and getattr(session, "allow_builtins", False) != bool(allow_builtins)
-            and "tool_hash_changed" not in reasons
-        ):
-            reasons.append("tool_hash_changed")
-        broker = getattr(session, "broker", None)
-        if broker is not None and max(len(getattr(broker, "seen", ())),
-                                      len(getattr(broker, "read_decisions", ())),
-                                      len(getattr(broker, "search_seen", ()))) >= 4000:
-            reasons.append("tool_ledger_limit")
-        if history_relation == "host_trim":
-            reasons.append("history_host_trim")
-        elif history_relation == "rewrite":
-            reasons.append("history_rewrite")
-        elif history_relation == "append_gap":
-            reasons.append("history_append_gap")
-        elif history_relation == "unknown" and not reasons:
-            reasons.append("cold_start")
-
-    seen: set[str] = set()
-    unique: list[str] = []
-    for reason in reasons:
-        if reason not in seen:
-            seen.add(reason)
-            unique.append(reason)
-    return unique
-
-
-def decide_reuse(
-    session,
-    request: ConversationInput,
-    model: str,
-    effort: str,
-    snapshot: ToolSnapshot | None = None,
-    *,
-    temporary: bool = False,
-    tombstone: object = None,
-    allow_builtins: object = _UNSET,
-) -> ReuseDecision:
-    expected = getattr(session, "host_expected", None)
-    if expected is None:
-        expected = getattr(session, "expected", [])
-    history_relation = compare_history(expected, request.hashes[:-1])
-    reasons = classify_rebuild(
-        session,
-        request,
-        tombstone,
-        temporary=temporary,
-        model=model,
-        effort=effort,
-        snapshot=snapshot,
-        allow_builtins=allow_builtins,
-    )
-    reuse = not reasons and history_relation == "exact"
-    return ReuseDecision(reuse=reuse, reasons=reasons, history_relation=history_relation)
-
-
-@dataclass
-class TimedOutTool:
-    signal: asyncio.Event
-    expires_at: float
-    history_hashes: list[str]
-    source_revision: str | None
-    transient_hash: str
-
 
 @dataclass
 class Session:
@@ -244,6 +89,8 @@ class Session:
     broker: ToolBroker | None = None
     tool_hash: str = ""
     allow_builtins: bool = False
+    native_agent_enabled: bool = False
+    native_sender_hash: str = field(default="", repr=False)
     home: Path | None = None
     system_hash: str = ""
     system_structured: bool = False
@@ -261,10 +108,97 @@ class Session:
     timed_out_tool: TimedOutTool | None = None
     cli_identity: tuple | None = None
     temporary: bool = False
+    catalog_probe: bool = False
     closing_previous_client: bool = False
     generation: str = field(default_factory=lambda: secrets.token_hex(16), repr=False)
     last_turn: dict | None = None
     settling_meter: TurnMeter | None = field(default=None, repr=False, compare=False)
+    persisted_slot_id: str | None = None
+    resume_clean: bool = False
+    resume_pending_record: PersistedSessionRecord | None = field(default=None, repr=False)
+    persist_on_close: bool = False
+    agents_md_hash: str = ""
+    cli_version: str = ""
+    tier_id: str | None = None
+    read_allowed: bool = False
+    search_allowed: bool = False
+    has_mcp: bool = False
+    resume_key: str | None = None
+    resume_epoch: str | None = None
+    resume_created_at: float | None = None
+    _resume_store: ResumeStore | None = field(default=None, repr=False)
+    _auth_data_root: Path | None = field(default=None, repr=False)
+    slot_lease: SlotLease | None = field(default=None, repr=False)
+    auth_generation: int = 0
+    persistable: bool = True
+    last_discard_wall: float = 0.0
+
+    def clear_checkpoint(self):
+        self.resume_clean = self.persist_on_close = False
+        self.resume_pending_record = None
+
+    def _save_home(self, record):
+        store, home = self._resume_store, self.home
+        scrub_auth_file(home)
+        if (self.native_agent_active or record.expires_at <= time.time()
+                or current_epoch(self._auth_data_root) != record.auth_epoch
+                or verify_persisted_home(store.root, record.slot_id) != home
+                or file_sha256(home / "workspace" / "AGENTS.md") != record.agents_md_hash
+                or not self.persist_on_close or self.resume_pending_record is not record
+                or is_epoch_rotation_pending(self._auth_data_root)
+                or is_resume_disabled_for_data_root(self._auth_data_root)):
+            return False
+        store.save(record, protected_slots=store.active_slots)
+        return True
+
+    def _destroy_home(self, record, *, slot_id=None, resume_key=None):
+        # 即使索引不可访问也优先销毁目录，删除绑定时只处理当前租约。
+        try:
+            remove_tree_robust(self.home, strict=True)
+        finally:
+            if record:
+                slot_id = slot_id or record.slot_id
+                resume_key = resume_key or record.session_key
+            if self._resume_store and resume_key and slot_id:
+                try:
+                    self._resume_store.delete(
+                        resume_key, slot_id=slot_id, delete_dir=False,
+                        owner=self.slot_lease,
+                    )
+                except (OSError, ValueError):
+                    logger.warning("AGY 恢复索引撤销失败，已放弃恢复。")
+
+    async def _release_home(self):
+        slot_id = self.persisted_slot_id
+        resume_key = self.resume_key
+        record = self.resume_pending_record
+        saved = False
+        try:
+            try:
+                if self._resume_store and self.persisted_slot_id and self.persist_on_close and record:
+                    saved = await _run_disk(self._save_home, record)
+            except Exception:
+                logger.warning("AGY 隔离会话清理或保存失败，已放弃恢复。")
+            finally:
+                # 保存期间登录切换也可撤销记录。
+                if not saved or not self.persist_on_close or self.resume_pending_record is not record:
+                    self.clear_checkpoint()
+                    await _run_disk(
+                        self._destroy_home, record, slot_id=slot_id, resume_key=resume_key,
+                    )
+        finally:
+            if self.slot_lease:
+                await _run_disk(self.slot_lease.release)
+                self.slot_lease = None
+        self.persisted_slot_id = self.resume_key = self.resume_epoch = None
+        self.resume_created_at = None
+        self.last_discard_wall = 0.0
+        self._resume_store = self._auth_data_root = None
+        self.home = None
+
+    @property
+    def native_agent_active(self) -> bool:
+        return bool(self.native_sender_hash)
 
     @property
     def expected(self) -> list[str]:
@@ -296,19 +230,36 @@ class Session:
     async def _cleanup(self) -> None:
         self.settling_meter = None
         self.last_turn = None
+        closed = False
         try:
             try:
-                if self.broker:
-                    await self.broker.close()
-                    self.broker = None
+                if (self.persist_on_close and self.resume_pending_record and self.home
+                        and self.persisted_slot_id and self.client):
+                    try:
+                        if await self.client.close_session() == "failed":
+                            self.clear_checkpoint()
+                    except Exception:
+                        self.clear_checkpoint()
+                        logger.warning("AGY 会话关闭请求失败，已放弃恢复。")
             finally:
-                if self.client:
-                    await self.client.close()
-                    self.client = None
+                try:
+                    if self.broker:
+                        await self.broker.close()
+                        self.broker = None
+                finally:
+                    if self.client:
+                        await self.client.close()
+                        self.client = None
+            closed = True
         finally:
+            if not closed:
+                self.clear_checkpoint()
             if self.home and self.client is None:
-                await asyncio.to_thread(remove_tree_robust, self.home, strict=True)
-                self.home = None
+                await self._release_home()
+            self.clear_checkpoint()
+            self.agents_md_hash = self.cli_version = ""
+            self.tier_id = None
+            self.read_allowed = self.search_allowed = self.has_mcp = False
             self.host_expected.clear()
             self.sent_window = None
             self.system_hash = ""
@@ -318,6 +269,8 @@ class Session:
             self.model = ""
             self.effort = ""
             self.tool_hash = ""
+            self.native_sender_hash = ""
+            self.native_agent_enabled = False
             self.finalization_signal = None
             self.timed_out_tool = None
             self.cli_identity = None
@@ -326,12 +279,61 @@ class Session:
 BACKGROUND_RUNTIMES = set()
 
 
+async def _run_disk(fn, *args, **kwargs):
+    return await _join_owned(asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs)))
+
+
+def _preserves_error(exc: BaseException | None) -> bool:
+    return exc is not None and (
+        not isinstance(exc, Exception)
+        or (
+            isinstance(exc, AgyError)
+            and (
+                exc.code in {"AUTH", "POLICY", "REGION", "CLI_CHANGED", "CLOSED"}
+                or exc.no_retry
+                or exc.no_fallback
+            )
+        )
+    )
+
+
+def _resume_key(key):
+    # 宿主入口已传入摘要，独立调用方传入的其他键也必须脱敏。
+    return key if is_sha256_hex(key) else digest(key)
+
+
+def _policy(settings, allow_builtins, has_mcp, read_allowed, search_allowed):
+    guardrails = _guardrails(
+        mcp_tools=has_mcp or read_allowed or search_allowed,
+        read_allowed=read_allowed, search_allowed=search_allowed, has_mcp=has_mcp,
+    )
+    return policy_fingerprint(
+        settings, allow_builtins=allow_builtins, read_allowed=read_allowed,
+        search_allowed=search_allowed, has_mcp=has_mcp, guardrails_hash=digest(guardrails),
+    )
+
+
 class Runtime:
-    def __init__(self, settings: Settings, root: Path, *, clock=time.monotonic):
+    def __init__(
+        self, settings: Settings, root: Path, *, clock=time.monotonic,
+        instance_identity: str | None = None, data_root: Path | None = None,
+    ):
         self.settings = settings
         self.clock = clock
         self.admin_secret = secrets.token_bytes(32)
         self.root = windows_long_path(root / ("runtime-" + uuid.uuid4().hex))
+        self.instance_identity = instance_identity if isinstance(instance_identity, str) and instance_identity else None
+        self.auth_data_root = windows_long_path(data_root) if data_root is not None else None
+        self.resume_root = windows_long_path(root / "resume")
+        self.resume_store = ResumeStore(
+            self.resume_root, max_slots=max(settings.max_sessions * 4, MAX_PERSISTED_PER_INSTANCE_FLOOR),
+        )
+        self._active_resume_slots: set[str] = self.resume_store.active_slots
+        self._last_checkpoint_wall: dict[str, float] = {}
+        self.auth_generation = 0
+        self.resume_disabled_due_to_auth_error = False
+        self._maintenance = None
+        self._resume_initialized = False
         self.sessions: dict[str, Session] = {}
         self.pool = asyncio.Condition()
         self.retiring: dict[str, tuple[Session, asyncio.Task]] = {}
@@ -347,7 +349,8 @@ class Runtime:
         self.stopped = False
         self.info_lock = asyncio.Lock()
         self.model_refresh = None
-        self.model_refresh_acquired = None
+        self.model_published = None
+        self.model_refresh_waiters = 0
         self.model_epoch = 0
         self.model_cache: list[str] = []
         self.model_cache_time = 0.0
@@ -360,9 +363,200 @@ class Runtime:
         # late result has been consumed. Recovery state lives with the session.
         self.tool_timeouts: dict[str, None] = {}
         self.telemetry = TelemetryTracker(
-            cost_log_enabled=settings.cost_log_enabled, clock=clock
+            cost_log_enabled=settings.cost_log_enabled, clock=clock,
+            emit_line=lambda line: logger.info(line),
         )
         self.failure_guard = FailureGuard(clock=clock)
+
+    @property
+    def resume_enabled(self) -> bool:
+        return bool(self.settings.experimental_session_resume and self.instance_identity
+                    and self.auth_data_root is not None and not self.resume_disabled_due_to_auth_error
+                    and not is_epoch_rotation_pending(self.auth_data_root)
+                    and not is_resume_disabled_for_data_root(self.auth_data_root))
+
+    async def _run_disk(self, fn, *args, **kwargs):
+        return await _run_disk(fn, *args, **kwargs)
+
+    async def _maintain_resume(self, purge):
+        action = self.resume_store.purge_all if purge else self.resume_store.prune_expired
+        try:
+            await self._run_disk(action, active_slots=self._active_resume_slots)
+        except (OSError, ValueError):
+            logger.warning("AGY 恢复目录维护失败，将继续清理活跃会话。")
+
+    @staticmethod
+    async def _wait_rotation(task) -> bool:
+        if (hasattr(task, "get_loop") and task.get_loop() is asyncio.get_running_loop()
+                and not task.done()):
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                # 登录服务已记录轮换失败，并按数据目录停用恢复。
+                pass
+            return True
+        return False
+
+    async def initialize_resume(self):
+        """在宿主初始化或首次使用时清理旧槽位，等待登录失效任务完成。"""
+        while True:
+            if self.auth_data_root is not None:
+                waited = False
+                for rotation in pending_epoch_rotations(self.auth_data_root):
+                    waited |= await self._wait_rotation(rotation)
+                if waited:
+                    continue
+            if not self._resume_initialized:
+                self._resume_initialized = True
+                self._maintenance = asyncio.create_task(
+                    self._maintain_resume(not self.settings.experimental_session_resume)
+                )
+            task = self._maintenance
+            if task is None:
+                return
+            await asyncio.shield(task)
+            if task is self._maintenance:
+                self._maintenance = None
+
+    def disable_resume_for_process(self):
+        self.resume_disabled_due_to_auth_error = True
+        for session in [*self.sessions.values(), *(s for s, _ in self.retiring.values())]:
+            session.clear_checkpoint()
+
+    def invalidate_auth(self, *, wait_for=None):
+        self.auth_generation += 1
+        self._last_checkpoint_wall.clear()
+        self.invalidate_model_cache()
+        for session in [*self.sessions.values(), *(s for s, _ in self.retiring.values())]:
+            session.clear_checkpoint()
+            session.retire_on_release = True
+            if session.client:
+                session.client.reusable = False
+                session.client.invalidate_auth()
+        for key, session in list(self.sessions.items()):
+            if not session.busy:
+                self._retire(key, session, None if self.stopped else "auth_changed")
+
+        previous = self._maintenance
+        retiring = [task for _, task in self.retiring.values()]
+
+        async def purge():
+            if wait_for is not None:
+                await self._wait_rotation(wait_for)
+            if previous:
+                await previous
+            if retiring:
+                await asyncio.gather(*retiring, return_exceptions=True)
+            await self._maintain_resume(True)
+
+        self._resume_initialized = True
+        self._maintenance = asyncio.create_task(purge())
+
+    def can_try_resume(self, key, tombstone) -> bool:
+        return self.resume_enabled and bool(key) and not tombstone
+
+    def mark_resume_dirty(self, session: Session, key: str | None) -> None:
+        session.clear_checkpoint()
+        if self.resume_enabled and key:
+            session.resume_key = _resume_key(key)
+
+    async def discard_persisted(
+        self, key: str | None, *, session: Session | None = None,
+        slot_id: str | None = None, max_updated_at: float | None = None,
+        strict: bool = False,
+    ) -> None:
+        if session:
+            session.clear_checkpoint()
+        if key and (self.resume_enabled or (strict and session and session.native_agent_active)):
+            try:
+                await self._run_disk(
+                    self.resume_store.delete, _resume_key(key),
+                    slot_id=slot_id, max_updated_at=max_updated_at,
+                    require_revoked=strict,
+                )
+            except (OSError, ValueError):
+                if strict:
+                    if session:
+                        session.retire_on_release = True
+                        if session.client:
+                            session.client.reusable = False
+                    logger.warning("AGY 恢复检查点撤销失败，已中止本轮发送。")
+                    raise AgyError(
+                        "CLOSED",
+                        "AGY 恢复检查点撤销失败，已中止发送以避免恢复过期状态。",
+                        no_retry=True,
+                    ) from None
+                logger.warning("AGY 恢复索引失效失败，已清除内存检查点。")
+            else:
+                if strict and session and max_updated_at is not None:
+                    session.last_discard_wall = max(session.last_discard_wall, float(max_updated_at))
+
+    def build_resume_record(self, session, key, provider_id) -> PersistedSessionRecord | None:
+        if (session.native_agent_active or not self.resume_enabled or not key or not session.persisted_slot_id
+                or not session.client or not is_safe_session_id(getattr(session.client, "session_id", None))
+                or not session.cli_identity or not session.agents_md_hash
+                or not 1 <= len(session.host_expected) <= MAX_HOST_EXPECTED_HASHES):
+            return None
+        # 关闭时在工作线程重新核对磁盘代次。
+        epoch = session.resume_epoch
+        if not epoch or session.auth_generation != self.auth_generation:
+            return None
+        window = session.sent_window or SentWindow()
+        if len(window.hashes) > MAX_HOST_EXPECTED_HASHES:
+            return None
+        now = time.time()
+        updated_at = max(now, session.last_discard_wall + 1e-3) if session.last_discard_wall else now
+        created_at = min(session.resume_created_at or updated_at, updated_at)
+        record = PersistedSessionRecord(
+            schema_version=RESUME_SCHEMA_VERSION, slot_id=session.persisted_slot_id,
+            acp_session_id=session.client.session_id, session_key=_resume_key(key),
+            provider_id_hash=digest(provider_id), instance_identity=self.instance_identity,
+            auth_epoch=epoch, auth_bridge=self.settings.auth_bridge,
+            cli_identity=list(session.cli_identity), cli_version=session.cli_version,
+            tier_id=session.tier_id, policy_fingerprint=_policy(
+                self.settings, session.allow_builtins, session.has_mcp, session.read_allowed,
+                session.search_allowed,
+            ),
+            system_hash=session.system_hash, system_structured=session.system_structured,
+            agents_md_hash=session.agents_md_hash, model=session.model, effort=session.effort,
+            tool_hash=session.tool_hash, allow_builtins=session.allow_builtins,
+            read_allowed=session.read_allowed, search_allowed=session.search_allowed,
+            has_mcp=session.has_mcp, had_transient=session.had_transient,
+            turn_counter=session.turn_counter, host_expected=list(session.host_expected),
+            sent_window_hashes=list(window.hashes), sent_window_omitted=window.omitted_messages,
+            sent_window_hash=window.window_hash, created_at=created_at,
+            updated_at=updated_at, expires_at=updated_at + RESUME_TTL_SECONDS,
+        )
+        return PersistedSessionRecord.from_dict(record.to_dict())
+
+    def last_checkpoint_wall(self, key: str | None) -> float:
+        if not key:
+            return 0.0
+        return self._last_checkpoint_wall.get(_resume_key(key), 0.0)
+
+    def checkpoint_resumable(self, session, key, provider_id) -> None:
+        session.clear_checkpoint()
+        if (session.native_agent_active or not self.resume_enabled or not session.persistable
+                or session.temporary or session.retire_on_release
+                or session.timed_out_tool is not None or session.finalization_signal is not None
+                or (session.broker and (session.broker.delivery_uncertain
+                                        or getattr(session.broker, "pending", None)
+                                        or session.broker.ledger_near_limit()))):
+            return
+        try:
+            record = self.build_resume_record(session, key, provider_id)
+        except OSError:
+            logger.warning("AGY 认证代次不可用，已放弃保存会话。")
+            return
+        if record:
+            session.resume_pending_record = record
+            session.resume_clean = True
+            session.resume_created_at = record.created_at
+            prev = self._last_checkpoint_wall.pop(record.session_key, 0.0)
+            self._last_checkpoint_wall[record.session_key] = max(prev, record.updated_at)
+            limit = max(64, self.settings.max_sessions * 4)
+            while len(self._last_checkpoint_wall) > limit:
+                del self._last_checkpoint_wall[next(iter(self._last_checkpoint_wall))]
 
     @contextmanager
     def waiting(self):
@@ -408,6 +602,11 @@ class Runtime:
             "max_sessions": self.settings.max_sessions,
             "live_processes": live_processes,
             "active_tool_turns": len(self.turns),
+            "waiting_callers": self.callers,
+            "active_requests": self.active_leases,
+            "max_concurrent": self.settings.max_concurrent,
+            "max_pending": self.settings.max_pending,
+            "queue_timeout": self.settings.queue_timeout,
         }
 
     def record_tool_outcome(self, call_id, state):
@@ -422,10 +621,29 @@ class Runtime:
             return await discover(self.settings)
 
     def _retire(self, key: str, session: Session, reason: str | None = None) -> asyncio.Task:
-        """Under the pool condition, transfer the key and its slot to one closer."""
+        """在池锁内交接会话，只有正常回收或停机可提交干净记录。"""
+        slot_id = session.persisted_slot_id or (
+            session.resume_pending_record.slot_id if session.resume_pending_record else None
+        )
+        session.persist_on_close = bool(
+            self.resume_enabled and session.resume_clean and session.resume_pending_record is not None
+            and not session.busy and session.persistable and not session.temporary and not session.retire_on_release
+            and session.timed_out_tool is None and session.finalization_signal is None
+            and session.client is not None and session.client.alive
+            and getattr(session.client, "reusable", True)
+            and (reason in {"idle_expired", "pool_evicted"} or (self.stopped and reason is None))
+        )
+        discard = not session.persist_on_close
+        if discard:
+            session.clear_checkpoint()
+
         async def close():
             try:
-                await session.close()
+                try:
+                    await session.close()
+                finally:
+                    if discard and session.persistable and slot_id:
+                        await self.discard_persisted(key, session=session, slot_id=slot_id)
             except BaseException:
                 async with self.pool:
                     for target, victim in list(self.reservations.items()):
@@ -452,7 +670,8 @@ class Runtime:
         # An eviction can outlive the requesting waiter.
         task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         if reason:
-            self.telemetry.record_eviction(key, reason)
+            # 干净挂起也计入淘汰统计，但不留下阻止后续恢复的标记。
+            self.telemetry.record_eviction(None if session.persist_on_close else key, reason)
         return task
 
     def _claim_retiring_slot(self, key: str) -> bool:
@@ -461,6 +680,11 @@ class Runtime:
             if retiring_key not in claimed and not closer.done():
                 self.reservations[key] = retiring_key
                 return True
+        # 探测会在握手后主动释放槽位，即使最后一个查询者取消也要等到清理完成。
+        # 仍在退役的探测可能已被另一名等待者预订，不能借此提前淘汰聊天。
+        if (any(s.catalog_probe for s in self.sessions.values())
+                or any(s.catalog_probe and not closer.done() for s, closer in self.retiring.values())):
+            return False
         idle = ((k, s) for k, s in self.sessions.items() if not s.busy)
         victim = min(idle, key=lambda pair: pair[1].used_at, default=None)
         if victim is None:
@@ -470,7 +694,14 @@ class Runtime:
         self.reservations[key] = old_key
         return True
 
-    async def _reserve(self, key: str, deadline: float, temporary=False) -> Session:
+    def ensure_sweeper(self):
+        if self.sweeper is None and not self.stopped:
+            BACKGROUND_RUNTIMES.add(self)
+            self.sweeper = asyncio.create_task(self._sweep(), name="agy:idle-reaper")
+
+    async def _reserve(
+        self, key: str, deadline: float, temporary=False, *, allow_eviction: bool = True,
+    ) -> Session:
         owner = object()
         async with self.pool:
             try:
@@ -480,25 +711,30 @@ class Runtime:
                     if asyncio.get_running_loop().time() >= deadline:
                         raise TimeoutError
                     claimed = self.reservation_owners.get(key) is owner
-                    if (self.active_leases >= self.settings.max_concurrent
-                            or key in self.retiring or (not claimed and key in self.reservations)):
+                    saturated = self.active_leases >= self.settings.max_concurrent
+                    session = self.sessions.get(key)
+                    if (saturated or key in self.retiring or (not claimed and key in self.reservations)):
                         with self.waiting():
+                            # 只有探测占满并发槽时才让出，聊天仍须等待原租约正常释放。
+                            if (saturated and allow_eviction and (session is None or not session.busy)
+                                    and any(s.catalog_probe for s in self.sessions.values())):
+                                self._cancel_model_refresh()
                             await self.pool.wait()
                         continue
-                    session = self.sessions.get(key)
                     if session is None:
                         held = len(self.sessions) + len(self.retiring)
                         held += sum(victim is None for victim in self.reservations.values())
                         slot_ready = claimed and self.reservations[key] is None
                         if slot_ready or held < self.settings.max_sessions:
                             session = self.sessions[key] = Session(used_at=self.clock())
+                        elif not allow_eviction:
+                            raise AgyError("BUSY", "AGY 会话池已满，暂时无法刷新模型目录，请稍后再试。")
                         elif not claimed:
                             if self.callers < self.settings.max_pending and self._claim_retiring_slot(key):
                                 self.reservation_owners[key] = owner
                     if session is not None and not session.busy:
-                        if not temporary and self.sweeper is None:
-                            BACKGROUND_RUNTIMES.add(self)
-                            self.sweeper = asyncio.create_task(self._sweep(), name="agy:idle-reaper")
+                        if not temporary:
+                            self.ensure_sweeper()
                         self.active_leases += 1
                         session.busy = True
                         return session
@@ -529,22 +765,64 @@ class Runtime:
             await cleanup
 
     @asynccontextmanager
-    async def lease(self, key: str, temporary: bool, *, deadline: float | None = None):
+    async def lease(
+        self, key: str, temporary: bool, *, deadline: float | None = None,
+        allow_eviction: bool = True,
+    ):
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用或重新加载。")
+        await self.initialize_resume()
         if deadline is None:
             deadline = asyncio.get_running_loop().time() + self.settings.queue_timeout
         try:
             async with asyncio.timeout_at(deadline):
-                session = await self._reserve(key, deadline, temporary)
+                if allow_eviction:
+                    session = await self._reserve(key, deadline, temporary)
+                else:
+                    session = await self._reserve(key, deadline, temporary, allow_eviction=False)
                 # 获得租约后、首次让出事件循环前标记，目录探测和匿名请求均不可管理。
                 session.temporary = temporary
         except TimeoutError:
             raise AgyError("BUSY", "等待 AGY 会话超时，请稍后再试。") from None
+        body_exc: BaseException | None = None
         try:
             yield session
+        except BaseException as exc:
+            body_exc = exc
+            session.clear_checkpoint()
+            raise
         finally:
-            await _join_owned(asyncio.create_task(self._release(key, session, temporary)))
+            pending_record = session.resume_pending_record
+            slot_id = session.persisted_slot_id or (
+                pending_record.slot_id if pending_record else None
+            )
+            slot_updated_at = pending_record.updated_at if pending_record else None
+            release_task = asyncio.create_task(self._release(key, session, temporary))
+            cancelled = None
+            while not release_task.done():
+                try:
+                    await asyncio.shield(release_task)
+                except asyncio.CancelledError as exc:
+                    # 先阻止并发退役保存，再等待租约和目录清理完成。
+                    session.clear_checkpoint()
+                    cancelled = exc
+                except Exception:
+                    break
+            try:
+                release_task.result()
+            except Exception:
+                if body_exc is not None or cancelled is not None:
+                    logger.warning("AGY 租约释放清理失败，已保留原始异常。")
+                else:
+                    raise
+            finally:
+                if cancelled is not None:
+                    session.clear_checkpoint()
+                    if slot_id and session.persistable:
+                        await self.discard_persisted(
+                            key, session=session, slot_id=slot_id, max_updated_at=slot_updated_at,
+                        )
+                    raise cancelled
 
     async def open(
         self,
@@ -553,10 +831,11 @@ class Runtime:
         snapshot=None,
         *,
         allow_builtins: bool = False,
+        native_sender_hash: str = "",
     ) -> dict:
         async with session.lifecycle:
             return await self._open_unlocked(
-                session, system, snapshot, allow_builtins=allow_builtins
+                session, system, snapshot, allow_builtins=allow_builtins, native_sender_hash=native_sender_hash,
             )
 
     async def _open_unlocked(
@@ -566,7 +845,10 @@ class Runtime:
         snapshot=None,
         *,
         allow_builtins: bool = False,
+        native_sender_hash: str = "",
     ) -> dict:
+        start_epoch = self.model_epoch
+        session.auth_generation = self.auth_generation
         # 先使旧句柄和本代结算失效，再等待旧 client 清理。
         session.generation = secrets.token_hex(16)
         session.settling_meter = None
@@ -574,11 +856,74 @@ class Runtime:
         session.turn_counter = 0
         session.model = ""
         session.closing_previous_client = True
-        await session.close_unlocked()
-        session.closing_previous_client = False
+        try:
+            await session.close_unlocked()
+        finally:
+            session.closing_previous_client = False
+        if self.stopped:
+            raise AgyError("CLOSED", "插件已停用。")
+        if session.retire_on_release or session.auth_generation != self.auth_generation:
+            raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
         info = await self.launch_info()
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用。")
+        if session.retire_on_release or session.auth_generation != self.auth_generation:
+            raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
+        if native_sender_hash:
+            if not (self.settings.experimental_native_agent and self.settings.enable_tools
+                    and is_sha256_hex(native_sender_hash) and not allow_builtins):
+                raise AgyError("TOOL_CONTEXT", "完整 Agent 模式与当前工具策略不匹配。")
+            session.native_sender_hash = native_sender_hash
+        flags = self._tool_flags(info, snapshot, allow_builtins)
+        has_mcp, read_allowed, search_allowed = flags
+        tools_mode = any(flags) or session.native_agent_active
+
+        def create_home():
+            if session.home is None:
+                session.home = allocate_home(self.root, canonical=tools_mode and read_allowed)
+            populate_home(
+                session.home, system, tools_mode=tools_mode, settings=self.settings,
+                read_allowed=read_allowed, search_allowed=search_allowed, has_mcp=has_mcp,
+                native_agent=session.native_agent_active,
+            )
+            if session.persisted_slot_id:
+                session.agents_md_hash = file_sha256(session.home / "workspace" / "AGENTS.md") or ""
+
+        async def allocate():
+            epoch = await self._run_disk(current_epoch, self.auth_data_root)
+            slot, home, lease = await self._run_disk(self.resume_store.allocate_slot)
+            self._own_slot(session, slot, home, epoch, lease)
+
+        try:
+            # 管理员权限绑定当前发送者，仅在内存复用。仍须在发包前撤销同一会话的旧检查点。
+            if self.resume_enabled and session.persistable and not session.temporary and not session.native_agent_active:
+                await _join_owned(asyncio.create_task(allocate()))
+            await self._run_disk(create_home)
+            if self.stopped:
+                raise AgyError("CLOSED", "插件已停用。")
+            if session.retire_on_release or session.auth_generation != self.auth_generation:
+                raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
+            result = await self._start_session(session, info, snapshot, allow_builtins, flags)
+            if not session.temporary and info.identity is not None and start_epoch == self.model_epoch:
+                self._remember_models(catalog(result), info.identity)
+            return result
+        except BaseException:
+            session.retire_on_release = True
+            try:
+                await session.close_unlocked()
+            except Exception:
+                logger.warning("AGY 会话启动失败后清理异常，将保留原始错误。")
+            raise
+
+    def _own_slot(self, session, slot, home, epoch, lease):
+        session.slot_lease = lease
+        session._resume_store = self.resume_store
+        session._auth_data_root = self.auth_data_root
+        session.persisted_slot_id = slot
+        session.home = home
+        session.resume_epoch = epoch
+
+    def _tool_flags(self, info, snapshot, allow_builtins):
         has_mcp = bool(snapshot and snapshot.tools)
         read_allowed = bool(
             allow_builtins
@@ -591,139 +936,263 @@ class Runtime:
             and self.settings.enable_tools
             and self.settings.builtin_search_web == "allow"
         )
-        tools_mode = has_mcp or read_allowed or search_allowed
-        def create_home():
-            # The lifecycle lock covers the worker until it has stopped writing.
-            # Publish ownership immediately after exclusive directory creation.
-            session.home = allocate_home(self.root, canonical=tools_mode and read_allowed)
-            populate_home(
-                session.home, system, tools_mode=tools_mode, settings=self.settings,
-                read_allowed=read_allowed, search_allowed=search_allowed, has_mcp=has_mcp,
-            )
+        return has_mcp, read_allowed, search_allowed
 
-        try:
-            await _join_owned(asyncio.create_task(asyncio.to_thread(create_home)))
+    def _check_launch(self, info):
+        if self.stopped:
+            raise AgyError("CLOSED", "插件已停用。")
+        if info.identity is not None and configured_binary_identity(self.settings) != info.identity:
+            raise cli_changed()
+
+    async def _start_session(self, session, info, snapshot, allow_builtins, flags, record=None):
+        """新建和恢复共用启动与权限边界，绝不接续旧桥或旧账本。"""
+        self._check_launch(info)
+        has_mcp, read_allowed, search_allowed = flags
+        workspace = session.home / "workspace"
+        client = session.client = AcpClient(self.settings)
+        await client.start(
+            launch_args(info, session.home, customizations_mode=self.settings.agy_customizations_mode),
+            workspace,
+        )
+        self._check_launch(info)
+        if session.retire_on_release or session.auth_generation != self.auth_generation:
+            raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
+        if record and not client.supports_resume:
+            raise AgyError("UNSUPPORTED", "当前 CLI 未声明会话恢复能力。")
+        servers = []
+        session.native_agent_enabled = self.settings.experimental_native_agent
+        if any(flags) or session.native_agent_active:
+            broker_type = NativeAgentBroker if session.native_agent_active else ToolBroker
+            broker = session.broker = broker_type(snapshot or ToolSnapshot(None), self.settings)
+            if read_allowed and client.verified_read:
+                broker.read_workspace = workspace
+            broker.client = client
+            broker.audit_sink = self.record_tool_outcome
+            if has_mcp:
+                servers = [await broker.start()]
+            client.tool_broker = broker
+        if record:
+            epoch = await self._run_disk(current_epoch, self.auth_data_root)
+            if session.retire_on_release or epoch != record.auth_epoch:
+                raise AgyError("AUTH", "登录状态已变化，会话恢复已中止。", no_retry=True)
+            result = await client.resume_session(record.acp_session_id, workspace, servers)
+        else:
+            result = await client.new_session(workspace, servers)
+        self._check_launch(info)
+        if session.retire_on_release or session.auth_generation != self.auth_generation:
+            raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
+        session.cli_identity = info.identity
+        session.cli_version = info.version
+        session.tier_id = getattr(client, "session_tier_id", None)
+        if record and record.tier_id != session.tier_id:
+            raise AgyError("PROTOCOL", "恢复回执的订阅档位已变化。")
+        if session.broker:
+            session.broker.session_id = client.session_id
+        session.tool_hash = snapshot.fingerprint if has_mcp else ""
+        session.allow_builtins = allow_builtins
+        session.has_mcp, session.read_allowed, session.search_allowed = flags
+        return result
+
+    async def try_resume(
+        self, session, key, provider_id, request, model, effort, snapshot, *,
+        allow_builtins, tombstone, select_fn,
+    ):
+        if session.native_agent_active:
+            return None
+        if not self.can_try_resume(key, tombstone) or session.temporary or not session.persistable:
+            return None
+        await self.initialize_resume()
+        if not self.resume_enabled:
+            return None
+        binding = _resume_key(key)
+
+        async def consume():
+            # 取消也要等消费事务交回租约，再由统一清理路径释放。
+            consumed = await self._run_disk(self.resume_store.consume, binding)
+            if consumed is None:
+                return None
+            record, lease = consumed
+            self._own_slot(session, record.slot_id, self.resume_root / record.slot_id,
+                           record.auth_epoch, lease)
+            session.resume_key = binding
+            return record
+
+        async with session.lifecycle:
             if self.stopped:
                 raise AgyError("CLOSED", "插件已停用。")
-            if info.identity is not None and configured_binary_identity(self.settings) != info.identity:
-                raise cli_changed()
-            session.client = AcpClient(self.settings)
-            await session.client.start(
-                launch_args(
-                    info,
-                    session.home,
-                    customizations_mode=self.settings.agy_customizations_mode,
-                ),
-                session.home / "workspace",
-            )
-            if info.identity is not None and configured_binary_identity(self.settings) != info.identity:
-                raise cli_changed()
-            servers = []
-            if tools_mode:
-                session.broker = ToolBroker(snapshot or ToolSnapshot(None), self.settings)
-                if read_allowed and session.client.verified_read:
-                    session.broker.read_workspace = session.home / "workspace"
-                session.broker.client = session.client
-                session.broker.audit_sink = self.record_tool_outcome
-                if has_mcp:
-                    servers = [await session.broker.start()]
-                session.client.tool_broker = session.broker
-            result = await session.client.new_session(
-                session.home / "workspace", servers
-            )
-            if info.identity is not None and configured_binary_identity(self.settings) != info.identity:
-                raise cli_changed()
-            session.cli_identity = info.identity
-            if session.broker:
-                session.broker.session_id = session.client.session_id
-            session.tool_hash = snapshot.fingerprint if has_mcp else ""
-            session.allow_builtins = bool(allow_builtins)
-            if self.stopped:
-                raise AgyError("CLOSED", "插件已停用。")
-            return result
-        except BaseException:
-            await session.close_unlocked()
-            raise
+            if session.client is not None:
+                return None
+            start_epoch = self.model_epoch
+            session.auth_generation = self.auth_generation
+            try:
+                record = await _join_owned(asyncio.create_task(consume()))
+                if not record:
+                    return None
+                info = await self.launch_info()
+                home = await self._run_disk(verify_persisted_home, self.resume_root, record.slot_id)
+                flags = self._tool_flags(info, snapshot, allow_builtins)
+                epoch = await self._run_disk(current_epoch, self.auth_data_root)
+                agents_hash = (
+                    await self._run_disk(file_sha256, home / "workspace" / "AGENTS.md")
+                    if home else None
+                )
+                mismatch = match_persisted_binding(
+                    record, expected_provider_hash=digest(provider_id),
+                    expected_instance_identity=self.instance_identity, expected_session_key=binding,
+                    expected_auth_epoch=epoch, expected_auth_bridge=self.settings.auth_bridge,
+                    expected_cli_identity=info.identity, expected_cli_version=info.version,
+                    expected_policy_fingerprint=_policy(self.settings, allow_builtins, *flags),
+                    expected_agents_md_hash=agents_hash, now=time.time(),
+                )
+                if (mismatch or not home or start_epoch != self.model_epoch
+                        or flags != (record.has_mcp, record.read_allowed, record.search_allowed)):
+                    await session.close_unlocked()
+                    return None
+                decision = check_persisted_reuse(
+                    record, request, model, effort, snapshot,
+                    allow_builtins=allow_builtins, tombstone=tombstone,
+                )
+                if not decision.reuse:
+                    await session.close_unlocked()
+                    return None
+                await self._run_disk(scrub_auth_file, home)
+                await self._run_disk(ensure_strict_settings, home)
+                if self.settings.auth_bridge:
+                    await self._run_disk(bridge_auth, home)
+                if await self._run_disk(verify_persisted_home, self.resume_root, record.slot_id) != home:
+                    raise OSError("恢复目录已失效。")
+                result = await self._start_session(
+                    session, info, snapshot, allow_builtins, flags, record,
+                )
+                await select_fn(
+                    session.client, result, model, effort, fallback_effort=self.settings.thought_level,
+                )
+                self._check_launch(info)
+                epoch = await self._run_disk(current_epoch, self.auth_data_root)
+                if start_epoch != self.model_epoch or epoch != record.auth_epoch:
+                    raise AgyError("AUTH", "登录状态已变化，会话恢复已中止。", no_retry=True)
+                session.system_hash = record.system_hash
+                session.system_structured = record.system_structured
+                session.agents_md_hash = record.agents_md_hash
+                session.model, session.effort = model, effort
+                session.had_transient = record.had_transient
+                session.turn_counter = record.turn_counter
+                session.host_expected = list(record.host_expected)
+                session.sent_window = SentWindow(
+                    list(record.sent_window_hashes), record.sent_window_omitted, record.sent_window_hash,
+                )
+                session.resume_created_at = record.created_at
+                self._remember_models(catalog(result), info.identity)
+                return decision, result
+            except BaseException as exc:
+                should_reraise = _preserves_error(exc)
+                if should_reraise:
+                    session.retire_on_release = True
+                try:
+                    await session.close_unlocked()
+                except Exception:
+                    logger.warning("AGY 会话恢复失败后清理异常，将保留原始错误。")
+                if should_reraise:
+                    raise
+                logger.warning("AGY 跨重启会话恢复失败，将回退冷重建。")
+                return None
 
     def invalidate_model_cache(self):
         self.model_epoch += 1
+        # A new login must not join a refresh already signalled for the previous one.
+        self._cancel_model_refresh()
         self.model_cache.clear()
         self.model_cache_time = 0.0
         self.model_cache_identity = None
 
+    def _remember_models(self, models: list[str], identity: tuple) -> None:
+        self.model_cache = models
+        self.model_cache_identity = identity
+        self.model_cache_time = time.monotonic()
+        if self.model_published is not None and not self.model_published.done():
+            self.model_published.set_result(None)
+
+    def _cached_models(self) -> list[str] | None:
+        if not self.model_cache:
+            return None
+        if (self.model_cache_identity is None
+                or configured_binary_identity(self.settings) != self.model_cache_identity
+                or time.monotonic() - self.model_cache_time >= 300):
+            self.model_cache = []
+            self.model_cache_identity = None
+            return None
+        return list(self.model_cache)
+
+    def _cancel_model_refresh(self):
+        task = self.model_refresh
+        if task is not None and not task.done() and not task.cancelling():
+            task.cancel()
+
     async def get_models(self) -> list[str]:
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用。")
-        # 创建和发布在途任务之间没有挂起点。queue_timeout 仅约束租约排队阶段，不截断启动握手。
-        identity = configured_binary_identity(self.settings)
-        if (
-            identity is not None
-            and identity == self.model_cache_identity
-            and self.model_cache
-            and time.monotonic() - self.model_cache_time < 300
-        ):
-            return list(self.model_cache)
-        if identity != self.model_cache_identity:
-            self.model_cache = []
-            self.model_cache_identity = None
+        if cached := self._cached_models():
+            return cached
+        epoch = self.model_epoch
         if self.model_refresh is None:
             BACKGROUND_RUNTIMES.add(self)
-            acquired = asyncio.Event()
-            self.model_refresh_acquired = acquired
-            self.model_refresh = asyncio.create_task(
-                self._refresh_models(acquired, self.model_epoch)
-            )
+            self.model_published = asyncio.get_running_loop().create_future()
+            self.model_refresh = asyncio.create_task(self._refresh_models(epoch))
             self.model_refresh.add_done_callback(self._models_done)
         refresh_task = self.model_refresh
-        acquired = self.model_refresh_acquired
-        if acquired is not None and not acquired.is_set() and not refresh_task.done():
-            wait_acquired = asyncio.create_task(acquired.wait())
-            try:
-                async with asyncio.timeout(self.settings.queue_timeout):
-                    await asyncio.wait(
-                        (wait_acquired, refresh_task),
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-            except TimeoutError:
-                raise AgyError("BUSY", "等待模型目录刷新排队超时。") from None
-            finally:
-                wait_acquired.cancel()
-                await asyncio.gather(wait_acquired, return_exceptions=True)
-        models, result_identity, result_epoch = await asyncio.shield(refresh_task)
-        if self.stopped:
-            raise AgyError("CLOSED", "插件已停用。")
-        if result_epoch != self.model_epoch:
-            raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
-        if (
-            result_identity is not None
-            and result_identity != configured_binary_identity(self.settings)
-        ):
-            self.model_cache = []
-            self.model_cache_identity = None
-            raise cli_changed()
-        return list(models)
+        if refresh_task.cancelling():
+            raise AgyError("BUSY", "模型目录探测正在结束，请稍后重试。")
+        self.model_refresh_waiters += 1
+        try:
+            # 排队截止时间由共享 lease 管理。聊天握手先给出目录时无需再等正文或探测收尾。
+            # wait 不向共享任务传播调用者取消，也无需另建、回收每个查询者的等待任务。
+            await asyncio.wait((refresh_task, self.model_published), return_when=asyncio.FIRST_COMPLETED)
+            if self.stopped:
+                if refresh_task.cancelled():
+                    raise asyncio.CancelledError
+                raise AgyError("CLOSED", "插件已停用。")
+            if epoch != self.model_epoch:
+                raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
+            if cached := self._cached_models():
+                return cached
+            if not refresh_task.done():
+                # 目录已发布，但唤醒查询者前 CLI 身份变化。
+                raise cli_changed()
+            if refresh_task.cancelled():
+                raise AgyError("BUSY", "模型目录探测已让出并发槽，请稍后重试。")
+            models, result_identity, result_epoch = refresh_task.result()
+            if result_epoch != self.model_epoch:
+                raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
+            if result_identity is not None and result_identity != configured_binary_identity(self.settings):
+                raise cli_changed()
+            return list(models)
+        finally:
+            # 完成回调可能已经清空本轮计数，不能影响下一轮刷新。
+            if self.model_refresh is refresh_task:
+                self.model_refresh_waiters -= 1
+                if not self.model_refresh_waiters:
+                    self._cancel_model_refresh()
 
     def _models_done(self, task):
         if not task.cancelled():
             task.exception()
         if self.model_refresh is task:
             self.model_refresh = None
-            self.model_refresh_acquired = None
+            self.model_published = None
+            self.model_refresh_waiters = 0
         self._unregister_idle_runtime()
 
     def _unregister_idle_runtime(self):
         if self.sweeper is None and not self.retiring and self.model_refresh is None:
             BACKGROUND_RUNTIMES.discard(self)
 
-    async def _refresh_models(
-        self,
-        acquired: asyncio.Event | None = None,
-        epoch: int | None = None,
-    ):
-        async with self.lease(uuid.uuid4().hex, temporary=True) as session:
-            if acquired is not None:
-                acquired.set()
-            start_epoch = self.model_epoch if epoch is None else epoch
+    async def _refresh_models(self, start_epoch: int):
+        async with self.lease(uuid.uuid4().hex, temporary=True, allow_eviction=False) as session:
+            session.catalog_probe = True
+            if start_epoch != self.model_epoch:
+                raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
+            if cached := self._cached_models():
+                return cached, self.model_cache_identity, start_epoch
             result = await self.open(session, "")
             if self.stopped:
                 raise AgyError("CLOSED", "插件已停用。")
@@ -736,12 +1205,10 @@ class Runtime:
         if start_epoch != self.model_epoch:
             raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
         if identity is not None:
-            self.model_cache = models
-            self.model_cache_identity = identity
-            self.model_cache_time = time.monotonic()
+            self._remember_models(models, identity)
         return models, identity, start_epoch
 
-    async def stream(
+    def stream(
         self,
         request: ConversationInput,
         key: str | None,
@@ -749,6 +1216,7 @@ class Runtime:
         effort: str,
         snapshot: ToolSnapshot | None = None,
         *,
+        persistable: bool = True,
         meter: TurnMeter | None = None,
         provider_id: str = "",
         logical_request_id: str | None = None,
@@ -756,489 +1224,41 @@ class Runtime:
         continuation: bool = False,
         claimed_half_open: ProbeLease | None = None,
         allow_builtins: bool = False,
+        native_sender_hash: str = "",
         host_signal: asyncio.Event | None = None,
         finalizing: bool = False,
         late_tool_result: bool = False,
         queue_deadline: float | None = None,
     ) -> AsyncIterator[Event]:
-        temporary = key is None
-        local_meter = meter
-        if local_meter is None:
-            local_meter = self.telemetry.start_turn(
-                provider=provider_id,
-                session_key_raw=key,
-                mode="tools" if ((snapshot and snapshot.tools) or allow_builtins) else "chat",
-                model=model if model in self.model_cache else "",
-                effort=effort,
-                system_bytes=request.system_bytes,
-                transient_bytes=len((request.transient_data or "").encode()),
-                tool_schema_bytes=getattr(snapshot, "schema_bytes", 0) if snapshot else 0,
-            )
-
-        async with self.lease(key or uuid.uuid4().hex, temporary, deadline=queue_deadline) as session:
-            tail = tool_continuation_tail(request.messages)
-            if late_tool_result:
-                timed_out_tool = session.timed_out_tool
-                if (
-                    tail is None
-                    or timed_out_tool is None
-                    or timed_out_tool.signal is not host_signal
-                    or timed_out_tool.signal.is_set()
-                    or time.monotonic() >= timed_out_tool.expires_at
-                    or not session.matches_live_context(request, model, effort)
-                    or request.source_revision != timed_out_tool.source_revision
-                    or request.transient_hash != timed_out_tool.transient_hash
-                    or request.hashes[:tail.tool_index] != timed_out_tool.history_hashes
-                    or session.broker is None
-                ):
-                    raise AgyError(
-                        "TOOL_TIMEOUT", "原工具执行已超时，迟到结果已失效或与原工具轮不匹配。",
-                        no_retry=True, no_fallback=True,
-                    )
-            elif finalizing and host_signal is not None and tail is not None:
-                # Accept only one closed exchange appended to the completed
-                # no-tool finalization of this live host run, as quoted history.
-                if (
-                    session.finalization_signal is not host_signal
-                    or not session.matches_live_context(request, model, effort)
-                    or tail.tool_index < 1
-                    or not request.messages[tail.tool_index - 1].get("tool_calls")
-                    or request.hashes[:tail.tool_index - 1] != session.host_expected[:-1]
-                    or tail.call_id in self.tool_outcomes
-                ):
-                    raise AgyError("TOOL_STALE", "无工具收尾已过期或历史不匹配，拒绝旧工具结果。")
-            protected_tail = tail
-            if finalizing and tail is None:
-                protected_tail = tool_continuation_tail(request.messages[:-1], allow_historical=True)
-            if (late_tool_result or finalizing) and protected_tail is not None:
-                index = protected_tail.tool_index
-                annotations = request.messages[index + 1]["content"] if protected_tail.has_images else None
-                result_text_bytes(request.messages[index]["content"], annotations,
-                                  session.broker.result_bytes if late_tool_result else 0,
-                                  self.settings.tool_result_bytes)
-            session.finalization_signal = None
-            session.timed_out_tool = None
-            local_meter.bind_session(session)
-            completed = False
-            output_seen = False
-            failure_exc: BaseException | None = None
-            cancelled = False
-            generation_started = False
-            last_tool = None
-            try:
-                if not continuation and provider_id:
-                    check = await self.failure_guard.check_empty_only(
-                        (provider_id, model),
-                        request_fingerprint,
-                        logical_request_id,
-                        session_key=key,
-                        empty_ttl=self.settings.empty_dedupe_ttl,
-                        continuation=continuation,
-                    )
-                    if not check.allowed:
-                        if claimed_half_open:
-                            claimed_half_open.release()
-                        claimed_half_open = None
-                        local_meter.origin_turn_id = check.origin_turn_id
-                        local_meter.finish(status="short_circuited", error_code="EMPTY")
-                        raise AgyError(
-                            "EMPTY",
-                            f"AGY 短期抑制重复 EMPTY 请求（origin_turn_id={check.origin_turn_id}，"
-                            f"请约 {check.retry_after} 秒后再试）。",
-                            retry_after=check.retry_after,
-                            origin_turn_id=check.origin_turn_id,
-                            no_retry=True,
-                        )
-
-                tombstone = None if temporary else self.telemetry.consume_tombstone(key)
-                decision = decide_reuse(
-                    session,
-                    request,
-                    model,
-                    effort,
-                    snapshot,
-                    temporary=temporary,
-                    tombstone=tombstone,
-                    allow_builtins=allow_builtins,
-                )
-                local_meter.set_decision(
-                    reused=decision.reuse, reasons=decision.reasons,
-                    history_relation=decision.history_relation,
-                )
-                context = request.prompt_context
-                if decision.reuse:
-                    turn_index = session.turn_counter + 1
-                    sent_start = len(request.messages) - 1
-                    prompt, omitted = prompt_blocks(
-                        request.messages[-1:], self.settings.history_bytes
-                    )
-                    replay_bytes = 0
-                else:
-                    turn_index = 1
-                    protected = (
-                        protected_tail.tool_index
-                        if protected_tail and (late_tool_result or finalizing)
-                        else None
-                    )
-                    prompt, omitted = prompt_blocks(
-                        request.messages, self.settings.history_bytes,
-                        protected_tool=protected,
-                        keep_recent_image_turns=self.settings.keep_recent_image_turns,
-                    )
-                    sent_start = omitted
-                    replay_bytes = sum(
-                        len(block.get("text", "").encode())
-                        for block in prompt
-                        if block.get("type") == "text"
-                    )
-                    system_for_home = (
-                        (
-                            f"{context.stable_system}\n\n{TRANSIENT_SYSTEM_NOTICE}"
-                            if context.stable_system
-                            else TRANSIENT_SYSTEM_NOTICE
-                        )
-                        if context.structured
-                        else request.system
-                    )
-                    try:
-                        if allow_builtins:
-                            result = await self.open(
-                                session, system_for_home, snapshot, allow_builtins=True,
-                            )
-                        else:
-                            result = await self.open(session, system_for_home, snapshot)
-                    finally:
-                        local_meter.bind_session(session)
-                    assert session.client
-                    await select(session.client, result, model, effort,
-                                 fallback_effort=self.settings.thought_level)
-                    session.system_hash = request.system_hash
-                    session.system_structured = request.system_structured
-                    session.model, session.effort = model, effort
-                    session.had_transient = False
-
-                assert session.client
-                if any(
-                    p.get("type") == "image" for p in prompt
-                ) and not image_capability(session.client.capabilities):
-                    if not decision.reuse and self.settings.keep_recent_image_turns > 0:
-                        protected = (
-                            protected_tail.tool_index
-                            if protected_tail and (late_tool_result or finalizing)
-                            else None
-                        )
-                        fallback_prompt, fallback_omitted = prompt_blocks(
-                            request.messages,
-                            self.settings.history_bytes,
-                            protected_tool=protected,
-                            keep_recent_image_turns=0,
-                        )
-                        if any(p.get("type") == "image" for p in fallback_prompt):
-                            raise AgyError(
-                                "IMAGE_CAPABILITY", "当前 CLI/model 没有声明图片输入能力。"
-                            )
-                        prompt = fallback_prompt
-                        omitted = fallback_omitted
-                        sent_start = omitted
-                        replay_bytes = sum(
-                            len(block.get("text", "").encode())
-                            for block in prompt
-                            if block.get("type") == "text"
-                        )
-                    else:
-                        raise AgyError(
-                            "IMAGE_CAPABILITY", "当前 CLI/model 没有声明图片输入能力。"
-                        )
-
-                local_meter.mode = "tools" if session.broker is not None else "chat"
-
-                # select() validated this id against the CLI catalog, including on
-                # the retained session's initial negotiation.
-                local_meter.model = model
-                selection = getattr(session.client, "model_selection", None)
-                if selection is not None:
-                    local_meter.effort = selection.effective_effort
-                prompt = attach_transient_data(
-                    prompt,
-                    context,
-                    turn_index,
-                    had_transient=session.had_transient,
-                )
-                if not decision.reuse and any(
-                    block["type"] == "text" and "/" in block["text"] for block in prompt
-                ):
-                    assert session.client
-                    await session.client.wait_for_available_commands()
-                    if self.stopped:
-                        raise AgyError("CLOSED", "插件已停用。")
-                prompt = neutralize_slash_commands(
-                    prompt, extra_commands=getattr(session.client, "available_commands", ())
-                )
-                prompt_bytes = sum(
-                    len(block.get("text", "").encode())
-                    for block in prompt
-                    if block.get("type") == "text"
-                )
-                local_meter.set_decision(
-                    reused=decision.reuse,
-                    reasons=decision.reasons,
-                    history_relation=decision.history_relation,
-                    prompt_bytes=prompt_bytes,
-                    replay_bytes=replay_bytes,
-                    omitted_messages=omitted,
-                    native_session_id=getattr(session.client, "session_id", None),
-                )
-
-                if omitted:
-                    yield Event("history_trimmed", result={"omitted_messages": omitted})
-                    if self.stopped:
-                        raise AgyError("CLOSED", "插件已停用。")
-                client, broker = session.client, session.broker
-                client.on_auto_builtin = local_meter.mark_auto_builtin_possible
-                if broker:
-                    session.broker.count = 0
-                    session.broker.result_bytes = 0
-                    session.broker.notifications.clear()
-                    session.broker.read_calls.clear()
-                    session.broker.read_args.clear()
-                    session.broker.search_calls.clear()
-                    session.broker.search_args.clear()
-                    session.broker.on_builtin_call = local_meter.record_builtin_call
-                text_parts = []
-                # Reset before a reused client's next turn, including errors
-                # before its async generator starts writing the prompt.
-                session.client.prompt_sent = False
-                generation_started = True
-                turn = tool_events(session.client, prompt, session.broker)
-                try:
-                    async for event in turn:
-                        local_meter.observe_client(client)
-                        if event.kind == "usage":
-                            payload = event.result or {}
-                            local_meter.observe_usage(
-                                payload, source=payload.get("source", "acp_update")
-                            )
-                            continue
-                        if event.kind == "tools":
-                            local_meter.record_tool_call()
-                            last_tool = event.result["call"]
-                        if event.kind == "thought":
-                            output_seen = True
-                        if event.kind == "text":
-                            text_parts.append(event.text)
-                            if event.text.strip():
-                                output_seen = True
-                        if event.kind == "done":
-                            result = event.result or {}
-                            local_meter.observe_usage(result, source="acp_terminal")
-                            reason = result.get("stopReason")
-                            if reason == "cancelled":
-                                raise AgyError("CANCELLED", "AGY 取消了本轮请求。")
-                            if not isinstance(reason, str):
-                                raise AgyError("PROTOCOL", "ACP 终态原因类型无效。")
-                            if reason not in {"end_turn", "max_tokens"}:
-                                raise AgyError(
-                                    "STOP",
-                                    "AGY 未正常结束本轮，请在 CLI 检查限制或拒绝原因。",
-                                )
-                            raw_answer = "".join(text_parts)[len(request.consumed_text) :]
-                            answer, stripped_notices = strip_upstream_capacity_notices(
-                                raw_answer
-                            )
-                            if not answer.strip():
-                                if result.get("agy_retry_error"):
-                                    raise classified_error(result["agy_retry_error"])
-                                if stripped_notices:
-                                    logger.warning(
-                                        "AGY 丢弃了 %s 条上游容量告警，剩余正文为空。",
-                                        stripped_notices,
-                                    )
-                                    raise AgyError(
-                                        "RATE_LIMIT",
-                                        "AGY 上游容量不可用，请稍后重试。",
-                                    )
-                                if reason == "end_turn" and getattr(session.client, "permission_errors", None):
-                                    if any(is_known_builtin(d.tool_name) for d in session.client.permission_errors):
-                                        raise BuiltinDenied()
-                                    if session.broker is None:
-                                        raise AgyError(
-                                            "TOOL_PERMISSION",
-                                            "AGY 工具权限请求被安全策略拒绝，随后 CLI 结束了本轮且未返回正文。"
-                                            "当前会话未启用工具，请继续正常提问。",
-                                        )
-                                    raise AgyError(
-                                        "TOOL_PERMISSION",
-                                        "AGY 工具权限请求被安全策略拒绝，随后 CLI 结束了本轮且未返回正文。"
-                                        "可能是内置工具被拒后 CLI 未将拒绝结果回喂模型；"
-                                        "请使用已暴露的 AstrBot MCP 工具，或改用纯聊天模式。",
-                                    )
-                                raise AgyError("EMPTY", "AGY 没有返回正文。")
-                            if stripped_notices:
-                                logger.warning(
-                                    "AGY 已过滤 %s 条上游容量告警，仅保留正文。",
-                                    stripped_notices,
-                                )
-                            assistant_hash = digest(
-                                {"role": "assistant", "content": answer}
-                            )
-                            sent_hashes = request.hashes
-                            session.host_expected = sent_hashes + [assistant_hash]
-                            if finalizing and tail is None:
-                                session.finalization_signal = host_signal
-                            if request.persisted_user is not None:
-                                index, persisted_hash = request.persisted_user
-                                session.host_expected[index] = persisted_hash
-                            # Include tool exchanges appended while the prompt was in flight.
-                            window_tail = sent_hashes[sent_start:] + [assistant_hash]
-                            if decision.reuse and session.sent_window is not None:
-                                session.sent_window.hashes.extend(window_tail)
-                                session.sent_window.window_hash = digest(
-                                    session.sent_window.hashes
-                                )
-                            else:
-                                session.sent_window = SentWindow(
-                                    hashes=window_tail,
-                                    omitted_messages=omitted,
-                                    window_hash=digest(window_tail),
-                                )
-                            session.turn_counter = turn_index
-                            session.had_transient = bool(
-                                context.structured
-                                and context.transient_data not in (None, "")
-                                and not context.clear_transient
-                            )
-                            if provider_id:
-                                self.failure_guard.record_success((provider_id, model))
-                            if claimed_half_open:
-                                claimed_half_open.consume()
-                            completed = True
-                            local_meter.finish(status="ok")
-                            event = Event("done", text=answer, result=result)
-                        yield event
-                finally:
-                    await turn.aclose()
-            except (asyncio.CancelledError, GeneratorExit) as exc:
-                cancelled = True
-                failure_exc = exc
-                raise
-            except BaseException as exc:
-                failure_exc = exc
-                if isinstance(exc, AgyError) and exc.rpc_stage != "idle":
-                    local_meter.rpc_stage = exc.rpc_stage
-                raise
-            finally:
-                if generation_started:
-                    client.on_auto_builtin = None
-                    local_meter.observe_client(client)
-                    local_meter.auto_builtin_possible |= getattr(client, "auto_builtin_possible", False)
-                    if broker:
-                        broker.active_snapshot = broker.snapshot
-                        broker.on_builtin_call = None
-                        broker.read_calls.clear()
-                        broker.read_args.clear()
-                        broker.search_calls.clear()
-                        broker.search_args.clear()
-                # Partial/cancelled turns never become a reusable history prefix.
-                short_circuited = (
-                    isinstance(failure_exc, AgyError) and failure_exc.no_retry
-                    and not local_meter.request_sent
-                )
-                if short_circuited:
-                    if claimed_half_open:
-                        claimed_half_open.release()
-                elif not completed:
-                    latest_usage = (
-                        getattr(client, "latest_usage", None)
-                        if generation_started and local_meter.request_sent else None
-                    )
-                    if latest_usage is not None:
-                        latest_source = (
-                            getattr(client, "latest_usage_source", None)
-                            or "acp_error"
-                        )
-                        local_meter.observe_usage(
-                            {"usage": latest_usage},
-                            source=latest_source,
-                        )
-                    retain_for_late_result = False
-                    if last_tool is not None and last_tool.execution_timed_out:
-                        error_code = "TOOL_TIMEOUT"
-                        cancelled = False
-                        self.tool_timeouts[last_tool.id] = None
-                        if len(self.tool_timeouts) > 256:
-                            del self.tool_timeouts[next(iter(self.tool_timeouts))]
-                        if (
-                            host_signal is not None
-                            and not host_signal.is_set()
-                            and not self.stopped
-                            and session.client is not None
-                            and session.client.alive
-                        ):
-                            # Never reuse the interrupted native prompt. Keep the
-                            # live session as proof for a single history rebuild.
-                            text = "".join(text_parts)[len(request.consumed_text):]
-                            session.timed_out_tool = TimedOutTool(
-                                host_signal,
-                                time.monotonic()
-                                + min(self.settings.idle_ttl, _MAX_LATE_TOOL_RESULT_AGE),
-                                request.hashes + [digest(last_tool.assistant_message(text))],
-                                request.source_revision,
-                                request.transient_hash,
-                            )
-                            session.host_expected.clear()
-                            retain_for_late_result = True
-                    else:
-                        error_code = (
-                            failure_exc.code if isinstance(failure_exc, AgyError)
-                            else "CANCELLED" if cancelled else "UPSTREAM"
-                        )
-                    if not temporary and not self.stopped:
-                        if cancelled or error_code == "CANCELLED":
-                            tombstone_reason = "abort"
-                        elif error_code in {"TRANSPORT", "STARTUP_EXIT"} or (
-                            session.client is not None
-                            and not getattr(session.client, "alive", True)
-                        ):
-                            tombstone_reason = "process_dead"
-                        else:
-                            tombstone_reason = "previous_error"
-                        self.telemetry.record_eviction(key, tombstone_reason)
-                    if provider_id and not cancelled:
-                        self.failure_guard.record_failure(
-                            (provider_id, model),
-                            request_fingerprint,
-                            error_code,
-                            origin_turn_id=local_meter.turn_id,
-                            retry_after=getattr(failure_exc, "retry_after", None),
-                            logical_request_id=logical_request_id,
-                            session_key=key,
-                            empty_ttl=self.settings.empty_dedupe_ttl,
-                            quota_ttl=self.settings.quota_cooldown,
-                            continuation=continuation,
-                        )
-                        if claimed_half_open:
-                            claimed_half_open.consume()
-                    elif claimed_half_open:
-                        claimed_half_open.release()
-                    local_meter.observe_output(
-                        has_output=output_seen or local_meter.tool_calls > 0
-                    )
-                    local_meter.no_fallback |= getattr(failure_exc, "no_fallback", False)
-                    local_meter.finish(
-                        status="cancelled" if cancelled else "error",
-                        error_code=error_code,
-                    )
-                    session.retire_on_release = not retain_for_late_result
-                elif local_meter.context["upstream_compaction_detected"]:
-                    # Delivery/host tool continuations have reached a terminal
-                    # state. Never retire midway through a tool side effect.
-                    if not temporary and not self.stopped:
-                        self.telemetry.record_eviction(key, "upstream_compaction_detected")
-                    session.retire_on_release = True
+        return run_stream_turn(
+            self, request, key, model, effort, snapshot,
+            hooks=lambda: TurnHooks(
+                select=select,
+                tool_events=tool_events,
+                result_text_bytes=result_text_bytes,
+                monotonic=time.monotonic,
+                warn=logger.warning,
+            ),
+            persistable=persistable,
+            meter=meter,
+            provider_id=provider_id,
+            logical_request_id=logical_request_id,
+            request_fingerprint=request_fingerprint,
+            continuation=continuation,
+            claimed_half_open=claimed_half_open,
+            allow_builtins=allow_builtins,
+            native_sender_hash=native_sender_hash,
+            host_signal=host_signal,
+            finalizing=finalizing,
+            late_tool_result=late_tool_result,
+            queue_deadline=queue_deadline,
+        )
 
     async def _sweep(self) -> None:
         while True:
             await asyncio.sleep(min(30, self.settings.idle_ttl))
+            if self.resume_enabled:
+                await self._maintain_resume(False)
             async with self.pool:
                 now = self.clock()
                 for key, (session, task) in list(self.retiring.items()):
@@ -1259,10 +1279,11 @@ class Runtime:
         await _join_owned(self.shutdown)
 
     async def _shutdown(self) -> None:
+        await self.initialize_resume()
         async with self.pool:
             self.pool.notify_all()
         if self.model_refresh:
-            self.model_refresh.cancel()
+            self._cancel_model_refresh()
             await asyncio.gather(self.model_refresh, return_exceptions=True)
         if self.sweeper:
             self.sweeper.cancel()
@@ -1300,37 +1321,3 @@ class Runtime:
             self.root.rmdir()
         except OSError:
             pass
-
-
-async def tool_events(client, prompt, broker):
-    """Multiplex MCP pending calls without blocking ACP's stdout reader."""
-    source = client.generate(prompt)
-    next_event = next_call = None
-    try:
-        next_event = asyncio.create_task(anext(source))
-        if broker:
-            next_call = asyncio.create_task(broker.ready.get())
-        while True:
-            tasks = [t for t in (next_event, next_call) if t]
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            if next_event.done():
-                try:
-                    event = next_event.result()
-                except StopAsyncIteration:
-                    return
-                yield event
-                next_event = asyncio.create_task(anext(source))
-            elif next_call and next_call.done():
-                call = next_call.result()
-                if call.id in broker.pending and not call.future.done():
-                    yield Event(
-                        "tools",
-                        result={"call": call, "broker": broker, "client": client},
-                    )
-                next_call = asyncio.create_task(broker.ready.get())
-    finally:
-        tasks = [t for t in (next_event, next_call) if t]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await source.aclose()

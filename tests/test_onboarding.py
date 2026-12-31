@@ -2,17 +2,19 @@ import ast
 import asyncio
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import types
 import unittest
 from copy import deepcopy
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from tests import astrbot_stub  # noqa: F401 -- install the offline host logger
 
-from agy_provider import onboarding as onboarding_module
+from agy_provider import host_registry, onboarding as onboarding_module
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
 from agy_provider.onboarding import Onboarding, ensure_provider_source
@@ -237,11 +239,14 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.context.register_web_api = lambda *args: (
             self.context.registered_web_apis.append(args)
         )
+        self.addCleanup(host_registry.configure, host_registry.current_settings())
+        settings = Settings()
+        host_registry.configure(settings)
         with patch(
             "agy_provider.onboarding.plugin_data_root",
             return_value=Path(self.temp.name),
         ):
-            self.service = Onboarding(self.context, Settings())
+            self.service = Onboarding(self.context, settings)
         self.service.report = {
             "status": "passed",
             "models": [{"id": "gemini-test", "name": "Gemini Test"}],
@@ -258,8 +263,67 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         return await self.service.handle(action)
 
     async def apply(self, effort="default", use_default=False):
+        self.service._acknowledge_risk()
         self.service.start_apply("gemini-test", effort, use_default)
         await self.service.job
+
+    async def test_risk_ack_strict_persistent_and_idempotent(self):
+        path = self.service.root / "risk-ack.json"
+        self.assertFalse(path.exists())
+        self.assertEqual((await self.call("status"))["data"]["risk_notice"], {
+            "version": 1, "acknowledged": False, "terms_url": "https://antigravity.google/terms"})
+        valid = dict(csrf=self.service.csrf, version=1, accepted=True)
+        for changes in (dict(version=2), dict(version=True), dict(version=1.0), dict(version="1"),
+                        dict(extra=True), dict(accepted=False), dict(accepted=1), dict(csrf=None)):
+            self.assert_web_error(await self.call("risk-ack", valid | changes), 400, "CONFIG")
+        duplicate = json.dumps(valid).replace('"version": 1', '"version": 2, "version": 1')
+        self.assert_web_error(await self.call("risk-ack", raw=duplicate.encode()), 400, "CONFIG")
+        self.assert_web_error(await self.call("risk-ack", dict(valid, csrf="wrong")), 403, "CSRF_EXPIRED")
+        self.assertFalse(path.exists())
+        with patch("agy_provider.onboarding.os.replace", side_effect=OSError("PRIVATE")):
+            failure = await self.call("risk-ack", valid)
+            self.assert_web_error(failure, 500, "INTERNAL")
+            self.assertNotIn("PRIVATE", str(failure))
+        self.assertFalse(self.service.snapshot()["risk_notice"]["acknowledged"])
+        self.assertFalse(list(path.parent.glob(".risk-ack-*")))
+        response = await self.call("risk-ack", valid)
+        self.assertTrue(response["data"]["risk_notice"]["acknowledged"])
+        data = json.loads(path.read_bytes())
+        self.assertEqual(set(data), {"version", "accepted_at"})
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(datetime.fromisoformat(data["accepted_at"]).utcoffset(), timedelta(0))
+        if os.name == "posix":
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        with patch("agy_provider.onboarding.os.replace", side_effect=AssertionError):
+            self.assertEqual((await self.call("risk-ack", valid))["status_code"], 200)
+        self.assertEqual(json.loads(path.read_bytes()), data)
+        for raw, expected in ((json.dumps(data), True), ("{", False),
+                              (json.dumps(dict(data, version=2)), False),
+                              (json.dumps(dict(data, accepted_at="bad")), False)):
+            path.write_text(raw, encoding="utf-8")
+            with patch("agy_provider.onboarding.plugin_data_root", return_value=self.service.root):
+                restarted = Onboarding(self.context, Settings())
+            self.addAsyncCleanup(restarted.close)
+            self.assertIs(restarted.snapshot()["risk_notice"]["acknowledged"], expected)
+
+    async def test_risk_gate_only_blocks_creation_and_enabling(self):
+        create = dict(csrf=self.service.csrf, model="gemini-test", create_only=True)
+        toggle = dict(csrf=self.service.csrf, provider_id="existing", enabled=True, confirm=True)
+        for action, data in (("apply", create), ("provider-toggle", toggle)):
+            response = await self.call(action, data)
+            self.assert_web_error(response, 400, "CONFIG")
+            self.assertIn("风险", response["message"])
+        self.service._check.assert_not_awaited()
+        with patch.object(self.service, "_manage", new_callable=AsyncMock) as manage:
+            self.assertEqual((await self.call("provider-toggle", dict(toggle, enabled=False)))["status_code"], 200)
+            await self.service.job
+            await self.call("risk-ack", dict(csrf=self.service.csrf, version=1, accepted=True))
+            self.assertEqual((await self.call("provider-toggle", toggle))["status_code"], 200)
+            await self.service.job
+            self.assertEqual(manage.await_count, 2)
+        self.assertEqual((await self.call("apply", create))["status_code"], 200)
+        await self.service.job
+        self.assertEqual(self.service.result["provider_state"], "created")
 
     async def test_unauthorized_read_and_write(self):
         actions = (
@@ -275,7 +339,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
             "provider-delete",
             "provider-update",
             "provider-repair",
-            "tool-policy", "quota-refresh",
+            "tool-policy", "quota-refresh", "risk-ack",
         )
         self.request.username = ""
         for action in actions:
@@ -319,6 +383,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
                 ],
                 400,
             )
+        self.service._acknowledge_risk()
         for effort, default in (
             ([], False),
             ("invalid", False),
@@ -335,11 +400,11 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         own = list(self.context.registered_web_apis)
         other = (own[0][0], AsyncMock(), ["GET"], "another instance")
         self.context.registered_web_apis.append(other)
-        self.assertEqual(len(own), 15)
+        self.assertEqual(len(own), 16)
         self.assertEqual({row[0].rsplit("/", 1)[-1] for row in own}, {
             "status", "check", "login", "login-cancel", "login-code", "apply", "provider-impact",
             "provider-default", "provider-delete", "provider-toggle", "provider-update",
-            "provider-repair", "quota-refresh", "tool-policy", "session-rebuild"})
+            "provider-repair", "quota-refresh", "tool-policy", "session-rebuild", "risk-ack"})
         await self.service.close()
         self.assertEqual(self.context.registered_web_apis, [other])
         self.assertEqual((await self.call("status"))["status_code"], 400)
@@ -371,6 +436,76 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private", str(response))
         self.assertEqual(self.service.config["builtin_read_file"], "allow_once")
 
+    async def test_tool_policy_tracks_saved_and_reloaded_settings_on_existing_service(self):
+        from tests.test_main_init import FakePluginConfig
+
+        config = self.service.config = FakePluginConfig({"enable_tools": False, "experimental_native_agent": False})
+        self.assertFalse(self.service.policy()["reload_required"])
+        config["enable_tools"] = True
+        pending = self.service.policy()
+        self.assertFalse(pending["enable_tools"])
+        self.assertTrue(pending["saved_enable_tools"])
+        self.assertTrue(pending["reload_required"])
+
+        config["builtin_search_web"] = "allow"
+        host_registry.configure(Settings.from_dict(config))
+        self.manager.providers_config.append({
+            "id": "tools", "type": "agy_acp", "enable": True, "modalities": ["text", "tool_use"],
+        })
+        status = (await self.call("status"))["data"]
+        policy = status["tool_policy"]
+        self.assertTrue(status["global_enable_tools"])
+        self.assertTrue(status["providers"][0]["effective_tools"])
+        self.assertFalse(status["providers"][0]["config_drifted"])
+        self.assertTrue(policy["enable_tools"])
+        self.assertFalse(policy["reload_required"])
+        self.assertTrue(next(row for row in policy["tools"] if row["id"] == "search_web")["effective"])
+
+        config["experimental_native_agent"] = True
+        pending = self.service.policy()
+        self.assertFalse(pending["experimental_native_agent"])
+        self.assertTrue(pending["saved_experimental_native_agent"])
+        self.assertTrue(pending["reload_required"])
+        host_registry.configure(Settings.from_dict(config))
+        self.assertTrue(self.service.policy()["experimental_native_agent"])
+        self.assertFalse(self.service.policy()["reload_required"])
+        ordinary = {"csrf": self.service.csrf, "search_web": "deny"}
+        self.assert_web_error(await self.call("tool-policy", ordinary), 400, "CONFIG")
+
+        config.update(enable_tools=False, experimental_native_agent=False)
+        self.assert_web_error(await self.call("tool-policy", ordinary), 400, "CONFIG")
+        host_registry.configure(Settings.from_dict(config))
+        self.assertFalse(self.service.policy()["enable_tools"])
+        self.assertFalse(self.service.policy()["reload_required"])
+        self.assertEqual((await self.call("tool-policy", ordinary))["status_code"], 200)
+
+    async def test_native_mode_saved_separately_and_loaded_policy_locked(self):
+        from tests.test_main_init import FakePluginConfig
+
+        key = "experimental_native_agent"
+        saved = "saved_experimental_native_agent"
+        self.service.config = FakePluginConfig({"admin_builtin_sessions": ["qq:GroupMessage:42"]})
+        data = {"csrf": self.service.csrf, key: True}
+        duplicate = json.dumps(data).replace(f'"{key}": true', f'"{key}": false, "{key}": true')
+        self.assert_web_error(await self.call("tool-policy", raw=duplicate.encode()), 400, "CONFIG")
+        for change in ({key: 1}, {key: "true"}, {"read_file": "deny"}, {"admin_builtin_sessions": []}):
+            self.assert_web_error(await self.call("tool-policy", data | change), 400, "CONFIG")
+        self.assertEqual(self.service.config.save_calls, 0)
+        policy = (await self.call("tool-policy", data))["data"]
+        self.assertNotIn("GroupMessage", str(policy))
+        self.assertEqual((policy[key], policy[saved], policy["reload_required"]), (False, True, True))
+        host_registry.configure(Settings.from_dict(self.service.config))
+        policy = (await self.call("status"))["data"]["tool_policy"]
+        self.assertEqual((policy[key], policy[saved], policy["reload_required"]), (True, True, False))
+        self.assert_web_error(await self.call("tool-policy", {"csrf": self.service.csrf, "search_web": "allow"}),
+                              400, "CONFIG")
+        self.service.config.save_error = OSError()
+        self.assert_web_error(await self.call("tool-policy", data | {key: False}), 500, "INTERNAL")
+        self.assertIs(self.service.config[key], True)
+        self.service.config.save_error = None
+        policy = (await self.call("tool-policy", data | {key: False}))["data"]
+        self.assertEqual((policy[key], policy[saved], policy["reload_required"]), (True, False, True))
+
     async def test_search_policy_is_experimental_and_reload_applies_it(self):
         from tests.test_main_init import FakePluginConfig
 
@@ -378,7 +513,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
             return next(tool for tool in policy["tools"] if tool["id"] == "search_web")
 
         self.service.config = FakePluginConfig({})
-        self.service.settings = Settings.from_dict({"enable_tools": True})
+        host_registry.configure(Settings(enable_tools=True))
         initial = (await self.call("status"))["data"]["tool_policy"]
         self.assertFalse(initial["reload_required"])
         row = search(initial)
@@ -400,7 +535,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["reload_required"])
         self.assertTrue(search(result)["reload_required"])
         self.assertEqual((search(result)["policy"], search(result)["effective"]), ("allow", False))
-        self.service.settings = Settings.from_dict({**self.service.config, "enable_tools": True})
+        host_registry.configure(Settings.from_dict({**self.service.config, "enable_tools": True}))
         self.assertFalse(self.service.policy()["reload_required"])
         self.assertFalse(search(self.service.policy())["reload_required"])
         self.assertTrue(search(self.service.policy())["effective"])
@@ -424,6 +559,49 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.service.quota.refresh.assert_not_awaited()
         self.assertEqual((await self.call("quota-refresh"))["data"], {"groups": []})
         self.service.quota.refresh.assert_awaited_once_with(force=True)
+
+    async def test_windows_keyring_quota_survives_both_reads_until_official_login(self):
+        from agy_provider.monitoring import Monitoring
+
+        monitor = Monitoring(self.context, self.service.quota)
+        self.addAsyncCleanup(monitor.close)
+        home = Path(self.temp.name)
+        self.enterContext(patch.object(Path, "home", return_value=home))
+        self.enterContext(patch("agy_provider.quota.os", types.SimpleNamespace(name="nt", environ={})))
+        self.enterContext(patch("agy_provider.quota.configured_binary_identity", return_value=("agy.exe",)))
+        self.enterContext(patch("agy_provider.quota.resolve_binary", return_value="agy.exe"))
+        self.enterContext(patch("agy_provider.quota.capture", return_value="1.5.32"))
+        groups = [{"name": name, "buckets": []} for name in ("A", "B")]
+        query = self.enterContext(patch("agy_provider.quota._usage", return_value=groups))
+        posted = (await self.call("quota-refresh"))["data"]
+        self.assertEqual(posted["groups"], groups)
+        self.assertTrue(posted["fetched_at"])
+        self.assertEqual((await monitor.handle("quota"))["data"], posted)
+        diagnostic = (await self.call("status"))["data"]["quota_diagnostic"]
+        self.assertEqual(diagnostic["groups_count"], 2)
+        self.assertEqual(diagnostic["fetched_at"], posted["fetched_at"])
+
+        info = LaunchInfo("agy.exe", "1.5.32", False, supports_login=True)
+        proc = types.SimpleNamespace(stdout=asyncio.StreamReader(), stderr=asyncio.StreamReader(),
+                                     wait=AsyncMock(return_value=0))
+        proc.stdout.feed_eof()
+        proc.stderr.feed_eof()
+        with (
+            patch("agy_provider.login.discover", return_value=info),
+            patch("agy_provider.login.spawn", return_value=proc),
+            patch("agy_provider.login.stop_process"),
+            patch.object(self.service.login, "verify", return_value={"status": "passed"}),
+        ):
+            started = (await self.call("login"))["data"]["quota_diagnostic"]
+            self.assertIsNone(started["fetched_at"])
+            self.assertGreater(started["env_revision"], posted["env_revision"])
+            await self.service.login.task
+        self.assertEqual(self.service.login.state, "complete")
+        finished = (await monitor.handle("quota"))["data"]
+        self.assertGreater(finished["env_revision"], started["env_revision"])
+        self.assertEqual(finished["groups"], [])
+        self.assertIsNone(finished["fetched_at"])
+        query.assert_awaited_once()
 
     async def test_registered_on_demand_quota_route_requires_strict_booleans(self):
         self.service.register()
@@ -526,6 +704,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.creates, 4)
 
     async def test_apply_and_edit_variant_store_base_and_xhigh(self):
+        self.service._acknowledge_risk()
         service = self.service
         service.settings = Settings(auth_bridge=False, thought_level="low")
         service._check = Onboarding._check.__get__(service)
@@ -626,6 +805,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             await create(config)
 
+        self.service._acknowledge_risk()
         self.manager.create_provider = delayed
         self.service.start_apply("gemini-test", "default", False)
         await entered.wait()
@@ -816,6 +996,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tools_mode_chat_omits_tool_use_and_allows_separate_tools_instance(self):
         self.service.settings = Settings(enable_tools=True)
+        self.service._acknowledge_risk()
         resp_chat = await self.call(
             "apply",
             {
@@ -862,6 +1043,24 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(bad["status_code"], 400)
 
+    async def test_login_invalidates_idle_session_despite_broken_legacy_instance(self):
+        from agy_provider.sessions import Runtime, Session
+        from agy_provider.transport import AcpClient
+
+        runtime = Runtime(Settings(auth_bridge=False), Path(self.enterContext(tempfile.TemporaryDirectory())))
+        self.addAsyncCleanup(runtime.close)
+        client = AcpClient(runtime.settings)
+        runtime.sessions["idle"] = Session(client=client)
+        runtime.model_cache = ["old"]
+        instances = [types.SimpleNamespace(runtime=value) for value in (object(), runtime)]
+        with patch.object(onboarding_module, "active_instances", return_value=instances):
+            self.service._auth_changed()
+        self.assertFalse(runtime.model_cache)
+        self.assertNotIn("idle", runtime.sessions)
+        self.assertEqual(client.failed.code, "AUTH")
+        await runtime.retiring["idle"][1]
+        self.assertTrue(client.closed)
+
     async def test_auth_epoch_discards_catalog_and_unchanged_edit_probes(self):
         await self.apply()
         pid = self.service.result["provider_id"]
@@ -905,7 +1104,9 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_provider_update_preserves_id_recomputes_modalities_and_repair_fixes_drift(self):
         self.service.settings = Settings(enable_tools=True, enable_images=True, thought_level="medium")
+        host_registry.configure(self.service.settings)
         self.service.efforts_by_model["gemini-test"] = ["low", "medium", "high"]
+        self.service._acknowledge_risk()
         resp = await self.call(
             "apply",
             {
@@ -1009,6 +1210,8 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, {"astrbot.core.config.default": fake_default}):
             snap = self.service.snapshot("admin")
 
+        from agy_provider.media import local_image_paths_supported
+        self.assertIs(snap["environment"]["local_image_paths_supported"], local_image_paths_supported())
         self.assertEqual(snap["environment"]["plugin_version"], PLUGIN_VERSION)
         self.assertEqual(snap["environment"]["host_version"], "4.29.4")
         self.assertNotIn("install_command", snap["environment"])

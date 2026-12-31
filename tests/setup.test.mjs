@@ -23,7 +23,7 @@ class Element {
   constructor(tag = "div") {
     this.tag = tag; this.value = ""; this.dataset = {}; this.children = [];
     this.hidden = false; this.disabled = false; this.checked = false; this.textContent = "";
-    this.open = false; this.className = ""; this.attributes = {};
+    this.open = false; this.className = ""; this.attributes = {}; this.style = {};
     this.listeners = new Map();
     this.tabIndex = ["button", "input", "select", "textarea"].includes(tag) ? 0 : -1;
     this._classes = new Set();
@@ -99,6 +99,10 @@ class Element {
     return collectNodes(this).slice(1).filter(node => node.tabIndex >= 0);
   }
   closest(selector) {
+    if (selector === '[role="dialog"][aria-modal="true"]') {
+      return this.getAttribute("role") === "dialog" && this.getAttribute("aria-modal") === "true"
+        ? this : this.parentElement?.closest(selector) ?? null;
+    }
     if (selector !== "[hidden]") throw new Error("Unsupported selector");
     return this.hidden ? this : this.parentElement?.closest(selector) ?? null;
   }
@@ -111,14 +115,39 @@ async function boot(initial = base(), hooks = {}) {
   const elements = new Map([...html.matchAll(/<([\w-]+)([^>]*)\bid="([^"]+)"([^>]*)>/g)]
     .map(([, tag, pre, id, post]) => {
       const el = new Element(tag);
-      if (/\bhidden\b/.test(`${pre} ${post}`)) el.hidden = true;
+      el.id = id;
+      const attrs = `${pre} ${post}`;
+      if (/\bhidden\b/.test(attrs)) el.hidden = true;
+      const ariaLabel = attrs.match(/\baria-label="([^"]*)"/)?.[1];
+      if (ariaLabel !== undefined) el.setAttribute("aria-label", ariaLabel);
+      const ariaDescribedBy = attrs.match(/\baria-describedby="([^"]*)"/)?.[1];
+      if (ariaDescribedBy !== undefined) el.setAttribute("aria-describedby", ariaDescribedBy);
+      const cls = attrs.match(/\bclass="([^"]*)"/)?.[1];
+      if (cls !== undefined) el.setAttribute("class", cls);
       return [id, el];
     }));
+  for (const [, selectId, inner] of html.matchAll(/<select\b[^>]*\bid="([^"]+)"[^>]*>([\s\S]*?)<\/select>/g)) {
+    const selectEl = elements.get(selectId);
+    if (!selectEl) continue;
+    const opts = [...inner.matchAll(/<option\b([^>]*)>([\s\S]*?)<\/option>/g)].map(([, optAttrs, text]) => {
+      const opt = new Element("option");
+      opt.value = optAttrs.match(/\bvalue="([^"]*)"/)?.[1] ?? "";
+      opt.textContent = text.replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code))).trim();
+      opt.text = opt.textContent;
+      return opt;
+    });
+    if (opts.length) selectEl.replaceChildren(...opts);
+  }
   const page = new Element();
   const host = new Element();
   const handlers = {
     visibilitychange: event => page.dispatch("visibilitychange", event),
     keydown: event => page.dispatch("keydown", event),
+    pointerdown: event => page.dispatch("pointerdown", event),
+    focusin: event => page.dispatch("focusin", event),
+    scroll: event => page.dispatch("scroll", event),
+    resize: event => host.dispatch("resize", event),
+    blur: event => host.dispatch("blur", event),
     pagehide: event => host.dispatch("pagehide", event),
     pageshow: event => host.dispatch("pageshow", event),
   };
@@ -140,6 +169,7 @@ async function boot(initial = base(), hooks = {}) {
   const env = {
     window: {
       AstrBotPluginView: Object.hasOwn(hooks, "bridge") ? hooks.bridge : bridge, open: hooks.open, localStorage: hooks.localStorage,
+      innerWidth: hooks.innerWidth ?? 1024, innerHeight: hooks.innerHeight ?? 768,
       addEventListener: host.addEventListener.bind(host), removeEventListener: host.removeEventListener.bind(host),
     },
     document: {body: new Element("body"), execCommand: () => false, documentElement: new Element("html"), getElementById: id => {
@@ -156,7 +186,7 @@ async function boot(initial = base(), hooks = {}) {
   };
   for (const el of elements.values()) el.ownerDocument = env.document;
   const api = await mountSetupPage(env);
-  return {api, bridge, requests, getRequests, handlers, doc: env.document, page, host, get: id => elements.get(id)};
+  return {api, bridge, requests, getRequests, handlers, doc: env.document, win: env.window, page, host, get: id => elements.get(id)};
 }
 
 test("theme toggle switches light and dark theme on documentElement", async () => {
@@ -462,6 +492,46 @@ test("passed environment streamlines main hints and moves technical facts to adv
   assert.ok(diagTexts.some(t => t.includes("独立进程组")));
   assert.ok(diagTexts.some(t => t.includes("组件模式")));
   assert.equal(diagTexts.some(t => t.includes("CLI 更新策略")), false);
+});
+
+test("local path limitations follow host support and a language change", async () => {
+  const data = base();
+  data.environment.local_image_paths_supported = false;
+  const ui = await boot(data);
+  assert.equal(ui.get("local-image-hint").hidden, false);
+  assert.match(ui.get("local-image-hint").textContent, /media_roots.*内嵌 PNG/);
+  ui.get("language-select").value = "en-US";
+  ui.get("language-select").onchange();
+  assert.match(ui.get("local-image-hint").textContent, /Local image paths.*inline PNG/);
+  data.environment.local_image_paths_supported = true;
+  ui.api.render(data);
+  assert.equal(ui.get("local-image-hint").hidden, true);
+});
+
+test("reuse hint shows only a recurring primary reason and never renders raw causes", async () => {
+  const ui = await boot();
+  const data = monitorPayload();
+  const summary = data.instances[0].summary;
+  const hint = () => collectNodes(ui.get("monitor-instances")).find(n => n.classList.contains("reuse-hint"));
+  summary.total_turns = 7;
+  summary.rebuild_summary = {total: 5, count: 3, reason: "idle_expired"};
+  ui.api.renderMonitor(data);
+  assert.match(hint().textContent, /5 次会话重建中，3 次主因是空闲超时回收.*调高/);
+  summary.rebuild_summary = {total: 5, count: 2, reason: "history_host_trim"};
+  ui.api.renderMonitor(data);
+  assert.match(hint().textContent, /2 次主因是宿主裁剪历史.*需要重建.*max_turns.*trim_turns/);
+  ui.get("language-select").value = "en-US";
+  ui.get("language-select").onchange();
+  ui.api.renderMonitor(data);
+  assert.match(hint().textContent, /2 of 5.*requires a session rebuild.*max_turns.*trim_turns/);
+  summary.rebuild_summary = {total: 5, count: 3, reason: "idle_expired"};
+  ui.api.renderMonitor(data);
+  assert.match(hint().textContent, /3 of 5.*increasing the idle timeout/);
+  for (const [count, reason] of [[1, "pool_evicted"], [6, "idle_expired"], [3, "private-unknown"]]) {
+    summary.rebuild_summary = {total: 5, count, reason};
+    ui.api.renderMonitor(data);
+    assert.equal(hint(), undefined);
+  }
 });
 
 test("save feedback avoids redundant placeholder text and the page has no help popovers", async () => {
@@ -945,6 +1015,112 @@ test("command_scope_warning shows warning alert when non-empty and hides when nu
   assert.equal(ui.get("command-scope-alert").hidden, true);
 });
 
+function previewFixture() {
+  const active = {
+    id: "tool-model", model: "Gemini", tools_mode: "inherit", enabled: true,
+    effective_tools: true, modalities: ["text", "tool_use", "image"], config_drifted: false, runtime_active: true,
+  };
+  return {
+    ...base(), global_enable_tools: true, global_enable_images: true,
+    providers: [active, {
+      ...active, id: "chat-model", is_default: true, tools_mode: "chat",
+      effective_tools: false, modalities: ["text", "image"],
+    }],
+    tool_policy: {
+      enable_tools: true, reload_required: false, tools: [
+        {id: "astrbot_mcp", source: "mcp", capability: "supported", choices: [], policy: "allow_once", effective: true},
+        {id: "read_file", source: "builtin", capability: "unverified", choices: ["deny"], policy: "deny", effective: false},
+        {id: "search_web", source: "builtin", risk: "network", capability: "experimental", choices: ["deny", "allow"],
+          policy: "allow", effective: true, reload_required: false, pre_execution_approval: false},
+      ],
+    },
+  };
+}
+
+const preview = ui => collectNodes(ui.get("tool-preview-capabilities")).filter(n => n.tag === "dd").map(n => n.textContent);
+
+test("instance preview respects chat mode, keeps drafts separate and follows polls, reloads and language changes", async () => {
+  const data = previewFixture();
+  const ui = await boot(data);
+  ui.get("tab-btn-tools").onclick();
+  const picker = ui.get("tool-preview-instance");
+  const mode = () => ui.get("tool-preview-mode").textContent;
+  assert.equal(picker.value, "chat-model");
+  assert.equal(mode(), "纯聊天");
+  assert.deepEqual(preview(ui), ["已启用", "关闭", "关闭", "关闭"]);
+  const switchNode = () => collectNodes(ui.get("tool-policy-list")).find(n => n.getAttribute?.("role") === "switch");
+  switchNode().click(); // A global draft must not change the loaded policy.
+  picker.value = "tool-model";
+  picker.onchange();
+  assert.equal(mode(), "跟随总闸");
+  assert.deepEqual(preview(ui), ["已启用", "取决于宿主", "允许", "未验证"]);
+  assert.equal(ui.requests.length, 0);
+  const option = picker.children[0];
+  ui.api.render(data);
+  assert.equal(picker.children[0], option);
+  assert.equal(switchNode().getAttribute("aria-checked"), "false");
+  assert.equal(picker.value, "tool-model");
+
+  const saved = {
+    ...data.tool_policy, reload_required: true,
+    tools: data.tool_policy.tools.map(row => row.id === "search_web"
+      ? {...row, policy: "deny", reload_required: true} : row),
+  };
+  ui.bridge.apiPost = async (path, body) => {
+    assert.equal(path, "setup/tool-policy");
+    assert.deepEqual({...body}, {csrf: "test-nonce", search_web: "deny"});
+    return saved;
+  };
+  await ui.api.saveToolPolicy();
+  assert.equal(preview(ui)[2], "允许（待重载）");
+  ui.get("language-select").value = "en-US";
+  ui.get("language-select").onchange();
+  assert.equal(picker.value, "tool-model");
+  assert.equal(mode(), "Use global tool switch");
+  assert.deepEqual(preview(ui), ["Enabled", "Depends on AstrBot", "Allow (reload pending)", "Unverified"]);
+  assert.equal(switchNode().getAttribute("aria-label"), "Web search switch");
+  assert.doesNotMatch(texts(ui.get("tool-policy-list")).join(" "), /may already have been sent/);
+  ui.api.render({...data, providers: [data.providers[1]]});
+  assert.equal(picker.value, "chat-model");
+  assert.deepEqual(preview(ui), ["Enabled", "Off", "Off", "Off"]);
+  ui.api.render({...data, providers: []});
+  assert.equal(picker.disabled, true);
+  assert.equal(ui.get("tool-preview-capabilities").hidden, true);
+  assert.deepEqual(preview(ui), []);
+});
+
+test("instance preview avoids promising tools on unknown, disabled, unloaded or drifted instances and honors the global switch", async () => {
+  const data = previewFixture();
+  const ui = await boot(data);
+  const render = (changes, other = {}) => ui.api.render({
+    ...data, ...other, providers: [{...data.providers[0], tools_mode: "tools", ...changes}],
+  });
+  for (const [changes, label] of [
+    [{enabled: false}, "已停用"], [{runtime_active: false}, "实例未加载"],
+    [{config_drifted: true}, "需同步"], [{runtime_active: undefined}, "状态未知"],
+  ]) {
+    render(changes);
+    assert.equal(ui.get("tool-preview-mode").textContent, "工具模式 · " + label);
+    assert.deepEqual(preview(ui), ["未知", "未知", "未知", "未知"]);
+  }
+  render({config_drifted: true, tools_mode: "chat", effective_tools: false, modalities: ["text"]},
+    {global_enable_images: false});
+  assert.deepEqual(preview(ui), ["未知", "未知", "未知", "未知"]);
+  render({modalities: ["text"]});
+  assert.deepEqual(preview(ui), ["未知", "未知", "未知", "未知"]);
+  render({}, {tool_policy: undefined});
+  assert.deepEqual(preview(ui), ["已启用", "未知", "未知", "未知"]);
+  render({effective_tools: false, modalities: ["text"]}, {
+    global_enable_images: false, global_enable_tools: false, tool_policy: {...data.tool_policy, enable_tools: false},
+  });
+  assert.deepEqual(preview(ui), ["关闭", "关闭", "关闭", "关闭"]);
+  render({}, {tool_policy: {...data.tool_policy, reload_required: true, tools: [
+    {...data.tool_policy.tools[2], reload_required: true, effective: false},
+    {...data.tool_policy.tools[1], capability: "supported", policy: "allow_once", effective: true},
+  ]}});
+  assert.deepEqual(preview(ui), ["已启用", "未知", "关闭（待重载）", "单次允许"]);
+});
+
 test("tool policy renders dynamic backend tools, hides switches for unverified/unsupported tools, preserves draft on poll and save error, and sends csrf on save", async () => {
   const initialPolicy = {
     enable_tools: true,
@@ -984,10 +1160,10 @@ test("tool policy renders dynamic backend tools, hides switches for unverified/u
   assert.ok(collectNodes(futureRow).some(n => n.textContent === "未验证"));
   assert.ok(collectNodes(searchRow).some(n => n.textContent === "暂不支持"));
 
-  // read_file 有可切换的 拒绝 / 单次允许 按钮及高风险提示
+  // read_file 仅显示标题和拒绝 / 单次允许按钮
   const readBtns = collectNodes(readRow).filter(n => n.tag === "button");
   assert.deepEqual(readBtns.map(b => b.textContent), ["拒绝", "单次允许"]);
-  assert.ok(collectNodes(readRow).some(n => n.className === "tool-risk-note"));
+  assert.deepEqual(readRow.children.map(n => n.className), ["tool-row-top"]);
 
   // 切换为单次允许，标记未保存且后台轮询不会覆盖草稿
   readBtns[1].click();
@@ -1035,6 +1211,7 @@ test("tool policy renders dynamic backend tools, hides switches for unverified/u
   ui.api.render({...data, tool_policy: {...savedPolicy, enable_tools: false}});
   assert.equal(ui.get("tool-policy-master-badge").textContent, "总闸已关闭");
   assert.equal(ui.get("tool-policy-master-alert").hidden, false);
+  assert.equal(ui.get("tool-policy-master-alert").textContent, "工具总闸已关闭");
   const allTexts = collectNodes(ui.get("tool-policy-list")).map(n => n.textContent).filter(Boolean);
   assert.ok(allTexts.includes("未生效（总闸关闭）"));
 });
@@ -1053,9 +1230,10 @@ test("tool policy page stays concise without redundant per-row descriptions or d
   const ui = await boot(data);
   ui.get("tab-btn-tools").onclick();
 
-  assert.doesNotMatch(html, /单个模型是否启用工具在/);
+  assert.doesNotMatch(html, /单个模型是否启用工具在|tool-preview-hint|native-agent-risk|tool-policy-intro/);
   const listNodes = collectNodes(ui.get("tool-policy-list"));
-  assert.equal(listNodes.some(n => n.tag === "p"), false);
+  assert.deepEqual(listNodes.filter(n => n.tag === "h3").map(n => n.textContent), ["AstrBot MCP 工具", "AGY CLI 内置工具"]);
+  assert.equal(listNodes.some(n => n.tag === "p" || n.className === "tool-risk-note"), false);
   const allTexts = listNodes.map(n => n.textContent).filter(Boolean);
   assert.ok(allTexts.includes("宿主管控"));
   assert.ok(allTexts.includes("已拒绝"));
@@ -1432,7 +1610,7 @@ test("admin command help modal opens on demand, lists all 9 contract commands, a
   assert.equal(ui.get("modal-commands").hidden, true);
 });
 
-test("experimental search_web renders independent off-by-default switch, honest post-observation copy, and saves only changed keys", async () => {
+test("experimental search_web renders only an independent off-by-default switch with labels and saves only changed keys", async () => {
   const searchTool = {
     id: "search_web",
     source: "builtin",
@@ -1482,36 +1660,24 @@ test("experimental search_web renders independent off-by-default switch, honest 
 
   // 实验性徽标 + 默认关闭的独立开关（role="switch"）
   assert.ok(searchTexts.includes("实验性"));
-  assert.ok(searchTexts.includes("联网风险"));
-  assert.ok(searchTexts.includes("未生效"));
+  assert.ok(searchTexts.includes("联网搜索"));
+  assert.ok(searchTexts.includes("关闭"));
+  assert.deepEqual(searchNodes.filter(n => n.className === "badge").map(n => n.textContent), ["实验性"]);
   const sw = searchNodes.find(n => n.tag === "button" && n.getAttribute("role") === "switch");
   assert.ok(sw);
   assert.equal(sw.getAttribute("aria-checked"), "false");
 
-  // 诚实文案：必须说明事后拦截、请求可能已发出、不能保证百分百拦住、计入工具调用次数，且不得包含虚假承诺或技术术语
-  const noteOff = searchNodes.find(n => n.className === "tool-risk-note")?.textContent || "";
-  assert.match(noteOff, /事后拦截/);
-  assert.match(noteOff, /请求可能已经发出/);
-  assert.match(noteOff, /不能保证百分之百/);
-  assert.match(noteOff, /工具调用次数/);
-  for (const forbidden of ["已阻止", "执行前拒绝", "绝对安全", "post_observation", "tool_max_calls"]) {
-    assert.equal(noteOff.includes(forbidden), false, `Search OFF copy must not contain "${forbidden}"`);
-  }
+  assert.deepEqual(searchRow.children.map(n => n.className), ["tool-row-top"]);
+  assert.ok(!searchTexts.includes(searchTool.limitation));
 
-  // 开启开关 → 文案切换仍诚实、不承诺硬上限；保存只提交 search_web
+  // 开启后仍只显示标题行和开关，保存只提交 search_web
   sw.click();
   assert.equal(ui.get("tool-policy-dirty-badge").hidden, false);
   const searchRowOn = findRow("search_web");
   const swOn = collectNodes(searchRowOn).find(n => n.tag === "button" && n.getAttribute("role") === "switch");
   assert.equal(swOn.getAttribute("aria-checked"), "true");
-  const noteOn = collectNodes(searchRowOn).find(n => n.className === "tool-risk-note")?.textContent || "";
-  assert.match(noteOn, /事后拦截/);
-  assert.match(noteOn, /工具调用次数/);
-  assert.match(noteOn, /尽量中止/);
-  assert.match(noteOn, /无法撤回/);
-  for (const forbidden of ["已阻止", "执行前拒绝", "绝对安全", "post_observation", "tool_max_calls"]) {
-    assert.equal(noteOn.includes(forbidden), false, `Search ON copy must not contain "${forbidden}"`);
-  }
+  assert.deepEqual(searchRowOn.children.map(n => n.className), ["tool-row-top"]);
+  assert.ok(!texts(searchRowOn).includes(searchTool.limitation));
 
   const savedPolicy = {
     enable_tools: true,
@@ -1566,11 +1732,12 @@ test("pending reload badges clearly distinguish on->off downgrade and off->on up
   assert.equal(searchRow.dataset.reloadPending, "true");
   assert.ok(searchBadges.some(b => b.textContent === "当前未生效 · 重载后开启" && b.dataset.state === "warn"));
 
-  // astrbot_mcp: 未变化的行仍正常显示绿色「当前生效」
+  // 未变化的 MCP 行仅说明全局允许，不能代表每个实例均能调用。
   const mcpRow = findRow("astrbot_mcp");
   const mcpBadges = collectNodes(mcpRow).filter(n => n.className === "badge");
   assert.equal(mcpRow.dataset.reloadPending, undefined);
-  assert.ok(mcpBadges.some(b => b.textContent === "当前生效" && b.dataset.state === "ready"));
+  assert.ok(mcpBadges.some(b => b.textContent === "全局允许" && b.dataset.state === "primary"));
+  assert.equal(mcpBadges.some(b => b.textContent === "当前生效"), false);
 
   // search_web: allow -> deny 与 read_file: deny -> allow_once 反向场景
   ui.api.render({
@@ -1812,7 +1979,7 @@ test("tool policy folds locked unsupported builtins into drawer only when group 
   const nodes = collectNodes(ui.get("tool-policy-list"));
   const drawers = nodes.filter(n => n.tag === "details" && hasClass(n, "tool-locked-drawer"));
   assert.equal(drawers.length, 1);
-  assert.equal(collectNodes(drawers[0]).find(n => n.tag === "summary").textContent, "固定拒绝的内置工具（2 项）");
+  assert.equal(collectNodes(drawers[0]).find(n => n.tag === "summary").textContent, "普通会话禁用的内置工具（2 项）");
   const drawerRowIds = collectNodes(drawers[0]).filter(n => n.tag === "code").map(n => n.textContent);
   assert.deepEqual(drawerRowIds, ["write_file", "run_command"]);
 });
@@ -1879,6 +2046,7 @@ test("collapsible turn history card defaults collapsed, fetches monitor/turns on
     reused: idx % 2 === 0,
     rebuild_reasons: idx % 2 === 0 ? [] : ["history_host_trim"],
     prompt_bytes: 2048,
+    current_bytes: idx % 2 === 0 ? 1920 : 896, transient_wire_bytes: 128,
     replay_bytes: idx % 2 === 0 ? 0 : 1024,
     omitted_messages: idx === 0 ? 2 : 0,
     body_bytes: 512,
@@ -1959,7 +2127,7 @@ test("collapsible turn history card defaults collapsed, fetches monitor/turns on
     .flatMap(r => collectNodes(r).map(n => n.textContent).filter(Boolean));
   assert.ok(detailTexts.includes("5,000")); // 1000 + 4000
   assert.ok(detailTexts.includes("5,250")); // 1000 + 4000 + 250
-  assert.ok(detailTexts.some(t => t.includes("裁剪 2 条")));
+  assert.ok(detailTexts.some(t => t.includes("本轮 1,920 B · 重放 0 B · 临时上下文 128 B · 裁剪 2 条")));
 
   // 翻到第 2 页看到第 21-25 条（含重启前 historical 标记）
   ui.get("turn-history-next").onclick();
@@ -2595,7 +2763,7 @@ test("目录外原模型和思考档位保留，编辑仅提交显式修改并�
   ui.get("tab-btn-models").onclick();
   const button = collectNodes(ui.get("configured")).find(node => node.textContent === "编辑");
   button.click();
-  assert.equal(ui.doc.activeElement, ui.get("model"));
+  assert.equal(ui.doc.activeElement, ui.api.selects.getTrigger("model"));
   assert.ok(ui.doc.body.classList.contains("has-modal"));
   assert.equal(ui.get("model").value, "gemini-outside");
   assert.match(ui.get("model").children.find(o => o.value === "gemini-outside").text, /当前配置.*未在缓存/);
@@ -2977,6 +3145,51 @@ test("模块入口遍历所有原生模块、无循环依赖且全视图禁用 H
   assert.deepEqual(seen, supported);
   assert.ok(moduleNames.includes("locales.js") && moduleNames.includes("i18n.js"));
   assert.doesNotMatch(source, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/);
+});
+
+test("五个弹窗和其中的原生下拉框均位于 main 之后", () => {
+  const afterMain = html.match(/<\/main>([\s\S]*?)<\/body>/)?.[1];
+  assert.ok(afterMain);
+  for (const id of ["modal-form", "modal-impact", "modal-commands", "risk-confirm", "session-confirm"]) {
+    assert.ok(afterMain.includes('id="' + id + '"'), id);
+  }
+  for (const id of ["model", "effort", "tools-mode", "impact-mig-select"]) {
+    assert.match(afterMain, new RegExp('<select\\b[^>]*\\bid="' + id + '"'));
+  }
+});
+
+const cssRules = readFileSync(new URL("style.css", setupDir), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+function declarationsFor(selector) {
+  return [...cssRules.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, selectors]) => selectors.split(",").some(item => item.trim() === selector))
+    .map(([, , declarations]) => declarations).join("\n");
+}
+
+test("弹窗遮罩和卡片不在原生下拉框上方建立滤镜或变换层", () => {
+  for (const selector of [".modal-backdrop", ".modal-card", ".card"]) {
+    const declarations = declarationsFor(selector);
+    assert.ok(declarations, selector);
+    assert.doesNotMatch(declarations, /(?:^|;)\s*(?:-webkit-)?(?:backdrop-filter|filter|transform|perspective|will-change|contain)\s*:/im, selector);
+  }
+});
+
+test("横向裁剪仅放在 body，弹窗锁滚可传递到视口并在切页和离开时解除", async () => {
+  for (const selector of ["html", ":root"]) {
+    assert.doesNotMatch(declarationsFor(selector), /\boverflow(?:-[xy])?\s*:/);
+  }
+  assert.match(declarationsFor("body"), /\boverflow-x:\s*clip\b/);
+  assert.match(declarationsFor("body.has-modal"), /\boverflow:\s*hidden\b/);
+
+  const ui = await boot(base());
+  ui.api.switchTab("models");
+  ui.get("open-add-model").click();
+  assert.ok(ui.doc.body.classList.contains("has-modal"));
+  ui.api.switchTab("monitor");
+  assert.equal(ui.doc.body.classList.contains("has-modal"), false);
+  ui.get("open-commands").click();
+  assert.ok(ui.doc.body.classList.contains("has-modal"));
+  ui.handlers.pagehide({persisted: true});
+  assert.equal(ui.doc.body.classList.contains("has-modal"), false);
 });
 
 test("主题和窄屏样式满足文字对比度、内容换行与弹窗纵向滚动", async () => {
@@ -4105,4 +4318,719 @@ test("delta review fixes: clock skew avoids 1s loop, POST backoff survives GET c
   assert.ok(quotaHasGroup(ui, "共享同名池"), "Late login.busy=true with older env_revision must not wipe newer quota");
 
   ui.api.dispose();
+});
+
+test("risk notice opens once, defers on Later or Escape and gates only creation and enabling", async () => {
+  const data = {...base(), risk_notice: {version: 1, acknowledged: false, terms_url: "https://antigravity.google/terms"},
+    providers: [{id: "disabled", enabled: false, model: "other"}, {id: "enabled", enabled: true, model: "active"}]};
+  const ui = await boot(data);
+  const dialog = ui.get("risk-confirm");
+  assert.equal(dialog.open, true);
+  assert.equal(ui.get("risk-submit").disabled, true);
+  await ui.get("risk-submit").click();
+  assert.equal(ui.requests.length, 0);
+  assert.equal(ui.get("open-add-model").disabled, true);
+  assert.equal(ui.get("apply").disabled, true);
+  const button = label => collectNodes(ui.get("configured")).find(n => n.tag === "button" && n.textContent === label);
+  assert.equal(button("启用").disabled, true);
+  assert.equal(button("停用").disabled, false);
+  ui.get("risk-later").click();
+  assert.equal(dialog.open, false);
+  assert.equal(ui.get("risk-banner").hidden, false);
+  await ui.api.poll();
+  assert.equal(dialog.open, false);
+  ui.get("risk-review").click();
+  assert.equal(dialog.open, true);
+  dialog.dispatch("cancel");
+  await ui.api.poll();
+  assert.equal(dialog.open, false);
+  assert.equal(ui.get("risk-banner").hidden, false);
+  assert.equal(ui.requests.length, 0);
+  ui.get("risk-review").click();
+  const read = ui.get("risk-read");
+  read.checked = true;
+  read.dispatch("change");
+  assert.equal(ui.get("risk-submit").disabled, false);
+  ui.bridge.apiPost = async () => { throw new Error("PRIVATE_DETAILS"); };
+  await ui.get("risk-submit").click();
+  assert.equal(ui.get("risk-error").hidden, false);
+  assert.equal(dialog.open, true);
+  assert.doesNotMatch(ui.get("risk-error").textContent + ui.get("error").textContent, /PRIVATE_DETAILS/);
+  const accepted = {...data, risk_notice: {...data.risk_notice, acknowledged: true}};
+  ui.bridge.apiPost = async (endpoint, body) => {
+    assert.equal(endpoint, "setup/risk-ack");
+    assert.deepEqual(body, {version: 1, accepted: true, csrf: data.csrf});
+    return accepted;
+  };
+  await ui.get("risk-submit").click();
+  assert.equal(dialog.open, false);
+  assert.equal(ui.get("risk-banner").hidden, true);
+  assert.equal(ui.get("open-add-model").disabled, false);
+  assert.equal(button("启用").disabled, false);
+  ui.api.render(accepted);
+  assert.equal(dialog.open, false);
+  assert.equal((await boot(accepted)).get("risk-confirm").open, false);
+});
+
+test("risk terms link is fixed and both languages cover personal use, restrictions and limits", () => {
+  assert.match(html, /href="https:\/\/antigravity\.google\/terms" target="_blank" rel="noopener noreferrer"/);
+  for (let i = 121; i <= 132; i++) assert.ok(zh["ui" + i] && en["ui" + i]);
+  assert.match(zh.ui127, /不能保证账号不被限制或封禁/);
+  assert.match(en.ui125, /verification.*restrict.*disable/);
+  assert.match(en.ui126, /personal use.*own account.*terms and quotas.*share credentials.*high-frequency.*automation.*stop retrying/);
+  assert.match(en.ui127, /limits requests locally.*stops retries.*redacted diagnostics.*cannot guarantee/);
+});
+
+test("traffic summary and redacted risk report handle old snapshots, missing fields and English labels", async () => {
+  const ui = await boot();
+  assert.match(ui.api.buildDiagnosticReport(), /\[请求节流与风险信号（近 24 小时）\]\n- 未知/);
+  const data = monitorPayload();
+  const row = data.instances[0];
+  const cardText = () => collectNodes(ui.get("monitor-instances")).map(node => node.textContent).join("\n");
+  ui.api.renderMonitor(data);
+  assert.match(cardText(), /近 24h 实发 未知 .*风险信号 未知/);
+  assert.match(ui.api.buildDiagnosticReport(), /风险信号=未知/);
+  row.provider_id = "PRIVATE_INSTANCE";
+  row.summary.total_turns = 7;
+  row.summary.traffic = {requests_sent: 5, requests_short_circuited: 2, peak_hourly_requests: 4,
+    cli_retry_turns: 2, max_cli_retry_attempt: 3, fast_abort_turns: 1, risk_signals: []};
+  Object.assign(row.pool, {active_requests: 1, max_concurrent: 2, waiting_callers: 3, max_pending: 16, queue_timeout: 60});
+  ui.api.renderMonitor(data);
+  assert.match(ui.api.buildDiagnosticReport(), /风险信号=无/);
+  row.summary.traffic.risk_signals = [
+    {code: "POLICY", count: 2, first_at: "2026-11-16T00:00:00+00:00", last_at: "2026-11-16T01:00:00Z"},
+    {code: "AUTH", count: 1, first_at: "PRIVATE_TIME", last_at: null, message: "PRIVATE_MESSAGE"},
+  ];
+  ui.api.renderMonitor(data);
+  assert.match(cardText(), /近 24h 实发 5 · 峰值\/时 4 · 重试 2 · 风险信号 3/);
+  const report = ui.api.buildDiagnosticReport();
+  assert.match(report, /实发=5 · 短路=2 · 峰值\/时=4 · 重试轮次=2 · 最大档=3 · 快速中止=1/);
+  assert.match(report, /并发请求=1\/2 · 会话=1\/8 · 等待=3\/16 · 排队超时（秒）=60/);
+  assert.match(report, /风险信号=POLICY × 2 · 首次=2026-11-16T00:00:00Z · 末次=2026-11-16T01:00:00Z/);
+  assert.doesNotMatch(report, /PRIVATE/);
+  ui.get("language-select").value = "en-US";
+  ui.get("language-select").onchange();
+  const section = ui.api.buildDiagnosticReport().split("[Request throttling and risk signals (last 24 hours)]")[1].split("[Persisted failures")[0];
+  assert.match(section, /Sent=5.*Short-circuited=2.*Peak\/hour=4/);
+  assert.match(section, /Risk signal=AUTH × 1 · First=Unknown/);
+  assert.doesNotMatch(section, /[\u4e00-\u9fff]|PRIVATE/);
+  assert.match(cardText(), /Last 24h · Sent 5 .*Risk signals 3/);
+  row.summary.traffic.risk_signals = [{code: "PRIVATE_CODE", count: "PRIVATE_COUNT"}];
+  row.pool.max_pending = "PRIVATE_LIMIT";
+  assert.doesNotMatch(ui.api.buildDiagnosticReport(), /PRIVATE/);
+});
+
+test("会话列表区分 host_append 与 exact 复用文案（中英文）", async () => {
+  const rows = [
+    {last_turn: {reused: true, history_relation: "host_append", primary_reason: null, tool_handed_off: false}},
+    {last_turn: {reused: true, history_relation: "exact", primary_reason: null, tool_handed_off: false}},
+  ];
+  for (const [language, hostAppendLabel, exactLabel] of [
+    ["zh-CN", "最近一轮：已复用（宿主追加消息）", "最近一轮：已复用 · 工具："],
+    ["en-US", "Last turn: Reused with host-appended messages", "Last turn: Reused · Tools:"],
+  ]) {
+    const ui = await boot(base(), {
+      language,
+      apiGet: async ep => ep === "monitor/status" ? monitorPayload() : ep === "monitor/sessions"
+        ? sessionData("sample-handle", rows) : base(),
+    });
+    const toggle = sessionNodes(ui).find(n => n.tag === "button" && (n.textContent === "查看当前会话" || n.textContent === "View current sessions"));
+    assert.ok(toggle, `missing sessions toggle for ${language}`);
+    await toggle.onclick();
+    const texts = sessionNodes(ui).map(n => n.textContent);
+    assert.ok(texts.some(text => text.includes(hostAppendLabel)), `${language}: expected ${hostAppendLabel} in ${JSON.stringify(texts)}`);
+    assert.ok(texts.some(text => text.includes(exactLabel)), `${language}: expected ${exactLabel} in ${JSON.stringify(texts)}`);
+    ui.api.dispose();
+  }
+});
+
+test("登录状态变更重建原因在中英文会话列表与诊断报告正确渲染", async () => {
+  const rows = [
+    {last_turn: {reused: false, history_relation: "unknown", primary_reason: "auth_changed", rebuild_reasons: ["auth_changed"], tool_handed_off: false}},
+  ];
+  for (const [language, expectedLabel] of [
+    ["zh-CN", "登录状态变更"],
+    ["en-US", "Auth state changed"],
+  ]) {
+    const monitor = monitorPayload();
+    monitor.instances[0].summary.rebuild_reasons = [["auth_changed", 2]];
+    monitor.instances[0].summary.rebuild_summary = {total: 2, reason: "auth_changed", count: 2};
+    monitor.instances[0].recent_turns = [{
+      recorded_at: "2026-12-20T00:00:00Z",
+      model: "gemini-test",
+      mode: "chat",
+      status: "ok",
+      error_code: null,
+      usage_status: "reported",
+      reused: false,
+      rebuild_reasons: ["auth_changed"],
+      cache_fields_present: {cachedReadTokens: false, cachedWriteTokens: false},
+    }];
+    const ui = await boot(base(), {
+      language,
+      apiGet: async ep => ep === "monitor/status" ? monitor : ep === "monitor/sessions"
+        ? sessionData("sample-auth", rows) : base(),
+    });
+    const toggle = sessionNodes(ui).find(n => n.tag === "button" && (n.textContent === "查看当前会话" || n.textContent === "View current sessions"));
+    assert.ok(toggle, `missing sessions toggle for ${language}`);
+    await toggle.onclick();
+    const texts = sessionNodes(ui).map(n => n.textContent);
+    assert.ok(texts.some(text => text.includes(expectedLabel)), `${language}: expected ${expectedLabel} in ${JSON.stringify(texts)}`);
+    const report = ui.api.buildDiagnosticReport();
+    assert.ok(report.includes("auth_changed×2"), `${language}: expected auth_changed×2 in report`);
+    ui.api.dispose();
+  }
+});
+
+test("自绘下拉控件覆盖全部 8 个原生 select，保留数据源同步与无障碍属性", async () => {
+  const status = {
+    ...base(),
+    providers: [provider("acp-1", "gemini-test"), provider("acp-2", "gemini-pro")],
+    report: {
+      status: "passed", stage: "complete", cli_version: "1.6.1", selected_model: "gemini-test",
+      models: [
+        {id: "gemini-test", name: "Gemini Test"},
+        {id: "gemini-pro", name: "Gemini Pro"},
+      ],
+      efforts: ["low", "medium", "high"],
+    },
+  };
+  const ui = await boot(status);
+  const ids = [
+    "language-select", "turn-history-instance", "daily-model-filter", "tool-preview-instance",
+    "model", "effort", "tools-mode", "impact-mig-select",
+  ];
+  for (const id of ids) {
+    const select = ui.get(id);
+    const trigger = ui.api.selects.getTrigger(id);
+    const listbox = ui.api.selects.getListbox(id);
+    assert.ok(select.classList.contains("custom-select-native"), id);
+    assert.equal(select.tabIndex, -1, id);
+    assert.ok(trigger, id);
+    assert.equal(trigger.type, "button", id);
+    assert.equal(trigger.getAttribute("role"), "combobox", id);
+    assert.equal(trigger.getAttribute("aria-haspopup"), "listbox", id);
+    assert.equal(trigger.getAttribute("aria-expanded"), "false", id);
+    assert.equal(trigger.getAttribute("aria-controls"), null, id);
+    assert.ok(listbox, id);
+    assert.equal(listbox.parentElement ?? null, null, id);
+    assert.equal(listbox.getAttribute("role"), "listbox", id);
+    assert.equal(listbox.hidden, true, id);
+  }
+  // 展开时挂载至 body 并声明 aria-controls，关闭时移除以免残留浮层节点
+  const modelTrigger = ui.api.selects.getTrigger("model");
+  const modelListbox = ui.api.selects.getListbox("model");
+  modelTrigger.click();
+  assert.equal(modelListbox.parentElement, ui.doc.body);
+  assert.equal(modelTrigger.getAttribute("aria-controls"), "model-listbox");
+  modelTrigger.click();
+  assert.equal(modelListbox.parentElement, null);
+  assert.equal(modelTrigger.getAttribute("aria-controls"), null);
+  assert.equal(ui.api.selects.getTrigger("tool-preview-instance").getAttribute("aria-describedby"), "tool-preview-mode");
+  assert.match(ui.api.selects.getTrigger("language-select").className, /custom-select-trigger-ghost/);
+  assert.equal(ui.api.selects.getTrigger("language-select").children.find(n => n.id === "language-select-value").textContent, "中文");
+  assert.equal(ui.api.selects.getTrigger("model").children.find(n => n.id === "model-value").textContent, "Gemini Test");
+  ui.api.dispose();
+});
+
+test("自绘下拉控件支持键盘导航、首字母筛选、鼠标选择与弹窗内 Escape 分层关闭", async () => {
+  const models = Array.from({length: 21}, (_, idx) => ({
+    id: idx === 0 ? "gemini-hydrogen" : idx === 12 ? "gemini-flash" : `gemini-model-${String(idx).padStart(2, "0")}`,
+    name: idx === 0 ? "Gemini Hydrogen" : idx === 12 ? "Flash Lite" : `Model ${String(idx).padStart(2, "0")}`,
+  }));
+  const status = {
+    ...base(),
+    efforts_by_model: {"gemini-hydrogen": ["low", "high"], "gemini-flash": ["low", "medium"]},
+    report: {
+      status: "passed", stage: "complete", cli_version: "1.6.1", selected_model: "gemini-hydrogen",
+      models, efforts: ["low", "high"],
+    },
+  };
+  const ui = await boot(status);
+  ui.api.switchTab("models");
+  ui.get("open-add-model").click();
+
+  const modelTrigger = ui.api.selects.getTrigger("model");
+  const modelListbox = ui.api.selects.getListbox("model");
+  assert.equal(ui.doc.activeElement, modelTrigger);
+  assert.equal(ui.get("modal-form").hidden, false);
+
+  // ArrowDown 打开弹层并定位到当前选中项（index=1，因 index=0 是「请选择模型」占位项）
+  modelTrigger.dispatch("keydown", {key: "ArrowDown"});
+  assert.equal(ui.api.selects.isOpen("model"), true);
+  assert.equal(modelListbox.hidden, false);
+  assert.equal(modelTrigger.getAttribute("aria-expanded"), "true");
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), "model-opt-1");
+
+  // 第一次 Escape 仅关闭下拉弹层，不关闭编辑弹窗，且焦点保持在触发器上
+  ui.handlers.keydown({key: "Escape"});
+  assert.equal(ui.api.selects.isOpen("model"), false);
+  assert.equal(modelListbox.hidden, true);
+  assert.equal(ui.get("modal-form").hidden, false);
+  assert.equal(ui.doc.activeElement, modelTrigger);
+
+  // 第二次 Escape 才关闭弹窗
+  ui.handlers.keydown({key: "Escape"});
+  assert.equal(ui.get("modal-form").hidden, true);
+
+  // 重新打开弹窗并测试键盘首字母筛选 + Enter 提交，联动更新思考强度下拉
+  ui.get("open-add-model").click();
+  modelTrigger.dispatch("keydown", {key: "Enter"});
+  assert.equal(ui.api.selects.isOpen("model"), true);
+  modelTrigger.dispatch("keydown", {key: "f"});
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), "model-opt-13");
+  modelTrigger.dispatch("keydown", {key: "Enter"});
+  assert.equal(ui.api.selects.isOpen("model"), false);
+  assert.equal(ui.get("model").value, "gemini-flash");
+  assert.equal(modelTrigger.children.find(n => n.id === "model-value").textContent, "Flash Lite");
+  assert.deepEqual(ui.get("effort").children.map(o => o.value), ["default", "low", "medium"]);
+
+  // 鼠标点击实例模式选项可提交并更新触发器显示
+  const modeTrigger = ui.api.selects.getTrigger("tools-mode");
+  const modeListbox = ui.api.selects.getListbox("tools-mode");
+  modeTrigger.click();
+  assert.equal(ui.api.selects.isOpen("tools-mode"), true);
+  const toolsOpt = modeListbox.children.find(node => node.dataset.value === "tools");
+  assert.ok(toolsOpt);
+  toolsOpt.click();
+  assert.equal(ui.get("tools-mode").value, "tools");
+  assert.equal(ui.api.selects.isOpen("tools-mode"), false);
+  assert.equal(modeTrigger.children.find(n => n.id === "tools-mode-value").textContent, "工具模式");
+
+  // 关闭状态下按首字母可直接切换思考强度
+  const effortTrigger = ui.api.selects.getTrigger("effort");
+  effortTrigger.dispatch("keydown", {key: "中"});
+  assert.equal(ui.get("effort").value, "medium");
+  assert.equal(effortTrigger.children.find(n => n.id === "effort-value").textContent, "中");
+
+  // 点击外部或 iframe 失焦（点到宿主 WebUI）均自动收起弹层
+  modeTrigger.click();
+  assert.equal(ui.api.selects.isOpen("tools-mode"), true);
+  ui.handlers.pointerdown({target: ui.doc.body});
+  assert.equal(ui.api.selects.isOpen("tools-mode"), false);
+
+  modeTrigger.click();
+  assert.equal(ui.api.selects.isOpen("tools-mode"), true);
+  ui.handlers.blur({});
+  assert.equal(ui.api.selects.isOpen("tools-mode"), false);
+
+  ui.api.dispose();
+});
+
+test("自绘下拉弹层遵循 iframe 视口坐标：长列表默认向下滚动、底部不足上翻、右缘收敛且滚出自动收起", async () => {
+  const models = Array.from({length: 21}, (_, idx) => ({id: `m-${idx}`, name: `Gemini Model ${idx}`}));
+  const status = {...base(), report: {...base().report, selected_model: "m-0", models}};
+  const ui = await boot(status, {innerWidth: 893, innerHeight: 780});
+  ui.api.switchTab("models");
+  ui.get("open-add-model").click();
+
+  const modelTrigger = ui.api.selects.getTrigger("model");
+  const modelListbox = ui.api.selects.getListbox("model");
+  // 模拟 issue #124 实测坐标：iframe 893x780，#model 位于 (238, 371, 418x38)
+  let rect = {left: 238, top: 371, right: 656, bottom: 409, width: 418, height: 38};
+  modelTrigger.getBoundingClientRect = () => rect;
+  modelListbox.getBoundingClientRect = () => ({width: 418, height: 280});
+
+  modelTrigger.click();
+  assert.equal(modelListbox.dataset.placement, "bottom");
+  assert.equal(modelListbox.style.top, "415px");
+  assert.equal(modelListbox.style.bottom, "auto");
+  assert.equal(modelListbox.style.left, "238px");
+  assert.equal(modelListbox.style.minWidth, "418px");
+  assert.equal(modelListbox.style.maxHeight, "280px");
+
+  // 弹层自身滚动不关闭也不破坏定位
+  ui.handlers.scroll({target: modelListbox});
+  assert.equal(ui.api.selects.isOpen("model"), true);
+
+  // 底部空间不足时自动翻到控件上方，且不遮挡原控件
+  rect = {left: 238, top: 700, right: 656, bottom: 738, width: 418, height: 38};
+  ui.handlers.scroll({target: ui.doc});
+  assert.equal(modelListbox.dataset.placement, "top");
+  assert.equal(modelListbox.style.top, "auto");
+  assert.equal(modelListbox.style.bottom, "86px");
+
+  // 触发器滚出视口后立即收起，避免悬空
+  rect = {left: 238, top: -60, right: 656, bottom: -22, width: 418, height: 38};
+  ui.handlers.scroll({target: ui.doc});
+  assert.equal(ui.api.selects.isOpen("model"), false);
+
+  // 右上角语言选择器靠近右缘时自动向左收敛，避免撑出 iframe 横向滚动条
+  const langTrigger = ui.api.selects.getTrigger("language-select");
+  const langListbox = ui.api.selects.getListbox("language-select");
+  langTrigger.getBoundingClientRect = () => ({left: 820, top: 24, right: 880, bottom: 54, width: 60, height: 30});
+  langListbox.getBoundingClientRect = () => ({width: 128, height: 76});
+  langTrigger.click();
+  assert.equal(langListbox.dataset.placement, "bottom");
+  assert.ok(parseInt(langListbox.style.left, 10) + 128 <= 893 - 8);
+
+  // 点击切换语言后立即关闭自身并刷新语言触发器文本
+  const enOption = langListbox.children.find(node => node.dataset.value === "en-US");
+  assert.ok(enOption);
+  enOption.click();
+  assert.equal(ui.get("language-select").value, "en-US");
+  assert.equal(ui.api.selects.isOpen("language-select"), false);
+  assert.equal(langTrigger.children.find(n => n.id === "language-select-value").textContent, "English");
+  ui.api.dispose();
+});
+
+test("自绘下拉控件在切页、隐藏、bfcache 与卸载时完整清理，且样式契约高于弹窗遮罩", async () => {
+  const ui = await boot(base());
+  const langTrigger = ui.api.selects.getTrigger("language-select");
+  langTrigger.click();
+  assert.equal(ui.api.selects.isOpen("language-select"), true);
+  ui.api.switchTab("models");
+  assert.equal(ui.api.selects.isOpen("language-select"), false);
+
+  langTrigger.click();
+  ui.doc.hidden = true;
+  ui.handlers.visibilitychange({});
+  assert.equal(ui.api.selects.isOpen("language-select"), false);
+
+  ui.doc.hidden = false;
+  langTrigger.click();
+  ui.handlers.pagehide({persisted: true});
+  assert.equal(ui.api.selects.isOpen("language-select"), false);
+
+  ui.handlers.pageshow({persisted: true});
+  const listenerCountBefore = ui.page.listenerCount("pointerdown");
+  assert.equal(listenerCountBefore, 1);
+  ui.handlers.pagehide({persisted: false});
+  assert.equal(ui.page.listenerCount("pointerdown"), 0);
+  assert.equal(ui.page.listenerCount("focusin"), 0);
+  assert.equal(ui.page.listenerCount("scroll"), 0);
+  assert.equal(ui.host.listenerCount("resize"), 0);
+  assert.equal(ui.host.listenerCount("blur"), 0);
+  assert.equal(ui.get("model").classList.contains("custom-select-native"), false);
+  assert.equal(ui.get("model").tabIndex, 0);
+
+  // 校验自绘弹层样式层级高于弹窗遮罩（z-index: 50）且具备内部滚动与防滚链
+  const listboxDecls = declarationsFor(".custom-select-listbox");
+  assert.match(listboxDecls, /\bposition:\s*fixed\b/);
+  const listboxZ = Number(listboxDecls.match(/\bz-index:\s*(\d+)\b/)?.[1]);
+  const modalZ = Number(declarationsFor(".modal-backdrop").match(/\bz-index:\s*(\d+)\b/)?.[1]);
+  assert.ok(listboxZ > modalZ, `listbox z-index ${listboxZ} should exceed modal z-index ${modalZ}`);
+  assert.match(listboxDecls, /\boverflow-y:\s*auto\b/);
+  assert.match(listboxDecls, /\boverscroll-behavior:\s*contain\b/);
+  assert.match(declarationsFor(".custom-select-native"), /\bdisplay:\s*none\s*!important\b/);
+  // 防止多行长选项在 flex 纵向弹层中被压缩并与下一项文字重叠
+  assert.match(declarationsFor(".custom-select-option"), /\bflex:\s*0\s+0\s+auto\b/);
+  // 校验粗指针触控高度与高对比度勾选色契约
+  const cssText = readFileSync(new URL("../views/setup/style.css", import.meta.url), "utf8");
+  assert.match(cssText, /\.custom-select-option,\s*\.custom-select-listbox-sm\s+\.custom-select-option\s*\{\s*min-height:\s*44px;/);
+  assert.match(cssText, /\.custom-select-option\[aria-selected="true"\]\s+\.custom-select-option-check\s*\{\s*color:\s*HighlightText;/);
+});
+
+test("自绘下拉控件审查回归：滚动条焦点转发、键盘防悬停抢焦、空格筛选、视口防裁切与先关后派发", async () => {
+  const models = Array.from({length: 12}, (_, idx) => ({
+    id: `m-${idx}`,
+    name: idx === 5 ? "Gemini Flash" : `Gemini Model ${String(idx).padStart(2, "0")}`,
+  }));
+  const status = {
+    ...base(),
+    report: {...base().report, selected_model: "m-0", models},
+  };
+  const ui = await boot(status, {innerWidth: 893, innerHeight: 780});
+  // 模拟 Windows 15px 垂直滚动条：clientWidth 小于 window.innerWidth
+  ui.doc.documentElement.clientWidth = 878;
+  ui.doc.documentElement.clientHeight = 762;
+  ui.api.switchTab("models");
+  ui.get("open-add-model").click();
+
+  const modelSelect = ui.get("model");
+  const modelTrigger = ui.api.selects.getTrigger("model");
+  const modelListbox = ui.api.selects.getListbox("model");
+  let triggerRect = {left: 238, top: 371, right: 656, bottom: 409, width: 418, height: 38};
+  modelTrigger.getBoundingClientRect = () => triggerRect;
+  modelListbox.getBoundingClientRect = () => ({width: 418, height: 280});
+
+  // 1. 滚动条点击使焦点落入 listbox 后，方向键与 Tab 仍按触发器语义工作
+  modelTrigger.click();
+  modelListbox.focus();
+  assert.equal(ui.doc.activeElement, modelListbox);
+  modelListbox.dispatch("keydown", {key: "ArrowDown"});
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), "model-opt-2");
+  modelListbox.dispatch("pointerup", {target: modelListbox});
+  assert.equal(ui.doc.activeElement, modelTrigger);
+
+  modelListbox.focus();
+  modelListbox.dispatch("keydown", {key: "Tab"});
+  assert.equal(ui.api.selects.isOpen("model"), false);
+  assert.equal(ui.doc.activeElement, modelTrigger);
+
+  // 2. 键盘滚动期间静止鼠标触发的 mouseenter 不得把高亮拉回，鼠标实际移动后恢复悬停高亮
+  modelTrigger.dispatch("keydown", {key: "ArrowDown"});
+  modelTrigger.dispatch("keydown", {key: "ArrowDown"});
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), "model-opt-2");
+  modelListbox.children[0].mouseenter();
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), "model-opt-2");
+  modelListbox.children[3].dispatch("pointermove", {pointerType: "mouse", clientX: 300, clientY: 500});
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), "model-opt-3");
+
+  // 3. Typeahead 输入空格未命中时必须 preventDefault，避免释放空格误触按钮 click 关闭弹层
+  modelTrigger.dispatch("keydown", {key: "x"});
+  const spaceEvent = {key: " "};
+  modelTrigger.dispatch("keydown", spaceEvent);
+  assert.equal(spaceEvent.defaultPrevented, true);
+  assert.equal(ui.api.selects.isOpen("model"), true);
+
+  // IME 组合态与 Ctrl/Meta 修饰键不得劫持交互
+  const imeEvent = {key: "Enter", isComposing: true};
+  modelTrigger.dispatch("keydown", imeEvent);
+  assert.notEqual(imeEvent.defaultPrevented, true);
+  assert.equal(ui.api.selects.isOpen("model"), true);
+  const ctrlEvent = {key: "ArrowDown", ctrlKey: true};
+  modelTrigger.dispatch("keydown", ctrlEvent);
+  assert.notEqual(ctrlEvent.defaultPrevented, true);
+
+  // 4. 提交选项先关闭弹层再触发 change，避免 onchange 回调看到尚未关闭的弹层
+  let openDuringChange = null;
+  const origOnChange = modelSelect.onchange;
+  modelSelect.onchange = (...args) => {
+    openDuringChange = ui.api.selects.isOpen("model");
+    return origOnChange?.(...args);
+  };
+  modelListbox.children[6].click();
+  assert.equal(openDuringChange, false);
+  assert.equal(modelSelect.value, "m-5");
+  modelSelect.onchange = origOnChange;
+
+  // 5. 触发器滚出视口时尝试打开应立即中止且不残留 aria-activedescendant
+  triggerRect = {left: 238, top: -60, right: 656, bottom: -22, width: 418, height: 38};
+  modelTrigger.click();
+  assert.equal(ui.api.selects.isOpen("model"), false);
+  assert.equal(modelTrigger.getAttribute("aria-expanded"), "false");
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), null);
+
+  // 6. 极矮视口上下皆不足单行高度时收敛在视口安全边距内不越界；右缘非 ghost 控件扣除滚动条后优先右对齐
+  ui.doc.documentElement.clientHeight = 140;
+  triggerRect = {left: 238, top: 50, right: 656, bottom: 88, width: 418, height: 38};
+  modelTrigger.click();
+  assert.equal(ui.api.selects.isOpen("model"), true);
+  assert.equal(modelListbox.style.top, "8px");
+  assert.ok(parseInt(modelListbox.style.maxHeight, 10) <= 140 - 16);
+  modelTrigger.click();
+
+  ui.doc.documentElement.clientHeight = 762;
+  ui.api.switchTab("monitor");
+  ui.api.daily.invalidateDaily();
+  ui.api.renderDaily({
+    schema_version: 1,
+    range: {start: "2026-12-01", end: "2026-12-20", days: 90},
+    models: ["gemini-very-long-model"],
+    days: [],
+  });
+  const dailyTrigger = ui.api.selects.getTrigger("daily-model-filter");
+  const dailyListbox = ui.api.selects.getListbox("daily-model-filter");
+  dailyTrigger.getBoundingClientRect = () => ({left: 700, top: 200, right: 832, bottom: 232, width: 132, height: 32});
+  dailyListbox.getBoundingClientRect = () => ({width: 320, height: 80});
+  dailyTrigger.click();
+  assert.equal(dailyListbox.style.left, "512px");
+  assert.ok(parseInt(dailyListbox.style.left, 10) + 320 <= 878 - 8);
+  ui.api.dispose();
+});
+
+test("modal listbox stays in accessible modal but outside scroll card; extreme viewport closes cleanly", async () => {
+  const ui = await boot(base());
+  const modal = ui.get("modal-form");
+  const trigger = ui.api.selects.getTrigger("model");
+  const listbox = ui.api.selects.getListbox("model");
+  assert.match(html, /<div id="modal-form" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-form-title" hidden>/);
+  assert.match(html, /<div id="modal-impact" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="impact-title" hidden>/);
+  modal.setAttribute("role", "dialog");
+  modal.setAttribute("aria-modal", "true");
+  modal.hidden = false;
+  const card = new Element("section");
+  modal.appendChild(card);
+  card.appendChild(trigger);
+  ui.doc.documentElement.clientWidth = 95;
+  ui.doc.documentElement.clientHeight = 80;
+  trigger.getBoundingClientRect = () => ({left: 20, right: 90, top: 20, bottom: 60, width: 70, height: 40});
+  listbox.getBoundingClientRect = () => ({width: 79, height: 64});
+  trigger.click();
+  assert.equal(listbox.parentElement, modal);
+  assert.notEqual(listbox.parentElement, card);
+  assert.equal(trigger.getAttribute("aria-expanded"), "true");
+  assert.equal(parseInt(listbox.style.maxWidth, 10), 79);
+  assert.ok(parseInt(listbox.style.maxHeight, 10) <= 64);
+  trigger.click();
+  ui.doc.documentElement.clientWidth = 30;
+  ui.doc.documentElement.clientHeight = 40;
+  trigger.click();
+  assert.equal(listbox.parentElement, null);
+  assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  assert.equal(trigger.getAttribute("aria-controls"), null);
+  assert.equal(trigger.getAttribute("aria-activedescendant"), null);
+  ui.api.dispose();
+});
+
+test("typeahead is scoped to focused select and reset on all close paths", async () => {
+  const ui = await boot({...base(), report: {...base().report, selected_model: "f", models: [
+    {id: "f", name: "Flash"}, {id: "fp", name: "FP Mix"}, {id: "p", name: "Premium"},
+  ]}});
+  const trigger = ui.api.selects.getTrigger("model");
+  const listbox = ui.api.selects.getListbox("model");
+  const other = ui.api.selects.getTrigger("effort");
+  const press = (node, key) => node.dispatch("keydown", {key});
+  // Open, leave partial typeahead, pointer-close, reopen; Space must commit instead of searching stale prefix.
+  for (const closeBy of [
+    () => trigger.click(),
+    () => ui.handlers.pointerdown({target: other}),
+    () => ui.handlers.focusin({target: other}),
+    () => ui.handlers.blur({}),
+    () => listbox.children[1].click(),
+    () => ui.api.selects.closeAll(),
+  ]) {
+    trigger.click();
+    press(trigger, "f");
+    closeBy();
+    assert.equal(ui.api.selects.isOpen("model"), false);
+    // No reopening between close and typed prefix: stale "f" would match FP Mix.
+    ui.get("model").value = "f";
+    ui.api.selects.sync("model");
+    press(trigger, "p");
+    assert.equal(ui.get("model").value, "p");
+    trigger.click();
+    press(trigger, " ");
+    assert.equal(ui.api.selects.isOpen("model"), false);
+  }
+  // Closed Typeahead remains useful within one focused trigger, but cannot survive leaving it.
+  press(trigger, "f");
+  ui.handlers.focusin({target: other});
+  press(trigger, "p");
+  assert.equal(ui.get("model").value, "p");
+  press(trigger, "f");
+  ui.handlers.blur({});
+  press(trigger, "p");
+  assert.equal(ui.get("model").value, "p");
+  ui.api.dispose();
+});
+
+test("setup/status 轮询同步总闸、实验模式与普通策略，保留未保存的编辑", async () => {
+  const data = (enabled, native, read = "deny") => ({...base(), global_enable_tools: enabled, tool_policy: {
+    ...policyWith(read), enable_tools: enabled, experimental_native_agent: native, saved_experimental_native_agent: native,
+  }});
+  const ui = await boot(data(false, false));
+  ui.get("tab-btn-tools").onclick();
+  const poll = async latest => {
+    ui.bridge.apiGet = async endpoint => {
+      assert.equal(endpoint, "setup/status");
+      return latest;
+    };
+    await ui.api.poll();
+  };
+  const badge = ui.get("tool-policy-master-badge");
+  const sw = ui.get("native-agent-switch");
+  assert.equal(badge.textContent, "总闸已关闭");
+  await poll(data(true, true));
+  assert.equal(badge.textContent, "总闸已开启");
+  assert.equal(ui.get("tool-policy-master-alert").hidden, true);
+  assert.equal(sw.getAttribute("aria-checked"), "true");
+  assert.ok(policyButtons(ui).every(button => button.disabled));
+
+  await poll(data(true, false, "allow_once"));
+  assert.equal(sw.getAttribute("aria-checked"), "false");
+  assert.equal(policyButtons(ui)[1].getAttribute("aria-pressed"), "true");
+  assert.equal(ui.get("tool-policy-dirty-badge").hidden, true);
+  policyButtons(ui)[0].click();
+  await poll(data(false, false, "allow_once"));
+  assert.equal(badge.textContent, "总闸已关闭");
+  assert.equal(policyButtons(ui)[0].getAttribute("aria-pressed"), "true");
+  assert.equal(ui.get("tool-policy-dirty-badge").hidden, false);
+  ui.get("tool-policy-reset").click();
+  assert.equal(policyButtons(ui)[1].getAttribute("aria-pressed"), "true");
+  assert.equal(ui.requests.length, 0);
+});
+
+test("完整 Agent 独立保存，按加载值锁定普通策略并提示双向重载", async () => {
+  const data = (loaded, saved = loaded) => ({...base(), tool_policy: {
+    ...policyWith("deny"), experimental_native_agent: loaded, saved_experimental_native_agent: saved,
+    reload_required: loaded !== saved,
+  }});
+  const ui = await boot(data(false));
+  ui.get("tab-btn-tools").onclick();
+  const sw = ui.get("native-agent-switch"), status = ui.get("native-agent-status");
+  assert.equal(sw.getAttribute("aria-checked"), "false");
+  assert.equal(sw.getAttribute("aria-describedby"), "native-agent-status");
+  assert.equal(status.hidden, true);
+  assert.equal(status.textContent, "");
+  sw.click();
+  assert.equal(ui.get("tool-policy-save").textContent, "保存实验开关");
+  assert.ok(policyButtons(ui).every(button => button.disabled));
+  ui.api.render(data(false));
+  assert.equal(sw.getAttribute("aria-checked"), "true");
+  ui.bridge.apiPost = async (endpoint, body) => {
+    ui.requests.push({endpoint, body});
+    return data(false, true).tool_policy;
+  };
+  await ui.api.saveToolPolicy();
+  assert.deepEqual(ui.requests, [{endpoint: "setup/tool-policy",
+    body: {csrf: "test-nonce", experimental_native_agent: true}}]);
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "已保存，重载插件后生效");
+  assert.ok(policyButtons(ui).every(button => !button.disabled));
+  policyButtons(ui)[1].click();
+  assert.equal(status.textContent, "请先保存或重置普通策略");
+  ui.get("tool-policy-reset").click();
+  assert.equal(status.textContent, "已保存，重载插件后生效");
+  ui.api.render(data(true));
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "实验会话使用完整权限");
+  assert.equal(ui.get("tool-policy-feedback").hidden, true);
+  assert.ok(policyButtons(ui).every(button => button.disabled));
+  assert.ok(ui.get("tool-policy-save").disabled && ui.get("tool-policy-reset").disabled);
+  await ui.api.saveToolPolicy();
+  assert.equal(ui.requests.length, 1);
+  sw.click();
+  ui.bridge.apiPost = async (endpoint, body) => {
+    assert.deepEqual(body, {csrf: "test-nonce", experimental_native_agent: false});
+    return data(true, false).tool_policy;
+  };
+  await ui.api.saveToolPolicy();
+  assert.equal(status.textContent, "已保存，重载插件后生效");
+  assert.ok(policyButtons(ui).every(button => button.disabled));
+  ui.api.render(data(false));
+  assert.equal(status.hidden, true);
+  assert.equal(status.textContent, "");
+  policyButtons(ui)[1].click();
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "请先保存或重置普通策略");
+  assert.equal(sw.disabled, true);
+  sw.click();
+  assert.equal(sw.getAttribute("aria-checked"), "false");
+  ui.get("tool-policy-reset").click();
+  assert.equal(sw.disabled, false);
+  assert.equal(status.hidden, true);
+  assert.equal(status.textContent, "");
+});
+
+test("完整 Agent 未知和总闸关闭时不误报生效，英文可读", async () => {
+  const ui = await boot(base(), {language: "en-US"});
+  const status = ui.get("native-agent-status");
+  assert.equal(ui.get("native-agent-switch").disabled, true);
+  assert.equal(status.hidden, false);
+  assert.equal(status.className, "alert alert-warn");
+  assert.equal(status.textContent, "Status unknown");
+  const policy = {...policyWith("deny"), enable_tools: false, experimental_native_agent: true,
+    saved_experimental_native_agent: true};
+  ui.api.render({...base(), tool_policy: policy});
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "Experimental mode on, but tools are off");
+  assert.equal(ui.get("tool-policy-master-alert").textContent, "Global tool switch is off");
+  ui.api.render({...base(), tool_policy: {...policy, saved_experimental_native_agent: false}});
+  assert.equal(status.textContent, "Saved. Reload plugin to apply");
+  ui.api.render({...base(), tool_policy: {...policy, enable_tools: true}});
+  assert.equal(status.textContent, "Full native access for experimental sessions");
+  assert.ok(policyButtons(ui).every(button => button.disabled));
+  ui.api.render({...base(), tool_policy: {...policy, enable_tools: true, experimental_native_agent: false}});
+  policyButtons(ui)[1].click();
+  assert.equal(status.textContent, "Save or reset ordinary rules first");
+  assert.deepEqual([zh.ui133, zh.ui134], ["完整 AGY Agent 模式", "实验性功能"]);
+  assert.deepEqual([en.ui133, en.ui134], ["Full AGY Agent Mode", "Experimental"]);
+  for (const key of ["ui59", "ui120", "ui135"]) {
+    assert.ok(!(key in zh) && !(key in en));
+  }
+  for (const key of ["ui133", "ui134"]) {
+    assert.ok(html.includes(`data-i18n="${key}">${zh[key]}<`));
+  }
 });

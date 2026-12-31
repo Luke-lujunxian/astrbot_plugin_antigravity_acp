@@ -11,12 +11,10 @@ import statistics
 import time
 import uuid
 import weakref
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-
-from astrbot.api import logger
 
 from .daily_usage import DailyUsage
 from .failure_events import FailureJournal, STOP_REASONS, event_fields, MAX_BYTES, MAX_EVENTS, TTL
@@ -34,11 +32,15 @@ REBUILD_REASON_PRIORITY = (
     "idle_expired",
     "pool_evicted",
     "manual_rebuild",
+    "auth_changed",
     "runtime_restart",
     "cold_start",
     "system_changed",
     "model_changed",
     "effort_changed",
+    "native_agent_setting_changed",
+    "native_agent_mode_changed",
+    "native_agent_sender_changed",
     "tool_hash_changed",
     "tool_ledger_limit",
     "history_rewrite",
@@ -51,6 +53,7 @@ _PRIORITY_RANK = {reason: idx for idx, reason in enumerate(REBUILD_REASON_PRIORI
 
 _VALID_HISTORY_RELATIONS = {
     "exact",
+    "host_append",
     "host_trim",
     "rewrite",
     "append_gap",
@@ -61,7 +64,7 @@ _VALID_HISTORY_RELATIONS = {
 MONITOR_ERROR_CODES = frozenset("""
 AUTH AUTH_BRIDGE BACKPRESSURE BUSY CANCELLED CLOSED CONFIG EMPTY IMAGE_CAPABILITY
 INPUT INPUT_LIMIT LAUNCH LOGIN_EXPIRED LOGIN_URL MODEL NOT_INSTALLED NO_MODELS
-OUTPUT_LIMIT PERMISSION PROTOCOL RATE_LIMIT QUOTA STARTUP_EXIT STOP TIMEOUT
+OUTPUT_LIMIT PERMISSION PROTOCOL RATE_LIMIT QUOTA REGION POLICY STARTUP_EXIT STOP TIMEOUT
 TOOLS_DISABLED TOOL_ARGUMENTS TOOL_BUDGET TOOL_CANCELLED TOOL_CHOICE
 TOOL_CONCURRENCY TOOL_CONTEXT TOOL_DUPLICATE TOOL_HISTORY TOOL_ID TOOL_PERMISSION
 TOOL_PROTOCOL TOOL_RESULT TOOL_RESULT_LIMIT TOOL_SCHEMA TOOL_SESSION TOOL_STALE
@@ -78,13 +81,13 @@ _turn_history = None
 _last_service = (None, None)
 
 
-def start_diagnostics(root):
+def start_diagnostics(root, *, warn=None):
     global _journal, _daily, _turn_history, _last_service
     stop_diagnostics()
     _last_service = (None, None)
     _journal = FailureJournal(root, MONITOR_ERROR_CODES)
     _daily = DailyUsage(root)
-    _turn_history = TurnHistory(root)
+    _turn_history = TurnHistory(root, warn=warn)
 
 
 def stop_diagnostics():
@@ -135,7 +138,7 @@ def safe_timestamp(value: object) -> str | None:
     try:
         parsed = datetime.fromisoformat(value)
         return parsed.astimezone(timezone.utc).isoformat() if parsed.tzinfo else None
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -190,9 +193,13 @@ def _history_stats(record: dict) -> dict:
     cache = record.get("cache_fields_present")
     counts = {}
     for key in ("elapsed_ms", "input_other", "input_cached", "output", "prompt_bytes",
-                "replay_bytes", "omitted_messages"):
+                "replay_bytes", "current_bytes", "transient_wire_bytes", "omitted_messages"):
         value = record.get(key)
         counts[key] = value if type(value) is int and 0 <= value < 2**53 else None
+    # Legacy rows included the current message in replay_bytes. It cannot be
+    # recovered from a settled aggregate, so keep their breakdown unknown.
+    if counts["current_bytes"] is None:
+        counts["replay_bytes"] = None
     return {
         "model": safe_model_id(record.get("model")) or "",
         "negotiated_model": safe_model_id(record.get("negotiated_model")),
@@ -242,8 +249,47 @@ def extract_acp_usage(
     )
 
 
-def _emit_json_line(line: str) -> None:
-    logger.info(line)
+RISK_CODES = ("AUTH", "QUOTA", "RATE_LIMIT", "REGION", "POLICY")
+
+
+def _traffic(turns, sent, short_circuited, fast_aborts):
+    # TTL pruning uses a monotonic clock. Align only the chart to UTC wall time.
+    last_hour = int(time.time() // 3600)
+    hourly = [0] * 24
+    attempts = Counter()
+    signals = {}
+    for turn in turns:
+        attempt = turn.get("cli_retry_attempt")
+        if type(attempt) is int and 1 <= attempt <= 999_999_999:
+            attempts[attempt] += 1
+        stamp = safe_timestamp(turn.get("recorded_at"))
+        if stamp and turn.get("request_sent") is True:
+            hour = int(datetime.fromisoformat(stamp).timestamp() // 3600)
+            index = hour - last_hour + 23
+            if 0 <= index < 24:
+                hourly[index] += 1
+        code = turn.get("error_code")
+        if code in RISK_CODES:
+            row = signals.setdefault(code, {
+                "code": code, "count": 0, "first_at": None, "last_at": None,
+            })
+            row["count"] += 1
+            if stamp:
+                row["first_at"] = min(row["first_at"] or stamp, stamp)
+                row["last_at"] = max(row["last_at"] or stamp, stamp)
+
+    return {
+        "window_hours": 24,
+        "requests_sent": sent,
+        "requests_short_circuited": short_circuited,
+        "hourly_requests": hourly,
+        "peak_hourly_requests": max(hourly),
+        "cli_retry_turns": sum(n for level, n in attempts.items() if level > 1),
+        "cli_retry_attempts": {str(level): attempts[level] for level in sorted(attempts)},
+        "max_cli_retry_attempt": max(attempts, default=None),
+        "fast_abort_turns": fast_aborts,
+        "risk_signals": [signals[code] for code in RISK_CODES if code in signals],
+    }
 
 
 @dataclass
@@ -314,12 +360,14 @@ class TurnMeter:
         self.rebuild_reasons: list[str] = []
         self.primary_reason: str | None = None
         self.history_relation: str = "unknown"
-        self.prompt_bytes: int = 0
-        self.replay_bytes: int = 0
+        self.prompt_bytes: int | None = None
+        self.replay_bytes: int | None = None
+        self.current_bytes: int | None = None
+        self.transient_wire_bytes: int | None = None
         self.system_bytes: int = max(0, int(system_bytes))
         self.transient_bytes: int = max(0, int(transient_bytes))
         self.tool_schema_bytes: int = max(0, int(tool_schema_bytes))
-        self.omitted_messages: int = 0
+        self.omitted_messages: int | None = None
         self.estimate_method: str = estimate_method
         self.no_fallback = False
         self.builtin_used = False
@@ -349,8 +397,8 @@ class TurnMeter:
             self.context = context.summary()
         guard = getattr(client, "text_guard", None)
         retries = getattr(guard, "retries", None)
-        code = getattr(retries, "fast_fail_code", "")
-        self.fast_abort_reason = code if code in {"QUOTA", "RATE_LIMIT", "AUTH"} else None
+        code = getattr(retries, "fast_fail_code", "") or getattr(guard, "terminal_error_code", "")
+        self.fast_abort_reason = code if code in RISK_CODES else None
         if getattr(client, "prompt_sent", False):
             self.permission_denial_count = _valid_nonneg_int(getattr(client, "permission_denial_count", None))
             self.filtered_notice_count = _valid_nonneg_int(getattr(guard, "filtered_count", None))
@@ -400,9 +448,11 @@ class TurnMeter:
         reused: bool,
         reasons: list[str],
         history_relation: str,
-        prompt_bytes: int = 0,
-        replay_bytes: int = 0,
-        omitted_messages: int = 0,
+        prompt_bytes: int | None = None,
+        replay_bytes: int | None = None,
+        current_bytes: int | None = None,
+        transient_wire_bytes: int | None = None,
+        omitted_messages: int | None = None,
         native_session_id: str | None = None,
     ) -> None:
         self.reused = bool(reused)
@@ -413,9 +463,11 @@ class TurnMeter:
             if history_relation in _VALID_HISTORY_RELATIONS
             else "unknown"
         )
-        self.prompt_bytes = max(0, int(prompt_bytes))
-        self.replay_bytes = max(0, int(replay_bytes))
-        self.omitted_messages = max(0, int(omitted_messages))
+        self.prompt_bytes = _valid_nonneg_int(prompt_bytes)
+        self.replay_bytes = _valid_nonneg_int(replay_bytes)
+        self.current_bytes = _valid_nonneg_int(current_bytes)
+        self.transient_wire_bytes = _valid_nonneg_int(transient_wire_bytes)
+        self.omitted_messages = _valid_nonneg_int(omitted_messages)
         if native_session_id:
             self.native_session_tag = self._tracker.opaque_tag(native_session_id)
 
@@ -522,6 +574,8 @@ class TurnMeter:
             "history_relation": self.history_relation,
             "prompt_bytes": self.prompt_bytes,
             "replay_bytes": self.replay_bytes,
+            "current_bytes": self.current_bytes,
+            "transient_wire_bytes": self.transient_wire_bytes,
             "system_bytes": self.system_bytes,
             "transient_bytes": self.transient_bytes,
             "tool_schema_bytes": self.tool_schema_bytes,
@@ -572,10 +626,12 @@ class TelemetryTracker:
         self,
         *,
         cost_log_enabled: bool = False,
+        emit_line: Callable[[str], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         secret: bytes | None = None,
     ):
         self.cost_log_enabled = bool(cost_log_enabled)
+        self.emit_line = emit_line
         self.clock = clock
         self._secret = secret if secret is not None else secrets.token_bytes(32)
         self.history: deque[dict] = deque(maxlen=MAX_HISTORY_TURNS)
@@ -667,7 +723,8 @@ class TelemetryTracker:
             line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
             self.emitted_lines.append(line)
             self._emitted_times.append(self.clock())
-            _emit_json_line(line)
+            if self.emit_line is not None:
+                self.emit_line(line)
 
     def _safe_turns(self, limit: int, *, max_limit: int, now: float | None = None) -> list[dict]:
         """最新记录在前；严格白名单裁剪并按时间窗口过滤，绝不暴露原始历史。"""
@@ -694,7 +751,7 @@ class TelemetryTracker:
             }
             if record.get("historical"):
                 row["historical"] = True
-            for key in ("elapsed_ms", "input_other", "input_cached", "output", "prompt_bytes", "replay_bytes", "omitted_messages"):
+            for key in ("elapsed_ms", "input_other", "input_cached", "output", "prompt_bytes", "replay_bytes", "current_bytes", "transient_wire_bytes", "omitted_messages"):
                 row[key] = _valid_nonneg_int(record.get(key))
             candidate = record.get("content_429_candidate")
             row["content_429_candidate"] = None
@@ -721,13 +778,14 @@ class TelemetryTracker:
     def monitor_summary(self, *, now: float | None = None) -> dict:
         """Use /agy cost denominators, preserving unknown token buckets as null."""
         stats = self.summarize(now=now)
-        keys = ("total_turns", "request_sent_turns", "reuse_rate", "cache_token_ratio",
+        keys = ("traffic", "total_turns", "request_sent_turns", "reuse_rate", "cache_token_ratio",
                 "unavailable_usage_turns", "reported_usage_turns", "missing_cache_field_turns",
                 "total_input_other", "total_input_cached", "total_output")
         result = {key: stats[key] for key in keys}
         result["success_turns"] = sum(t["status"] == "ok" for t in self.history)
         result["failed_turns"] = stats["total_turns"] - result["success_turns"]
         result["rebuild_reasons"] = [[r, n] for r, n in stats["rebuild_reasons"] if r in REBUILD_REASON_PRIORITY]
+        result["rebuild_summary"] = stats["rebuild_summary"]
         if not stats["reported_usage_turns"]:
             result["total_input_other"] = result["total_output"] = None
         if stats["reported_usage_turns"] == stats["missing_cache_field_turns"]:
@@ -803,6 +861,17 @@ class TelemetryTracker:
             and "no_identity" not in t["rebuild_reasons"]
         ]
 
+        # Count one primary cause per sent rebuild, including restored records.
+        # The older rebuild_reasons metric counts every matching reason.
+        causes = Counter(
+            pick_primary_reason([r for r in t["rebuild_reasons"] if r in REBUILD_REASON_PRIORITY]) or "unknown"
+            for t in candidates if not t["reused"]
+        )
+        rebuild_summary = None
+        if causes:
+            top = max(causes, key=lambda r: (causes[r], -_PRIORITY_RANK[r]))
+            rebuild_summary = {"total": causes.total(), "reason": top, "count": causes[top]}
+
         reported = [t for t in sent_turns if t["usage_status"] == "reported"]
         unavailable = [t for t in sent_turns if t["usage_status"] == "unavailable"]
         cache_checked = [
@@ -854,10 +923,12 @@ class TelemetryTracker:
             elif turn["request_sent"]:
                 group["unknown"] += 1
 
+        fast_aborts = sum(bool(t.get("fast_abort_reason")) for t in turns)
         return {
+            "traffic": _traffic(turns, len(sent_turns), short_circuited, fast_aborts),
             "groups": list(groups.values()),
             "compaction_turns": sum(bool(t.get("upstream_compaction_detected")) for t in turns),
-            "fast_abort_turns": sum(bool(t.get("fast_abort_reason")) for t in turns),
+            "fast_abort_turns": fast_aborts,
             "total_turns": total,
             "request_sent_turns": len(sent_turns),
             "short_circuited_turns": short_circuited,
@@ -901,6 +972,7 @@ class TelemetryTracker:
             "failed_cache_samples": len(failed_cache),
             "failed_output": failed_output,
             "rebuild_reasons": ranked_reasons,
+            "rebuild_summary": rebuild_summary,
             "evictions": dict(self.evictions),
         }
 
@@ -920,11 +992,15 @@ _REASON_LABELS = {
     "idle_expired": "空闲超时回收",
     "pool_evicted": "会话池淘汰",
     "manual_rebuild": "手动重建",
+    "auth_changed": "登录状态变更",
     "runtime_restart": "实例重启",
     "cold_start": "冷启动",
     "system_changed": "系统提示变更",
     "model_changed": "底层模型变更",
     "effort_changed": "思考档位变更",
+    "native_agent_setting_changed": "完整 Agent 开关变更",
+    "native_agent_mode_changed": "完整 Agent 模式切换",
+    "native_agent_sender_changed": "完整 Agent 管理员变更",
     "tool_hash_changed": "工具列表变更",
     "tool_ledger_limit": "工具账本上限",
     "history_rewrite": "历史消息重写",

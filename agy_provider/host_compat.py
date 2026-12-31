@@ -14,6 +14,7 @@ from functools import wraps
 from typing import Any
 
 from .errors import AgyError
+from .host_registry import OWNER
 
 
 @dataclass
@@ -48,6 +49,37 @@ class _MixedRun:
 
 _patches: dict[type, _Patch] = {}
 _replay_scope: ContextVar[Any] = ContextVar("agy_replay_scope", default=None)
+
+
+def current_admin_sender(provider, signal, session_id) -> str | None:
+    """Verify the sender against the active native runner, never provider kwargs."""
+    scope = _replay_scope.get()
+    if (not scope or scope.get("blocked") is not None or scope.get("active") is not True
+            or not isinstance(signal, asyncio.Event) or signal.is_set()):
+        return None
+    runner = scope["runner"]
+    if (
+        getattr(runner, "provider", None) is not provider
+        or getattr(runner, "_abort_signal", None) is not signal
+        or getattr(getattr(runner, "req", None), "session_id", None) != session_id
+    ):
+        return None
+    context = getattr(getattr(runner, "run_context", None), "context", None)
+    event = getattr(context, "event", None)
+    permissions = getattr(context, "permissions", None)
+    if (
+        getattr(event, "unified_msg_origin", None) != session_id
+        or getattr(event, "event_kind", None) != "message"
+        or getattr(event, "get_extra", lambda key: None)("_api_key_allow_admin_role") is False
+        or (permissions is not None and getattr(permissions, "is_admin", None) is not True)
+    ):
+        return None
+    is_admin = getattr(event, "is_admin", None)
+    sender_id = getattr(event, "get_sender_id", None)
+    if not callable(is_admin) or not callable(sender_id) or is_admin() is not True:
+        return None
+    sender = sender_id()
+    return sender if isinstance(sender, str) and sender.strip() else None
 
 
 def max_steps_notice(provider, signal) -> str | None:
@@ -154,12 +186,14 @@ def _install_replay_guard(runner_cls, state):
                 while True:
                     # Set/reset around each advance, never across a yield:
                     # hosts may advance a generator from different tasks.
+                    scope["active"] = True
                     token = _replay_scope.set(scope)
                     try:
                         response = await anext(source)
                     except StopAsyncIteration:
                         return
                     finally:
+                        scope["active"] = False
                         _replay_scope.reset(token)
                     if scope["blocked"] is not None:
                         self.provider = scope["provider"]
@@ -258,12 +292,10 @@ async def _close_matching_turns(providers, signal, logger):
 
 
 def install_host_compat(runner_cls=None, *, owner=None, logger):
-    """Install once, retaining whatever third-party chain is currently present.
+    """安装可撤销的宿主兼容层，保留当前第三方包装链。
 
-    The plugin entry point supplies the logger from astrbot.api.
-    Lazy imports let tests exercise the exact seam without an AstrBot install.
-    OWNER must come from the provider source: historical owner strings must not
-    broaden this scope. Production callers use the actual constant by default.
+    入口提供 astrbot.api 的日志对象；宿主 runner 按需导入，便于离线注入契约替身。
+    默认所有者统一取共享注册表中的当前标识，避免历史标识扩大兼容层作用域。
     """
     if logger is None:
         raise TypeError("logger must be supplied by the caller")
@@ -274,8 +306,6 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
 
         runner_cls = ToolLoopAgentRunner
     if owner is None:
-        from .provider import OWNER
-
         owner = OWNER
     current = _patches.get(runner_cls)
     if current is not None and current.enabled:

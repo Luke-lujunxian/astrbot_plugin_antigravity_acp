@@ -33,7 +33,8 @@ class AgyError(RuntimeError):
         self.no_fallback = bool(no_fallback)
         self.permission_detail = permission_detail
         self.rpc_stage = stage if stage in {
-            "initialize", "session/new", "session/set_config_option", "session/prompt", "rpc"
+            "initialize", "session/new", "session/resume", "session/close",
+            "session/set_config_option", "session/prompt", "rpc"
         } else "idle"
         super().__init__(f"AGY [{code}] {message}")
 
@@ -53,6 +54,18 @@ AUTH_HINT = (
     "再重新检测。首次登录或确认授权失效时，请用运行 AstrBot 的同一系统用户完成官方登录。"
 )
 
+ACCOUNT_NOTICES = tuple(
+    f"{subject} {state}"
+    for subject in ("your account has been", "this account has been", "account has been", "account")
+    for state in ("suspended", "disabled", "deactivated", "restricted")
+)
+VIOLATION_NOTICES = (
+    "violation of the terms of service", "violation of our terms of service",
+    "terms of service violation", "content policy violation", "abusive usage",
+)
+POLICY_NOTICES = ACCOUNT_NOTICES + VIOLATION_NOTICES
+_POLICY_PATTERN = r"\b(?:" + "|".join(POLICY_NOTICES) + r")\b"
+
 
 _MESSAGES = {
     "STARTUP_EXIT": (
@@ -68,9 +81,11 @@ _MESSAGES = {
     "NETWORK": "AGY 网络连接失败，请检查当前运行环境的网络、DNS 和代理。",
     "TLS": "AGY TLS 连接异常，请检查代理连通性、证书链与系统时间。",
     "AUTH": AUTH_HINT + "若普通 CLI 可用但隔离会话检查仍失败，请检查认证桥与官方认证后端，并保留配置隔离。",
+    "POLICY": "AGY 提示账号受限或使用违规，已停止自动重试。请在官方客户端核对账号状态与服务条款。",
     "QUOTA": "AGY 账号额度不足，请检查官方 CLI 的额度状态。",
     "RATE_LIMIT": "AGY 请求受限，请稍后再试。",
     "TIMEOUT": "AGY 上游请求超时，请检查当前网络与 CLI 状态。",
+    "REGION": "AGY 上游服务不支持当前地区，请检查 AstrBot 的网络出口地区或代理节点地区。",
     "UNSUPPORTED": "此 AGY 版本不支持所需 ACP 方法，请升级 CLI。",
     "UPSTREAM": "AGY 返回错误；请在本机 CLI 检查登录、网络与模型可用性。",
 }
@@ -84,6 +99,7 @@ def classified_error(
     retry_after: int | None = None,
     origin_turn_id: str | None = None,
     no_retry: bool = False,
+    verification: bool = False,
 ) -> AgyError:
     """Rebuild an error from an allowlisted code, without upstream text."""
     if code not in _MESSAGES:
@@ -94,6 +110,8 @@ def classified_error(
         in {
             "initialize",
             "session/new",
+            "session/resume",
+            "session/close",
             "session/set_config_option",
             "session/prompt",
             "rpc",
@@ -101,13 +119,17 @@ def classified_error(
         else ""
     )
     suffix = f" CLI 退出码：{exit_code}。" if type(exit_code) is int else ""
+    verification = code == "AUTH" and verification
+    message = ("AGY 要求账号验证，已停止自动重试。请在官方客户端核对并完成验证。"
+               if verification else _MESSAGES[code])
     return AgyError(
         code,
-        prefix + _MESSAGES[code] + suffix,
+        prefix + message + suffix,
         exit_code=exit_code,
         retry_after=retry_after,
         origin_turn_id=origin_turn_id,
-        no_retry=no_retry,
+        no_retry=no_retry or verification or code in {"POLICY", "REGION"},
+        no_fallback=verification or code == "POLICY",
         stage=stage,
     )
 
@@ -139,6 +161,8 @@ def remote_error(
     # stops automatic retries until an environment change or manual refresh.
     retry_after = extract_retry_after(error)
     text = str(error).lower()
+    if re.search(r"\bverification required\b", text):
+        return classified_error("AUTH", verification=True)
     # Relax bare EOF matching only inside bounded retry-notice diagnostics (and
     # explicit ": EOF" Go net/http error tails) so unrelated phrases like
     # "nonunexpected eof" in generic RPC/stderr text stay UPSTREAM.
@@ -148,6 +172,7 @@ def remote_error(
         else r"\bunexpected[\s_-]+eof\b|:\s*eof\b"
     )
     patterns = (
+        ("POLICY", _POLICY_PATTERN),
         (
             "CLI_WRAPPER",
             r"refusing auth bridge outside agy plugin session directory|"
@@ -222,6 +247,8 @@ def remote_error(
          r"(?:exceeded|exhausted|reached|depleted)"),
         ("RATE_LIMIT", r"rate.limit|too.many|\b429\b|resource_exhausted|capacity|\b503\b"),
         ("TIMEOUT", r"timeout|timed.out|deadline"),
+        # The API's location restriction also contains "not supported".
+        ("REGION", r"\b(?:user location is not supported|location is not supported for the api use)\b"),
         ("UNSUPPORTED", r"-32601|method.not.found|not.supported"),
     )
     for code, pattern in patterns:

@@ -23,11 +23,15 @@ export const rebuildReasonLabels = {
   idle_expired: "空闲超时回收",
   pool_evicted: "会话池淘汰",
   manual_rebuild: "手动重建",
+  auth_changed: "登录状态变更",
   runtime_restart: "实例重启",
   cold_start: "冷启动",
   system_changed: "系统提示变更",
   model_changed: "底层模型变更",
   effort_changed: "思考档位变更",
+  native_agent_setting_changed: "完整 Agent 开关变更",
+  native_agent_mode_changed: "完整 Agent 模式切换",
+  native_agent_sender_changed: "完整 Agent 管理员变更",
   tool_hash_changed: "工具列表变更",
   tool_ledger_limit: "工具账本上限",
   history_rewrite: "历史消息重写",
@@ -60,6 +64,7 @@ export const supervisionLabels = {windows_job: "Windows Job Object", windows_tas
 export const minimalToolsLabels = {inactive: "未启用精简", flag_available_unverified: "支持参数（待验收）", unsupported: "CLI 不支持"};
 export const faultLabels = {
   RATE_LIMIT: "请求受限", QUOTA: "额度不足", AUTH: "认证失败", AUTH_BRIDGE: "认证桥接失败",
+  REGION: "出口地区不受支持", POLICY: "账号受限或使用违规",
   TIMEOUT: "请求超时", NETWORK: "网络异常", PROXY: "代理异常", PROXY_AUTH: "代理认证失败",
   TLS: "证书/TLS 异常", TRANSPORT: "传输中断", BACKPRESSURE: "并发过载", BUSY: "实例忙碌",
   CANCELLED: "已取消", EMPTY: "空响应", UPSTREAM: "上游异常", PROTOCOL: "协议异常",
@@ -74,6 +79,8 @@ export const permissionDetails = {
 
 // 官方 CLI 额度固定脱敏错误文案（严格按契约 error.code 映射）
 export const quotaErrorMessages = {
+  POLICY: "请停止重试，在官方客户端核对账号状态与服务条款。",
+  REGION: "当前地区不受支持，请核对官方服务可用范围。",
   AUTH: "额度查询的认证检查未通过。若此前已登录，请先检查网络或代理能否连接 Google 认证域名。需要登录时请前往「环境与认证」。",
   NETWORK: "额度查询遇到网络异常，请检查网络、DNS 和代理后重试。",
   TLS: "额度查询遇到 TLS 连接异常，请检查代理连通性、证书链和系统时间。",
@@ -114,12 +121,6 @@ export const toolPolicyChoiceLabels = {
   allow: "允许",
 };
 
-export const toolRiskLabels = {
-  high: {text: "高风险", state: "error"},
-  network: {text: "联网风险", state: "warn"},
-  host: {text: "宿主管控", state: "primary"},
-};
-
 export const toolCapabilityLabels = {
   supported: {text: "支持", state: "ready"},
   experimental: {text: "实验性", state: "warn"},
@@ -127,9 +128,9 @@ export const toolCapabilityLabels = {
   unsupported: {text: "暂不支持", state: ""},
 };
 
-export const toolSourceSections = {
-  mcp: {title: "AstrBot MCP 工具", desc: ""},
-  builtin: {title: "AGY CLI 内置工具", desc: ""},
+export const toolSourceTitles = {
+  mcp: "AstrBot MCP 工具",
+  builtin: "AGY CLI 内置工具",
 };
 
 // 契约注册的聊天管理员指令清单
@@ -279,10 +280,17 @@ export function panelRouting(config, monitor) {
 }
 
 // 诊断字段只接受公开枚举或受限格式。
+const riskCodes = ["AUTH", "QUOTA", "RATE_LIMIT", "REGION", "POLICY"];
+export function riskSignals(traffic) {
+  const rows = traffic?.risk_signals;
+  return Array.isArray(rows) && rows.length <= riskCodes.length
+    && rows.every(row => riskCodes.includes(row?.code)) ? rows : null;
+}
+
 const diagErrorCodes = new Set(`
   AUTH AUTH_BRIDGE BACKPRESSURE BUSY CANCELLED CLOSED CONFIG EMPTY IMAGE_CAPABILITY
   INPUT INPUT_LIMIT LAUNCH LOGIN_EXPIRED LOGIN_URL MODEL NOT_INSTALLED NO_MODELS
-  OUTPUT_LIMIT PERMISSION PROTOCOL RATE_LIMIT QUOTA STARTUP_EXIT STOP TIMEOUT
+  OUTPUT_LIMIT PERMISSION PROTOCOL RATE_LIMIT QUOTA REGION POLICY STARTUP_EXIT STOP TIMEOUT
   TOOLS_DISABLED TOOL_ARGUMENTS TOOL_BUDGET TOOL_CANCELLED TOOL_CHOICE
   TOOL_CONCURRENCY TOOL_CONTEXT TOOL_DUPLICATE TOOL_HISTORY TOOL_ID TOOL_PERMISSION
   TOOL_PROTOCOL TOOL_RESULT TOOL_RESULT_LIMIT TOOL_SCHEMA TOOL_SESSION TOOL_STALE

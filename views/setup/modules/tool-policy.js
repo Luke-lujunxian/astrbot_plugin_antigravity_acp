@@ -1,9 +1,20 @@
 import {getLanguage, t} from "./i18n.js";
 import {formatPanelError, isAuthDeniedError, parseBridgeError} from "./api.js";
-import {activeLogin, toolCapabilityLabels, toolPolicyChoiceLabels, toolRiskLabels, toolSourceSections} from "./formatters.js";
+import {activeLogin, toolCapabilityLabels, toolPolicyChoiceLabels, toolSourceTitles} from "./formatters.js";
+import {mountToolPreview} from "./tool-preview.js";
 
-export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recover, toast}) {
+const toolNames = {
+  astrbot_mcp: "宿主提供的工具", read_file: "读取隔离工作区顶层文本文件", search_web: "联网搜索",
+  edit_file: "编辑文件", write_file: "写入文件", run_command: "执行终端命令",
+  read_url: "读取网页", execute_url: "执行网页操作", browser: "操作浏览器",
+};
+
+export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
+  const {$, badge, el} = dom;
+  const renderPreview = mountToolPreview({Option, dom, store, isToolReloadRequired});
   let toolPolicyServer = null, toolPolicyDraft = {}, toolPolicyDirty = false, toolPolicySaving = false;
+  let nativeDraft = null;
+  const nativeSwitch = $("native-agent-switch");
   let toolPolicyFeedback = {message: "", kind: ""}, toolPolicyRenderSig = "";
 
   function isToolEditable(tool) {
@@ -39,7 +50,8 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
 
   function recomputeToolPolicyDirty() {
     const tools = Array.isArray(toolPolicyServer?.tools) ? toolPolicyServer.tools : [];
-    toolPolicyDirty = tools.some(t => isToolEditable(t) && toolPolicyDraft[t.id] !== t.policy);
+    if (nativeDraft === toolPolicyServer?.saved_experimental_native_agent) nativeDraft = null;
+    toolPolicyDirty = nativeDraft !== null || tools.some(t => isToolEditable(t) && toolPolicyDraft[t.id] !== t.policy);
   }
 
   function syncToolPolicyFromServer(policyData) {
@@ -55,8 +67,11 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
       }
       return;
     }
+    if (toolPolicyFeedback.kind === "ok" && toolPolicyServer?.reload_required && !policyData.reload_required) {
+      toolPolicyFeedback = {message: "", kind: ""};
+    }
     toolPolicyServer = policyData;
-    if (!toolPolicyDirty && !toolPolicySaving) {
+    if (!toolPolicyDirty || nativeDraft !== null) {
       const nextDraft = {};
       for (const tool of policyData.tools) {
         if (isToolEditable(tool)) nextDraft[tool.id] = tool.policy;
@@ -68,6 +83,7 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
   }
 
   function renderToolPolicy() {
+    renderPreview();
     const masterAlert = $("tool-policy-master-alert");
     const reloadAlert = $("tool-policy-reload-alert");
     const listEl = $("tool-policy-list");
@@ -79,6 +95,27 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
 
     const busy = store.actionPending || store.resyncing || Boolean(store.setup?.busy) || activeLogin(store.setup?.login);
     const policy = toolPolicyServer;
+
+    const loaded = policy?.experimental_native_agent;
+    const saved = policy?.saved_experimental_native_agent;
+    const known = typeof loaded === "boolean" && typeof saved === "boolean";
+    const editingNative = nativeDraft !== null;
+    const ordinaryLocked = loaded === true || editingNative;
+    const ordinaryDirty = !editingNative && toolPolicyDirty;
+    const enabled = known && (nativeDraft ?? saved);
+    nativeSwitch.disabled = !known || ordinaryDirty || busy || Boolean(toolPolicySaving) || !store.setup?.csrf;
+    nativeSwitch.setAttribute("aria-checked", String(enabled));
+    $("native-agent-state").textContent = !known ? t("状态未知") : enabled ? t("开启") : t("关闭");
+    const status = $("native-agent-status");
+    let message = "";
+    if (!known) message = t("状态未知");
+    else if (ordinaryDirty) message = t("请先保存或重置普通策略");
+    else if (saved !== loaded) message = t("已保存，重载插件后生效");
+    else if (loaded && policy.enable_tools === false) message = t("实验模式已开启，但工具总闸关闭");
+    else if (loaded) message = t("实验会话使用完整权限");
+    status.className = loaded || !known || loaded !== saved ? "alert alert-warn" : "hint-text";
+    status.textContent = message;
+    status.hidden = !message;
 
     // 保存反馈区
     if (toolPolicyFeedback.message) {
@@ -114,14 +151,14 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
     );
 
     if (masterKnown && !masterEnabled) {
-      masterAlert.textContent = t("全局工具总闸当前已关闭，以下工具策略均不生效。如需启用，请在 AstrBot 插件配置中开启工具总闸并重载插件。");
+      masterAlert.textContent = t("工具总闸已关闭");
       masterAlert.hidden = false;
     } else {
       masterAlert.hidden = true;
     }
 
-    if (policy.reload_required) {
-      reloadAlert.textContent = t("已保存新的内置工具策略，请重载插件使其生效。");
+    if (policy.reload_required && (!known || saved === loaded || policy.tools.some(row => row.reload_required))) {
+      reloadAlert.textContent = t("已保存，重载插件后生效");
       reloadAlert.hidden = false;
     } else {
       reloadAlert.hidden = true;
@@ -129,12 +166,13 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
 
     const tools = Array.isArray(policy.tools) ? policy.tools : [];
     const hasEditable = tools.some(isToolEditable);
-    actionsEl.hidden = !hasEditable;
-    resetBtn.disabled = !toolPolicyDirty || toolPolicySaving;
-    saveBtn.disabled = !toolPolicyDirty || toolPolicySaving || busy || !store.setup?.csrf;
-    saveBtn.textContent = toolPolicySaving ? t("保存中…") : t("保存策略");
+    actionsEl.hidden = !hasEditable && !editingNative;
+    resetBtn.disabled = !toolPolicyDirty || Boolean(toolPolicySaving);
+    saveBtn.disabled = !toolPolicyDirty || Boolean(toolPolicySaving) || busy || !store.setup?.csrf
+      || (editingNative ? !known : ordinaryLocked);
+    saveBtn.textContent = toolPolicySaving ? t("保存中…") : editingNative ? t("保存实验开关") : t("保存策略");
 
-    const sig = JSON.stringify([getLanguage(), policy, toolPolicyDraft, toolPolicySaving, busy]);
+    const sig = JSON.stringify([getLanguage(), policy, toolPolicyDraft, toolPolicySaving, busy, ordinaryLocked]);
     if (toolPolicyRenderSig === sig) return;
     toolPolicyRenderSig = sig;
 
@@ -156,11 +194,10 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
     for (const src of orderedSources) {
       const items = grouped.get(src);
       if (!items?.length) continue;
-      const secInfo = toolSourceSections[src] || {title: t("其他工具（{0}）", [src]), desc: ""};
+      const title = Object.hasOwn(toolSourceTitles, src) ? t(toolSourceTitles[src]) : t("其他工具（{0}）", [src]);
       const groupEl = el("div", "tool-group");
       const gHead = el("div", "tool-group-head");
-      gHead.append(el("h3", "", t(secInfo.title)));
-      if (secInfo.desc) gHead.append(el("p", "small", secInfo.desc));
+      gHead.append(el("h3", "", title));
       groupEl.append(gHead);
 
       const primaryRows = [];
@@ -178,33 +215,25 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
         if (!editable && !rowReloadRequired) row.dataset.readonly = "true";
 
         const titleRow = el("div", "tool-row-title");
-        titleRow.append(el("strong", "", tool.purpose || tool.id || t("未命名工具")));
+        const knownName = Object.hasOwn(toolNames, tool.id) && toolNames[tool.id];
+        const name = knownName && (!tool.purpose || tool.purpose === knownName)
+          ? t(knownName) : tool.purpose || tool.id || t("未命名工具");
+        titleRow.append(el("strong", "", name));
         if (tool.id) titleRow.append(el("code", "", tool.id));
 
-        // 仅对可配置工具展示风险徽标；宿主管控与固定拒绝项保持精简
-        if (!isLockedDeny && tool.risk && tool.risk !== "host") {
-          const riskInfo = toolRiskLabels[tool.risk];
-          if (riskInfo) {
-            const riskBadge = el("span", "badge", t(riskInfo.text));
-            if (riskInfo.state) riskBadge.dataset.state = riskInfo.state;
-            titleRow.append(riskBadge);
-          } else {
-            titleRow.append(el("span", "badge", String(tool.risk)));
-          }
-        }
-
-        // 能力状态徽标（experimental / unverified / unsupported）
-        if (tool.capability && tool.capability !== "supported") {
+        // 待重载时优先显示切换方向。其余限制由能力标签表达。
+        if (tool.capability && tool.capability !== "supported"
+          && !(tool.capability === "experimental" && rowReloadRequired && masterEnabled)) {
           const capInfo = toolCapabilityLabels[tool.capability] || {text: t("能力未知"), state: "warn"};
           const capBadge = el("span", "badge", t(capInfo.text));
           if (capInfo.state) capBadge.dataset.state = capInfo.state;
           titleRow.append(capBadge);
         }
 
-        // 生效状态徽标（固定拒绝项已有状态与右侧标签，不重复堆叠「未生效」）
+        // 全局开关不代表任何单个实例能调用工具。常态下开关本身已标明策略。
         let effText = "", effState = "";
         if (masterKnown && !masterEnabled) {
-          if (!isLockedDeny) {
+          if (tool.source === "mcp") {
             effText = t("未生效（总闸关闭）");
           }
         } else if (rowReloadRequired) {
@@ -212,11 +241,9 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
           const nextStateText = formatPendingTargetLabel(tool.policy, isSwitch);
           effText = t("{0} · 重载后{1}", [currentStateText, nextStateText]);
           effState = "warn";
-        } else if (tool.effective === true) {
-          effText = t("当前生效");
-          effState = "ready";
-        } else if (tool.effective === false && !isLockedDeny) {
-          effText = t("未生效");
+        } else if (masterEnabled && tool.source === "mcp" && tool.effective === true) {
+          effText = t("全局允许");
+          effState = "primary";
         }
         if (rowReloadRequired && (!masterKnown || masterEnabled)) {
           row.dataset.reloadPending = "true";
@@ -240,8 +267,8 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
           sw.type = "button";
           sw.setAttribute("role", "switch");
           sw.setAttribute("aria-checked", String(isOn));
-          sw.setAttribute("aria-label", t("{0}开关", [tool.purpose || tool.id]));
-          sw.disabled = toolPolicySaving || busy;
+          sw.setAttribute("aria-label", t("{0}开关", [name]));
+          sw.disabled = ordinaryLocked || toolPolicySaving || busy;
           const thumb = el("span", "tool-switch-thumb");
           thumb.setAttribute("aria-hidden", "true");
           sw.append(thumb);
@@ -256,7 +283,7 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
         } else if (editable) {
           const seg = el("div", "seg-group");
           seg.setAttribute("role", "group");
-          seg.setAttribute("aria-label", t("{0} 策略", [tool.purpose || tool.id]));
+          seg.setAttribute("aria-label", t("{0} 策略", [name]));
           tool.choices.forEach((choice) => {
             const btn = el("button", "seg-btn", t(toolPolicyChoiceLabels[choice]) || choice);
             btn.type = "button";
@@ -264,7 +291,7 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
             btn.classList.toggle("is-active", active);
             if (active && choice === "allow_once" && tool.risk === "high") btn.classList.add("is-danger");
             btn.setAttribute("aria-pressed", String(active));
-            btn.disabled = toolPolicySaving || busy;
+            btn.disabled = ordinaryLocked || toolPolicySaving || busy;
             btn.addEventListener("click", () => {
               toolPolicyDraft[tool.id] = choice;
               recomputeToolPolicyDirty();
@@ -284,22 +311,6 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
         top.append(info, controlWrap);
         row.append(top);
 
-        // 精简提示：仅在存在事后拦截或可执行高风险范围时保留一行诚实说明
-        const isPostObservation = tool.pre_execution_approval === false || tool.enforcement === "post_observation";
-        const limitationText = typeof tool.limitation === "string" ? tool.limitation.trim() : "";
-        if (isPostObservation && tool.risk === "network") {
-          const noteText = currentVal === "allow"
-            ? t("事后拦截：自动触发并计入工具调用次数，超限尽量中止，已发出请求无法撤回。")
-            : t("事后拦截：发现时请求可能已经发出，不能保证百分之百拦住；开启后计入工具调用次数。");
-          row.append(el("div", "tool-risk-note", noteText));
-        } else if (limitationText) {
-          row.append(el("div", "tool-risk-note", limitationText));
-        } else if (isPostObservation) {
-          row.append(el("div", "tool-risk-note", t("事后拦截：发现时操作可能已执行，无法在执行前拦住。")));
-        } else if (tool.risk === "high" && (editable || currentVal === "allow_once")) {
-          row.append(el("div", "tool-risk-note", t("仅限隔离工作区顶层 .txt，支持按行读取与无 MCP 独立启用，与 MCP 共用调用次数上限。")));
-        }
-
         if (isLockedDeny && tool.capability === "unsupported") {
           lockedUnsupportedRows.push(row);
         } else {
@@ -311,7 +322,7 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
         const ul = el("div", "tool-list");
         primaryRows.forEach((row) => ul.append(row));
         const drawer = el("details", "drawer tool-locked-drawer");
-        drawer.append(el("summary", "", t("固定拒绝的内置工具（{0} 项）", [lockedUnsupportedRows.length])));
+        drawer.append(el("summary", "", t("普通会话禁用的内置工具（{0} 项）", [lockedUnsupportedRows.length])));
         const drawerBody = el("div", "drawer-body");
         const lockedUl = el("div", "tool-list");
         lockedUnsupportedRows.forEach((row) => lockedUl.append(row));
@@ -333,17 +344,19 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
     if (!store.isLive() || store.resyncing || store.actionPending || !store.setup?.csrf || !toolPolicyServer || toolPolicySaving || !toolPolicyDirty) return;
     const tools = Array.isArray(toolPolicyServer.tools) ? toolPolicyServer.tools : [];
     const payload = {csrf: store.setup.csrf};
-    let count = 0;
+    if (nativeDraft !== null) {
+      if (typeof toolPolicyServer.saved_experimental_native_agent !== "boolean") return;
+      payload.experimental_native_agent = nativeDraft;
+    } else if (toolPolicyServer.experimental_native_agent) return;
     for (const tool of tools) {
-      if (isToolEditable(tool)) {
+      if (nativeDraft === null && isToolEditable(tool)) {
         const nextVal = toolPolicyDraft[tool.id] ?? tool.policy;
         if (nextVal !== tool.policy) {
           payload[tool.id] = nextVal;
-          count++;
         }
       }
     }
-    if (!count) return;
+    if (Object.keys(payload).length === 1) return;
 
     const write = store.ticket();
     store.advanceWrite();
@@ -365,6 +378,7 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
         if (isToolEditable(tool)) nextDraft[tool.id] = tool.policy;
       }
       toolPolicyDraft = nextDraft;
+      nativeDraft = null;
       toolPolicyDirty = false;
       toolPolicyFeedback = {
         message: saved.reload_required ? t("工具策略已保存，请重载插件使其生效。") : t("工具策略已保存。"),
@@ -412,11 +426,19 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
       if (isToolEditable(tool)) nextDraft[tool.id] = tool.policy;
     }
     toolPolicyDraft = nextDraft;
+    nativeDraft = null;
     toolPolicyDirty = false;
     toolPolicyFeedback = {message: "", kind: ""};
     renderToolPolicy();
   }
 
+  nativeSwitch.onclick = () => {
+    if (nativeSwitch.disabled) return;
+    nativeDraft = !(nativeDraft ?? toolPolicyServer.saved_experimental_native_agent);
+    toolPolicyFeedback = {message: "", kind: ""};
+    recomputeToolPolicyDirty();
+    renderToolPolicy();
+  };
   $("tool-policy-save").onclick = saveToolPolicy;
   $("tool-policy-reset").onclick = resetToolPolicyDraft;
   function invalidatePolicy({clear = false} = {}) {
@@ -424,6 +446,7 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
     if (clear) {
       toolPolicyServer = null;
       toolPolicyDraft = {};
+      nativeDraft = null;
       toolPolicyDirty = false;
       toolPolicyFeedback = {message: "", kind: ""};
       toolPolicyRenderSig = "";

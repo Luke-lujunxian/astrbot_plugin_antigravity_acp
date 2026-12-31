@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import hmac
-import json
 import importlib
 import json
 from importlib import metadata as importlib_metadata
@@ -11,8 +10,10 @@ import os
 import platform
 import re
 import secrets
+import tempfile
 from collections import Counter
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from astrbot.api import logger
@@ -23,9 +24,17 @@ from .config import VALID_THOUGHT_LEVELS
 from .quota import QuotaService
 from .turn_history import HISTORY_ID, valid_history_id
 from .errors import AUTH_HINT, PERMISSION_HINTS, AgyError
+from .host_registry import DEFAULT_CONFIG, PROVIDER_TYPE, active_instances, current_settings
 from .web_errors import WEB_HEADERS, session_web_error, web_error
 from .session_admin import rebuild_session
+from .session_resume import (
+    begin_epoch_rotation,
+    disable_resume_for_data_root,
+    finish_epoch_rotation,
+    rotate_epoch,
+)
 from .login import LoginFlow
+from .media import local_image_paths_supported
 from .models import split_model_effort
 from .paths import plugin_data_root
 from .probe import probe
@@ -46,9 +55,11 @@ from .routing import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_antigravity_acp"
+RISK_NOTICE_VERSION = 1
+RISK_TERMS_URL = "https://antigravity.google/terms"
 
 
-def _rebuild_body(raw):
+def _strict_json(raw):
     def unique(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
@@ -56,9 +67,22 @@ def _rebuild_body(raw):
         return obj
 
     try:
-        data = json.loads(raw, object_pairs_hook=unique)
+        return json.loads(raw, object_pairs_hook=unique)
     except (ValueError, RecursionError):
-        raise AgyError("CONFIG", "重建请求需要有效的 JSON 对象。") from None
+        raise AgyError("CONFIG", "请求需要有效且键名唯一的 JSON 对象。") from None
+
+
+def _risk_body(raw):
+    data = _strict_json(raw)
+    if (not isinstance(data, dict) or data.keys() != {"csrf", "version", "accepted"}
+            or not isinstance(data["csrf"], str) or type(data["version"]) is not int
+            or data["version"] != RISK_NOTICE_VERSION or data["accepted"] is not True):
+        raise AgyError("CONFIG", "请明确确认当前版本的账号风险说明。")
+    return data
+
+
+def _rebuild_body(raw):
+    data = _strict_json(raw)
     if (not isinstance(data, dict) or data.keys() != {"csrf", "instance", "session_handle", "confirm"}
             or data["confirm"] is not True or not isinstance(data["session_handle"], str)
             or not 0 < len(data["session_handle"]) <= 256):
@@ -74,6 +98,7 @@ HINTS = {
     "TRANSPORT": "CLI 的 ACP 输出管道已关闭。请检查进程状态、启动脚本与 ACP 兼容性；仅此错误不能确定是网络或认证问题。",
     "CLI_CHANGED": "CLI 文件已变更，旧的能力检测已失效。请等待更新完成后重新检测。",
     "AUTH": AUTH_HINT,
+    "POLICY": "请停止重试，在官方客户端核对账号状态与服务条款。",
     "AUTH_BRIDGE": "检查官方认证文件及父目录权限。Windows 文件桥需要符号链接权限；若使用系统钥匙串，可在插件配置关闭 auth_bridge 后重载并检测。",
     "CONFIG": "检查插件配置中的 CLI 路径、代理模式和代理地址；保存后重载插件。",
     "PERMISSION": "当前 AstrBot 用户无权执行 CLI 或访问所需目录，请检查安装用户和文件权限。",
@@ -146,6 +171,7 @@ def environment(settings=None):
         "plugin_version": PLUGIN_VERSION,
         "host_version": _host_version(),
         "system": platform.system(), "python": platform.python_version(),
+        "local_image_paths_supported": local_image_paths_supported(),
         "container": container, "proxy_mode_note": "登录与对话共用插件代理设置",
         "discovery_hint": (
             "当前使用显式 command：仅检查配置的可执行文件，不自动回退到默认搜索。"
@@ -166,11 +192,7 @@ def environment(settings=None):
 
 
 def _provider_defaults():
-    """读取适配器默认模板与类型标识；离线测试无宿主 provider 模块时回退到本地常量。"""
-    try:
-        from .provider import DEFAULT_CONFIG, PROVIDER_TYPE
-    except ImportError:
-        from .routing import DEFAULT_CONFIG, PROVIDER_TYPE
+    """返回共享注册表中的默认模板与类型标识。"""
     return DEFAULT_CONFIG, PROVIDER_TYPE
 
 
@@ -316,6 +338,8 @@ class Onboarding:
         self.context, self.settings = context, settings
         self.config = config
         self.root = plugin_data_root()
+        self.risk_path = self.root / "risk-ack.json"
+        self.risk_acknowledged = self._read_risk_ack()
         self.csrf = secrets.token_urlsafe(32)
         self.closed = False
         self.job = None
@@ -326,6 +350,7 @@ class Onboarding:
         self.result = None
         self.action_error = ""
         self.auth_epoch = 0
+        self._auth_rotation_task = None
         self.owner_key = secrets.token_bytes(32)
         self.login = LoginFlow(settings, self.root, self._check, self._auth_changed)
         self.quota = QuotaService(settings, logger=logger, is_login_busy=lambda: self.login.busy)
@@ -334,6 +359,42 @@ class Onboarding:
         self.override_hook = self.overrides.changed
         self.cached_models = []
         self.efforts_by_model = {}
+
+    def _read_risk_ack(self):
+        try:
+            if self.risk_path.is_symlink() or not self.risk_path.is_file():
+                return False
+            with self.risk_path.open("rb") as stream:
+                raw = stream.read(1025)
+            if len(raw) > 1024:
+                return False
+            data = _strict_json(raw)
+            return (isinstance(data, dict) and data.keys() == {"version", "accepted_at"}
+                    and type(data["version"]) is int and data["version"] == RISK_NOTICE_VERSION
+                    and isinstance(data["accepted_at"], str)
+                    and datetime.fromisoformat(data["accepted_at"]).utcoffset() == timedelta(0))
+        except (OSError, AgyError, ValueError, OverflowError):
+            return False
+
+    def _acknowledge_risk(self):
+        if self.risk_acknowledged:
+            return
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # NamedTemporaryFile creates a private (0600 on POSIX) same-directory file.
+        temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.root,
+                                           prefix=".risk-ack-", delete=False)
+        try:
+            with temp:
+                json.dump({"version": RISK_NOTICE_VERSION,
+                           "accepted_at": datetime.now(timezone.utc).isoformat()}, temp)
+            os.replace(temp.name, self.risk_path)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+        self.risk_acknowledged = True
+
+    def _require_risk_ack(self):
+        if not self.risk_acknowledged:
+            raise AgyError("CONFIG", "请先阅读并确认账号风险说明，再创建或启用 ACP 实例。")
 
     @property
     def busy(self):
@@ -361,12 +422,70 @@ class Onboarding:
         self.efforts_by_model.clear()
         self.report = {"status": "pending", "stage": "authentication"}
         self.quota.invalidate(cancel_task=True)
-        try:
-            from .provider import active_instances
-        except ImportError:
-            return
+
+        def disable_instances():
+            for inst in active_instances():
+                try:
+                    inst.runtime.disable_resume_for_process()
+                except Exception:
+                    logger.warning("AGY 实例停用恢复失败，将继续撤销登录状态。")
+
+        rotation_task = None
+        if (getattr(self.settings, "experimental_session_resume", False)
+                or os.path.lexists(self.root / "auth-epoch-v1.json")):
+            failure_message = "AGY 登录代次更新失败，当前数据目录将停用跨重启恢复。"
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                try:
+                    rotate_epoch(self.root)
+                except (TimeoutError, OSError, ValueError):
+                    logger.error(failure_message)
+                    disable_resume_for_data_root(self.root)
+                    disable_instances()
+            else:
+                previous = getattr(self, "_auth_rotation_task", None)
+
+                async def rotate():
+                    failed = True
+                    try:
+                        if previous is not None and not previous.done():
+                            await asyncio.gather(previous, return_exceptions=True)
+                        await asyncio.to_thread(rotate_epoch, self.root)
+                        failed = False
+                    except (TimeoutError, OSError, ValueError):
+                        logger.error(failure_message)
+                    finally:
+                        finish_epoch_rotation(self.root, token=rotation_task, failed=failed)
+                        if failed:
+                            disable_instances()
+
+                def rotation_done(task):
+                    if task.cancelled():
+                        # 任务首次运行前被取消时，协程的清理块尚未生效。
+                        finish_epoch_rotation(self.root, token=task, failed=True)
+                    elif task.exception() is not None:
+                        logger.error(failure_message)
+
+                rotation_task = asyncio.create_task(rotate())
+                begin_epoch_rotation(self.root, token=rotation_task)
+                rotation_task.add_done_callback(rotation_done)
+                self._auth_rotation_task = rotation_task
+
         for inst in active_instances():
-            inst.runtime.invalidate_model_cache()
+            try:
+                invalidate = getattr(inst.runtime, "invalidate_auth", None)
+                if invalidate is None:
+                    inst.runtime.invalidate_model_cache()
+                elif rotation_task is None:
+                    invalidate()
+                else:
+                    try:
+                        invalidate(wait_for=rotation_task)
+                    except TypeError:
+                        invalidate()
+            except Exception:
+                logger.warning("AGY 实例登录状态撤销失败，将继续处理其他实例。")
 
     def _known_models(self):
         models = self.report.get("models")
@@ -376,6 +495,7 @@ class Onboarding:
 
     def providers(self):
         _, PROVIDER_TYPE = _provider_defaults()
+        settings = current_settings()
 
         manager = self.context.provider_manager
         route = routing_snapshot(manager)
@@ -399,7 +519,7 @@ class Onboarding:
                     inspect_acp_provider(
                         manager,
                         config,
-                        self.settings,
+                        settings,
                         route=route,
                         source_ids=source_ids,
                     )
@@ -439,25 +559,45 @@ class Onboarding:
             raise cli_changed()
 
     def policy(self):
+        # configure() 替换共享配置，宿主表单保存则可能先于重载。
+        settings = current_settings()
         config = self.config or {}
-        return tool_policy(
-            self.settings, config.get("builtin_read_file", self.settings.builtin_read_file),
-            self._read_supported(), config.get("builtin_search_web", self.settings.builtin_search_web),
+        policy = tool_policy(
+            settings, config.get("builtin_read_file", settings.builtin_read_file),
+            self._read_supported(), config.get("builtin_search_web", settings.builtin_search_web),
         )
+        saved_tools = config.get("enable_tools", settings.enable_tools)
+        saved_native = config.get("experimental_native_agent", settings.experimental_native_agent)
+        policy.update(
+            saved_enable_tools=saved_tools,
+            experimental_native_agent=settings.experimental_native_agent,
+            saved_experimental_native_agent=saved_native,
+        )
+        policy["reload_required"] |= (
+            saved_tools != settings.enable_tools or saved_native != settings.experimental_native_agent
+        )
+        return policy
 
     def save_policy(self, data):
         changes = data.keys() - {"csrf"}
-        if ("csrf" not in data or not changes or changes - {"read_file", "search_web"}
+        native = "experimental_native_agent"
+        if native in changes:
+            if data.keys() != {"csrf", native} or type(data[native]) is not bool:
+                raise AgyError("CONFIG", "请单独保存完整 Agent 模式开关。")
+            updates = {native: data[native]}
+        elif (current_settings().experimental_native_agent or "csrf" not in data
+                or not changes or changes - {"read_file", "search_web"}
                 or ("read_file" in changes and data["read_file"] not in ("deny", "allow_once"))
                 or ("search_web" in changes and data["search_web"] not in ("deny", "allow"))):
             raise AgyError("CONFIG", "工具策略参数无效。")
-        if data.get("read_file") == "allow_once" and not self._read_supported():
-            raise AgyError("UNSUPPORTED", "请先完成受支持 CLI 的版本检测。")
+        else:
+            if data.get("read_file") == "allow_once" and not self._read_supported():
+                raise AgyError("UNSUPPORTED", "请先完成受支持 CLI 的版本检测。")
+            updates = {f"builtin_{name}": data[name] for name in changes}
         config = self.config
         save = getattr(config, "save_config", None)
         if not callable(save):
             raise RuntimeError("无法保存插件配置。")
-        updates = {f"builtin_{name}": data[name] for name in ("read_file", "search_web") if name in changes}
         previous = {key: config[key] for key in updates if key in config}
         try:
             config.update(updates)
@@ -499,8 +639,11 @@ class Onboarding:
 
     def snapshot(self, owner=""):
         self._invalidate_changed_cli()
+        policy = self.policy()
         return {
-            "tool_policy": self.policy(),
+            "risk_notice": {"version": RISK_NOTICE_VERSION, "acknowledged": self.risk_acknowledged,
+                            "terms_url": RISK_TERMS_URL},
+            "tool_policy": policy,
             "cli_revision": self.cli_revision,
             "command_scope_warning": self.command_scope_warning(),
             "csrf": self.csrf, "busy": self.busy, "operation": self.operation,
@@ -514,7 +657,7 @@ class Onboarding:
             "action_error": self.action_error,
             "action_hint": HINTS.get(self.action_error, "操作未完成，请重新检测或查看模型配置。") if self.action_error else "",
             "global_effort": self.settings.thought_level,
-            "global_enable_tools": self.settings.enable_tools,
+            "global_enable_tools": policy["enable_tools"],
             "global_enable_images": self.settings.enable_images,
         }
 
@@ -612,6 +755,7 @@ class Onboarding:
 
     def start_apply(self, model, effort, use_default, tools_mode=None, create_only=False):
         self._available()
+        self._require_risk_ack()
         self._invalidate_changed_cli()
         if (
             not isinstance(effort, str)
@@ -851,7 +995,7 @@ class Onboarding:
         if callable(getattr(manager, "register_provider_change_hook", None)):
             manager.register_provider_change_hook(self.override_hook)
         for action in (
-            "status", "check", "login", "login-code", "login-cancel", "apply", "session-rebuild",
+            "status", "check", "login", "login-code", "login-cancel", "apply", "session-rebuild", "risk-ack",
             "provider-impact", "provider-default", "provider-delete",
             "provider-toggle", "provider-update", "provider-repair", "tool-policy", "quota-refresh",
         ):
@@ -877,7 +1021,12 @@ class Onboarding:
                 if (request.content_type or "").split(";", 1)[0].strip().lower() != "application/json":
                     raise AgyError("CONFIG", "此操作需要 JSON 请求。")
                 raw = await _request_raw(request)
-                data = _rebuild_body(raw) if action == "session-rebuild" else _parse_json_data(raw)
+                parser = {
+                    "session-rebuild": _rebuild_body,
+                    "risk-ack": _risk_body,
+                    "tool-policy": _strict_json,
+                }.get(action, _parse_json_data)
+                data = parser(raw)
                 if (
                     not isinstance(data, dict)
                     or not isinstance(data.get("csrf"), str)
@@ -885,6 +1034,9 @@ class Onboarding:
                     or not secrets.compare_digest(data["csrf"], self.csrf)
                 ):
                     return web_error("CSRF_EXPIRED", "页面已过期，请刷新后重试。", 403)
+                if action == "risk-ack":
+                    self._acknowledge_risk()
+                    return json_response(self.snapshot(self._login_owner(request)), headers=WEB_HEADERS)
                 if action == "session-rebuild":
                     result = await rebuild_session(self, data["instance"], data["session_handle"])
                     return json_response(result, headers=WEB_HEADERS)
@@ -951,6 +1103,8 @@ class Onboarding:
                             raise AgyError("CONFIG", "实例操作参数无效。")
                         if data["confirm"] is not True or (action == "provider-toggle" and type(data["enabled"]) is not bool):
                             raise AgyError("CONFIG", "请明确确认实例操作和目标状态。")
+                        if action == "provider-toggle" and data["enabled"]:
+                            self._require_risk_ack()
                         migrate_default_to = data.get("migrate_default_to")
                         if migrate_default_to is not None and (not isinstance(migrate_default_to, str) or len(migrate_default_to) > 1024):
                             raise AgyError("CONFIG", "替代默认实例 ID 无效。")
@@ -1013,4 +1167,6 @@ class Onboarding:
                 self.job.cancel()
             await asyncio.gather(self.job, return_exceptions=True)
         await self.login.close()
+        if self._auth_rotation_task is not None and not self._auth_rotation_task.done():
+            await asyncio.gather(self._auth_rotation_task, return_exceptions=True)
         await self.quota.close()

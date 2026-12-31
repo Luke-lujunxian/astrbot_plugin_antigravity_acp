@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit
 
 from .errors import AgyError
-from .messages import digest, tool_continuation_tail
+from .messages import digest, is_temporary, tool_continuation_tail
 
 MIMES = {"image/png": "image/png", "image/jpeg": "image/jpeg", "image/jpg": "image/jpeg"}
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -200,15 +200,20 @@ def validate_image(data: bytes, declared: str | None, settings) -> dict:
     return {"type": "image", "mimeType": mime, "data": base64.b64encode(data).decode()}
 
 
+def local_image_paths_supported() -> bool:
+    """Whether the running Python platform supports the required path operations."""
+    return hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+
+
 def _local(source: str, settings, *, metadata_only=False):
     path = Path(source)
     if not path.is_absolute() or ".." in path.parts:
         raise _error("IMAGE_PATH", "图片须位于已授权媒体目录，不允许路径穿越。")
+    if not local_image_paths_supported():
+        raise _error("IMAGE_PATH", "此平台不支持本地图片路径，请改用内嵌 PNG/JPEG 或可访问的图片链接。")
     roots = [Path(root) for root in settings.media_roots]
     if not any(path.is_relative_to(root) and root.is_absolute() for root in roots):
         raise _error("IMAGE_PATH", "图片不在已授权媒体目录内。")
-    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
-        raise _error("IMAGE_PATH", "此平台没有安全的无符号链接媒体读取接口。")
     descriptor = None
     try:
         descriptor = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
@@ -487,6 +492,52 @@ def _inline_history_digest(encoded):
     return digest({"type": "image", "mimeType": mime, "data": encoded})
 
 
+class _UncachedHistory(Exception):
+    """At least one source needs validation to establish its canonical digest."""
+
+
+class DeferredHistory:
+    """Per-request references only. Never place paths or image data in ImageFingerprints."""
+
+    def __init__(self):
+        self.sources = {}
+        self.loader = None
+        self.remaining = 0.0
+
+    async def load(self, turns, slots):
+        """Revalidate selected attachments just before replay, newest turn first."""
+        if not self.sources or not slots or self.remaining <= 0:
+            return {}
+        self.loader.deadline = asyncio.get_running_loop().time() + self.remaining
+        loaded = {}
+        for parts in turns:
+            for part in parts:
+                if len(loaded) >= slots:
+                    return loaded
+                sha = part.get("image_sha256")
+                candidates = self.sources.pop(sha, None)
+                if not candidates:
+                    continue
+                # Prefer immutable inline data. A matching local path can change
+                # after preflight and must not displace a valid copy of the image.
+                sources = sorted(
+                    candidates.values(),
+                    key=lambda item: item[1] is None and not item[0].startswith("data:"),
+                )
+                for source in sources[:self.loader.settings.image_max_count * 4]:
+                    image = await self.loader.recent_block(*source, expected_sha=sha)
+                    if image["type"] == "image" and digest(image) == sha:
+                        loaded[sha] = image
+                        break
+        return loaded
+
+
+def _image_identity(part):
+    if part["type"] == "historical_image":
+        return part["image_sha256"]
+    return digest({key: part[key] for key in ("type", "mimeType", "data")})
+
+
 class _Images:
     def __init__(self, settings, cache, scope, *, deadline: float | None = None):
         self.settings = settings
@@ -496,6 +547,7 @@ class _Images:
         self.history = {}
         self.sources = {}
         self.unique = {}
+        self.deferred = None
         self.byte_count = 0
 
     async def block(self, source, declared=None):
@@ -505,7 +557,7 @@ class _Images:
         except TimeoutError:
             raise _error("IMAGE_TIMEOUT", "图片读取或校验超时。") from None
 
-    async def _block(self, source, declared):
+    async def _block(self, source, declared, *, expected_sha=None):
         if not self.settings.enable_images:
             raise _error("IMAGES_DISABLED", "图片输入尚未启用。")
         if not isinstance(source, str):
@@ -548,11 +600,15 @@ class _Images:
             if self.byte_count + len(data) > self.settings.image_max_bytes:
                 raise _error("IMAGE_BYTES", "图片总量超过字节预算。")
         block = await _worker(validate_image, data, declared, self.settings)
+        block_sha = digest(block)
+        if expected_sha is not None and block_sha != expected_sha:
+            # A changed source cannot use up the quota for another valid copy.
+            return {"type": "historical_image", "image_sha256": expected_sha}
         if is_new:
             self.byte_count += len(data)
             self.unique[identity] = block
         block = self.unique[identity]
-        self.cache.remember(cache_key, digest(block))
+        self.cache.remember(cache_key, block_sha)
         self.sources[key] = block
         return block
 
@@ -624,7 +680,7 @@ class _Images:
         self.history[key] = part
         return part
 
-    async def recent_block(self, source, declared=None):
+    async def recent_block(self, source, declared=None, *, expected_sha=None):
         """Best-effort loader for retained historical user turns; never hits remote URLs or fails the current turn."""
         if not isinstance(source, str):
             raise _error()
@@ -637,6 +693,22 @@ class _Images:
             return self.sources[key]
         if declared_norm is None and source.startswith(("http://", "https://")):
             return await self._historical_safe(source, declared)
+        if self.deferred is not None:
+            # Defer only when a previously verified identity is available in this
+            # conversation. A syntactic inline digest cannot prove canonicalization.
+            cache_key = self._key(source, declared_norm)
+            if declared_norm is None and not source.startswith("data:"):
+                try:
+                    async with asyncio.timeout_at(self.deadline):
+                        stamp = await _worker(_local, _local_source(source), self.settings, metadata_only=True)
+                except (TimeoutError, AgyError, OSError, ValueError):
+                    raise _UncachedHistory from None
+                cache_key = (cache_key, stamp)
+            sha = self.cache.entries.get(cache_key)
+            if sha is None:
+                raise _UncachedHistory
+            self.deferred.setdefault(sha, {})[cache_key] = (source, declared_norm)
+            return {"type": "historical_image", "image_sha256": sha}
         if (
             len(self.unique) >= self.settings.image_max_count
             or self.byte_count >= self.settings.image_max_bytes
@@ -651,7 +723,7 @@ class _Images:
             timeout_budget = min(timeout_budget, self.settings.image_timeout)
         try:
             async with asyncio.timeout(timeout_budget):
-                return await self._block(source, declared_norm)
+                return await self._block(source, declared_norm, expected_sha=expected_sha)
         except (TimeoutError, AgyError, OSError, ValueError):
             return await self._historical_safe(source, declared)
 
@@ -660,6 +732,7 @@ class _Images:
             return value
         result, seen = [], {}
         for raw in value:
+            temporary = is_temporary(raw) and not historical and not best_effort
             part = raw.model_dump() if hasattr(raw, "model_dump") else raw
             if not isinstance(part, dict):
                 raise _error("INPUT", "内容块必须为对象。")
@@ -689,11 +762,7 @@ class _Images:
             elif kind not in {"text", "think"}:
                 raise _error("UNSUPPORTED", "音频、视频、PDF 及未知内容块尚未支持。")
             if dedupe and part.get("type") in {"image", "historical_image"}:
-                identity = (
-                    part["image_sha256"]
-                    if part.get("type") == "historical_image"
-                    else digest(part)
-                )
+                identity = _image_identity(part)
                 if identity in seen:
                     prev_index = seen[identity]
                     if (
@@ -701,27 +770,157 @@ class _Images:
                         and part.get("type") == "image"
                     ):
                         result[prev_index] = dict(part)
+                    if not temporary:
+                        result[prev_index].pop("_no_save", None)
                     continue
                 seen[identity] = len(result)
             result.append(dict(part))
+            # Keep private metadata off cached images and their canonical digests.
+            if temporary:
+                result[-1]["_no_save"] = True
         return result
+
+
+def _persisted_image(part, remaining):
+    """Accept only inline data or a historical URL. Never open a path for a hint."""
+    kind = part["type"]
+    if kind == "image" and part.keys() <= {"type", "mimeType", "data", "_no_save"}:
+        source, mime = part.get("data"), part.get("mimeType")
+        if type(source) is not str or type(mime) is not str:
+            raise ValueError
+        if len(source) > remaining * 4 // 3 + 256:
+            raise ValueError
+        declared = _declared_mime(mime)
+        encoded = source
+    elif kind == "image_url" and part.keys() <= {"type", "image_url", "_no_save"}:
+        item = part.get("image_url")
+        if (
+            type(item) is not dict or not item.keys() <= {"url", "id"}
+            or type(item.get("url")) is not str
+        ):
+            raise ValueError
+        ident = item.get("id")
+        if ident is not None and (type(ident) is not str or len(ident) > 4096):
+            raise ValueError
+        source, declared = item["url"], None
+        if source.startswith(("https://", "http://")):
+            if len(source) > 8192:
+                raise ValueError
+            _url(source)
+            return source, None, 0
+        if (
+            not source.startswith("data:") or len(source) > remaining * 4 // 3 + 256
+            or not source.isascii()
+        ):
+            raise ValueError
+        meta, _, encoded = source.partition(",")
+        if not meta.endswith(";base64") or meta[5:-7] not in MIMES:
+            raise ValueError
+    else:
+        raise ValueError
+    if not encoded or len(encoded) % 4 or not encoded.isascii():
+        raise ValueError
+    padding = 2 if encoded.endswith("==") else int(encoded.endswith("="))
+    size = len(encoded) // 4 * 3 - padding
+    if size > remaining:
+        raise ValueError
+    return source, declared, size
+
+
+def _persisted_user_parts(hint, settings):
+    """Snapshot a bounded plain-data message before any asynchronous work."""
+    if (
+        type(hint) is not dict or hint.keys() != {"role", "content"}
+        or type(hint["role"]) is not str or hint["role"] != "user"
+    ):
+        raise ValueError
+    parts = hint["content"]
+    if type(parts) is str:
+        parts = [{"type": "text", "text": parts}]
+    if type(parts) is not list or not 1 <= len(parts) <= 128:
+        raise ValueError
+    kept, sources = [], []
+    text_left = settings.history_bytes
+    image_left = settings.image_max_bytes
+    for part in parts:
+        if type(part) is not dict or type(part.get("_no_save", False)) is not bool:
+            raise ValueError
+        if is_temporary(part):
+            continue
+        kind = part.get("type")
+        if type(kind) is not str:
+            raise ValueError
+        if kind == "text" and part.keys() <= {"type", "text", "_no_save"}:
+            value = part.get("text")
+            if type(value) is not str or len(value) > text_left:
+                raise ValueError
+            text_left -= len(value.encode())
+            if text_left < 0:
+                raise ValueError
+            kept.append({"type": kind, "text": value})
+            continue
+        if not settings.enable_images or len(sources) >= settings.image_max_count:
+            raise ValueError
+        source, declared, size = _persisted_image(part, image_left)
+        image_left -= size
+        sources.append((source, declared))
+        if declared is None:
+            kept.append({"type": kind, "image_url": {"url": source}})
+        else:
+            kept.append({"type": kind, "mimeType": declared, "data": source})
+    if not sources and not any(p["text"].strip() for p in kept):
+        raise ValueError
+    return kept, sources
+
+
+async def prepare_persisted_user(hint, settings, cache, scope):
+    """Predict the next history entry without registering media for replay."""
+    try:
+        kept, sources = _persisted_user_parts(hint, settings)
+        if not sources:
+            return kept
+        async with asyncio.timeout(settings.image_timeout):
+            if settings.keep_recent_image_turns == 0:
+                # Match non-replayed history directly. Only fingerprints or
+                # non-sendable placeholders are needed, never decoded pixels.
+                return await _Images(settings, cache, scope).parts(kept, historical=True)
+            # Recent images may change during validation (e.g. JPEG trailers).
+            # Keep their canonical fingerprints private to this hint.
+            private = ImageFingerprints()
+            verifier = _Images(settings, private, scope)
+            for source, declared in sources:
+                key = verifier._key(source, declared)
+                known = cache.entries.get(key)
+                if known is not None:
+                    private.remember(key, known)
+                elif declared is not None or source.startswith("data:"):
+                    await verifier.block(source, declared)
+            return await verifier.parts(kept, historical=True)
+    except (AgyError, TimeoutError, ValueError, OSError):
+        return None
 
 
 def _merge_parts(left, right):
     if isinstance(left, str):
         left = [{"type": "text", "text": left}] if left else []
     left = list(left or [])
-    images = {part["data"] for part in left if part.get("type") == "image"}
+    images = {part["data"]: i for i, part in enumerate(left) if part.get("type") == "image"}
     for part in right:
         if part.get("type") == "image":
             if part["data"] in images:
+                index = images[part["data"]]
+                if is_temporary(left[index]) and not is_temporary(part):
+                    left[index] = part
                 continue
-            images.add(part["data"])
+            images[part["data"]] = len(left)
         left.append(part)
     return left
 
 
-async def prepare_media(contexts, prompt, extra_parts, image_urls, settings, *, cache=None, scope=None):
+async def prepare_media(
+    contexts, prompt, extra_parts, image_urls, settings, *, cache=None, scope=None,
+    deferred: DeferredHistory | None = None,
+):
     """Return copied contexts/extra parts with canonical ACP image blocks.
 
     The caller still owns text/history normalization. Content hashes include the
@@ -764,18 +963,31 @@ async def prepare_media(contexts, prompt, extra_parts, image_urls, settings, *, 
         scope,
         deadline=asyncio.get_running_loop().time() + settings.image_timeout,
     )
-    # Load retained historical turns newest-first on a separate budget so
-    # earlier history cannot starve current-turn images, and failures degrade
-    # gracefully to historical_image placeholders.
-    for index in sorted(retained_history_indices, reverse=True):
-        message = raw_list[index]
-        message["content"] = await history_images.parts(
-            message.get("content"),
-            allow_images=True,
-            historical=False,
-            best_effort=True,
-            dedupe=True,
-        )
+    async def retained_parts():
+        return {
+            index: await history_images.parts(
+                raw_list[index].get("content"), best_effort=True,
+            )
+            for index in sorted(retained_history_indices, reverse=True)
+        }
+
+    # Do not defer the last real user image in a tool continuation. The fallback
+    # to eager validation is all-or-nothing to preserve the newest-first budgets.
+    if deferred is not None and scope and cache.entries and raw_tail is None:
+        history_images.deferred = deferred.sources
+    try:
+        retained = await retained_parts()
+    except _UncachedHistory:
+        history_images.deferred = None
+        deferred.sources.clear()
+        retained = await retained_parts()
+    for index, content in retained.items():
+        raw_list[index]["content"] = content
+    history_images.deferred = None
+    # Freeze the replay allowance before processing current contexts or extras.
+    if deferred is not None and deferred.sources:
+        deferred.loader = history_images
+        deferred.remaining = history_images.deadline - asyncio.get_running_loop().time()
     for index, message in enumerate(raw_list):
         if index in retained_history_indices:
             continue
@@ -786,6 +998,8 @@ async def prepare_media(contexts, prompt, extra_parts, image_urls, settings, *, 
             historical=historical, dedupe=index not in tool_image_indices,
         )
     extra_images = _Images(settings, cache, scope) if raw_tail is not None else images
+    if isinstance(extra_parts, tuple):
+        extra_parts = list(extra_parts)
     extras = await extra_images.parts(extra_parts or [])
     if not isinstance(extras, list):
         raise _error("INPUT", "extra_user_content_parts 必须为列表。")
@@ -813,14 +1027,14 @@ async def prepare_media(contexts, prompt, extra_parts, image_urls, settings, *, 
                 content = latest_user.get("content") if latest_user else None
                 known = (
                     {
-                        part["image_sha256"] if part.get("type") == "historical_image" else digest(part)
+                        _image_identity(part)
                         for part in content
                         if part.get("type") in {"historical_image", "image"}
                     }
                     if isinstance(content, list)
                     else set()
                 )
-                if any(digest(part) not in known for part in additions):
+                if any(_image_identity(part) not in known for part in additions):
                     raise _error("INPUT", "工具续轮不能附加新的图片。")
         extras = []
     return raw_list, extras

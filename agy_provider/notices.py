@@ -3,7 +3,9 @@
 import re
 from enum import Enum
 
-from .errors import classified_error, remote_error
+from .errors import (
+    ACCOUNT_NOTICES, POLICY_NOTICES, VIOLATION_NOTICES, classified_error, remote_error,
+)
 
 
 class UpstreamState(str, Enum):
@@ -94,6 +96,7 @@ class RetryNoticeGuard:
         self.error_code = ""
         self.state = UpstreamState.UNKNOWN
         self.fast_fail_code = ""
+        self.verification = False
         self.filtered_count = 0
         self.rate_limit_notices = 0
         self._rate_counted = False
@@ -143,9 +146,8 @@ class RetryNoticeGuard:
             self.diagnostic += line_added
         if notice_added or not self.error_code:
             self._notice_diagnostic += notice_added
-            self.error_code = remote_error(
-                self._notice_diagnostic, retry_notice=True
-            ).code
+            error = remote_error(self._notice_diagnostic, retry_notice=True)
+            self.error_code = error.code
             self.state = classify_notice(self._notice_diagnostic)
             self.detail_free = (
                 self.state == UpstreamState.RATE_LIMIT_OR_CAPACITY
@@ -153,7 +155,10 @@ class RetryNoticeGuard:
             )
             if self.detail_free:
                 self.detail_free_seen = True
-            if self.state == UpstreamState.ACCOUNT_QUOTA_EXHAUSTED:
+            if error.no_retry:
+                self.fast_fail_code = error.code
+                self.verification = error.code == "AUTH"
+            elif self.state == UpstreamState.ACCOUNT_QUOTA_EXHAUSTED:
                 self.fast_fail_code = "QUOTA"
             elif self.state == UpstreamState.AUTH_FATAL:
                 self.fast_fail_code = "AUTH"
@@ -297,6 +302,11 @@ class RetryNoticeGuard:
 
 
 class TerminalNoticeGuard:
+    max_line_bytes = 4096
+    warning = re.compile(r"⚠\ufe0f?[ \t]+")
+    status_line = re.compile(r"[A-Z]+(?:_[A-Z]+)* \(code [0-9]+\): \S.*")
+    verification = "verification required"
+    fixed_notices = (*POLICY_NOTICES, verification)
     messages = {
         "there was a network issue connecting to the server, please try again": "NETWORK",
         "our servers are experiencing high traffic right now, please try again in a minute": "RATE_LIMIT",
@@ -306,8 +316,49 @@ class TerminalNoticeGuard:
         self.pending = ""
         self.line_start = True
 
+    def _hold_status_line(self, raw, final):
+        # Fixed prose below can wrap. CLI status headers must fit on one
+        # physical line, excluding leading blank lines and the CRLF delimiter.
+        line = raw.removesuffix("\n").removesuffix("\r").rsplit("\n", 1)[-1]
+        marker = self.warning.match(line.lstrip())
+        if not marker or len(line.encode()) > self.max_line_bytes:
+            return False
+        body = re.sub(r"[ \t]+", " ", marker.string[marker.end():].rstrip())
+        lower = body.lower()
+        # Some CLI builds prefix terminal notices with "Error:"; keep the
+        # status/prose checks aligned with _verdict's prefix handling.
+        if lower.startswith("error:"):
+            body = body[6:].lstrip()
+            lower = body.lower()
+        if final or raw.endswith(("\n", "\r")):
+            notice = lower.removesuffix(".")
+            if notice == self.verification:
+                raise classified_error("AUTH", verification=True)
+            if notice in POLICY_NOTICES:
+                raise classified_error("POLICY")
+            for separator in (" for ", " due to "):
+                subject, _, reason = notice.partition(separator)
+                if subject in ACCOUNT_NOTICES and reason.removeprefix("a ") in VIOLATION_NOTICES:
+                    raise classified_error("POLICY")
+            if self.status_line.fullmatch(body):
+                raise remote_error(body)
+            return False
+
+        # A later chunk can still disprove the header or exceed the byte limit.
+        if lower.startswith(ACCOUNT_NOTICES) or any(
+            (phrase + ".").startswith(lower) for phrase in self.fixed_notices
+        ):
+            return True
+        status, _, tail = body.partition(" ")
+        return (
+            re.fullmatch(r"[A-Z][A-Z_]*", status)
+            and ("(code ".startswith(tail) or tail.startswith("(code "))
+        )
+
     def _verdict(self, raw, final):
-        if len(raw.encode()) > 4096:
+        if self._hold_status_line(raw, final):
+            return "hold"
+        if len(raw.encode()) > self.max_line_bytes:
             return "emit"
         text = re.sub(r"\s+", " ", raw.replace("\ufe0f", "")).strip().lower()
         marked = text.startswith("⚠")

@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from agy_provider.errors import AgyError
+from agy_provider.errors import AgyError, remote_error
 from agy_provider.host_compat import install_host_compat, uninstall_host_compat
 
 
@@ -44,7 +44,7 @@ class _OneAttempt:
         yield _Attempt()
 
 
-def runner_type(official_source=None, *, legacy_tool_schema=False, native_step_budget=False):
+def runner_type(official_source=None, *, legacy_tool_schema=False, native_step_budget=False, native_provider_430=False):
     class Runner:
         async def reset(self, provider, request, tool_schema_mode="full"):
             self.provider = provider
@@ -85,6 +85,8 @@ def runner_type(official_source=None, *, legacy_tool_schema=False, native_step_b
         module = ast.parse(Path(official_source).read_text(encoding="utf-8"))
         cls = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "ToolLoopAgentRunner")
         targets = {"_iter_llm_responses_with_fallback"}
+        if native_provider_430:
+            targets.update({"_iter_llm_responses", "_recorded_responses", "_await_or_stop", "_func_tool_for_provider"})
         if native_step_budget:
             targets.add("step_until_done")
             Runner.MAX_STEPS_REACHED_PROMPT = next(
@@ -119,7 +121,8 @@ def runner_type(official_source=None, *, legacy_tool_schema=False, native_step_b
                      "time": time, "ContextConfig": SimpleNamespace, "AgentStats": SimpleNamespace,
                      "ContextManager": lambda config: config, "AgentState": SimpleNamespace(IDLE="idle"),
                      "EstimateTokenCounter": Mock, "bind_checkpoint_messages": list,
-                     "Message": dict}
+                     "Message": dict, "new_event_id": Mock(), "uuid": Mock(), "TurnStatus": Mock(),
+                     "RuntimeErrorInfo": SimpleNamespace}
         # Deferred annotations avoid importing AstrBot/typing/tenacity modules.
         code = "from __future__ import annotations\n" + "\n".join(ast.unparse(method) for method in methods)
         exec(compile(code, str(official_source), "exec"), namespace)
@@ -147,11 +150,15 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         install_host_compat(runner, owner="test-owner", logger=Mock())
         try:
             for partial, error in (("partial", AgyError("QUOTA", "safe")),
+                                   ("", remote_error("Verification Required")),
+                                   ("", remote_error("Account suspended")),
                                    ("", AgyError("UPSTREAM", "after tool", no_retry=True, no_fallback=True))):
                 events, one, two, instance = await self.run_case(runner, partial=partial, error=error)
                 self.assertEqual((one.calls, two.calls), (1, 0))
                 self.assertEqual(events[-1].role, "err")
                 self.assertIs(instance.provider, one)
+            _, primary, other, _ = await self.run_case(runner, error=remote_error("User location is not supported"))
+            self.assertEqual((primary.calls, other.calls), (1, 1))
             # Cooldown is no_retry but permits a different fallback before output.
             events, one, two, _ = await self.run_case(runner, error=AgyError("RATE_LIMIT", "cooldown", no_retry=True))
             self.assertEqual(two.calls, 1)

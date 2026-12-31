@@ -5,6 +5,7 @@ import copy
 
 from .errors import AgyError
 from .messages import tool_continuation_tail
+from .native_agent import NativeTurnNotice
 from .transport import Event, image_capability
 
 
@@ -71,11 +72,13 @@ class ToolTurn:
         approver=None,
         *,
         meter=None,
+        persistable: bool = True,
         provider_id="",
         logical_request_id=None,
         request_fingerprint=None,
         claimed_half_open=None,
         allow_builtins: bool = False,
+        native_sender_hash: str = "",
         queue_deadline: float | None = None,
     ):
         self.runtime, self.request, self.key = runtime, request, key
@@ -91,10 +94,13 @@ class ToolTurn:
         self.logical_request_id = logical_request_id
         self.request_fingerprint = request_fingerprint
         self.claimed_half_open = claimed_half_open
+        self.persistable = persistable
         self.allow_builtins = bool(allow_builtins)
+        self.native_sender_hash = native_sender_hash
         self.queue = asyncio.Queue(maxsize=128)
         self.resume = asyncio.Event()
         self.done_event = asyncio.Event()
+        self.done_delivered = asyncio.Event()
         self.waiting = None
         self.segment = []
         self.finished = False
@@ -157,11 +163,13 @@ class ToolTurn:
             self.effort,
             self.snapshot,
             meter=self.meter,
+            persistable=self.persistable,
             provider_id=self.provider_id,
             logical_request_id=self.logical_request_id,
             request_fingerprint=self.request_fingerprint,
             claimed_half_open=self.claimed_half_open,
             allow_builtins=self.allow_builtins,
+            native_sender_hash=self.native_sender_hash,
             host_signal=self.signal,
             queue_deadline=self.queue_deadline,
         )
@@ -222,6 +230,9 @@ class ToolTurn:
                         final_status = "ok"
                         final_code = None
                     await self._put(event)
+                    if event.kind == "done" and self.persistable and self.runtime.resume_enabled:
+                        # 入队时宿主可能还在消费正文，等待下游越过终态交付点。
+                        await self.done_delivered.wait()
         except TimeoutError:
             final_code = "TOOL_TIMEOUT"
             await self._error(AgyError("TOOL_TIMEOUT", "宿主审批/执行未在期限内回填。"))
@@ -262,12 +273,18 @@ class ToolTurn:
             exc.no_retry = True
             exc.no_fallback = True
         # Discard stale queued tool handoffs, never dispatch after a terminal error.
+        pending_text = []
         while not self.queue.empty():
-            self.queue.get_nowait()
+            item = self.queue.get_nowait()
+            if isinstance(exc, NativeTurnNotice) and isinstance(item, Event) and item.kind == "text":
+                pending_text.append(item.text)
+        if pending_text:
+            self.queue.put_nowait(Event("text", "".join(pending_text)))
         self.queue.put_nowait(exc)
 
     def accept(
-        self, request, model, effort, snapshot, signal, approver=None, *, allow_builtins=False
+        self, request, model, effort, snapshot, signal, approver=None, *,
+        allow_builtins=False, native_sender_hash="",
     ):
         if self.finished or not self.waiting:
             raise AgyError("TOOL_STALE", "没有可续接的工具请求。")
@@ -286,6 +303,7 @@ class ToolTurn:
             or model != self.model
             or effort != self.effort
             or allow_builtins != self.allow_builtins
+            or native_sender_hash != self.native_sender_hash
             or request.system_hash != self.request.system_hash
             or getattr(request, "system_structured", False)
             != getattr(self.request, "system_structured", False)
@@ -343,6 +361,7 @@ class ToolTurn:
                     completed = True
                 yield item
                 if completed:
+                    self.done_delivered.set()
                     await self.task
                     return
         finally:
@@ -393,11 +412,13 @@ async def chat_events(
     approver=None,
     *,
     meter=None,
+    persistable: bool = True,
     provider_id="",
     logical_request_id=None,
     request_fingerprint=None,
     claimed_half_open=None,
     allow_builtins: bool = False,
+    native_sender_hash: str = "",
     finalizing: bool = False,
     entry_owner=None,
     queue_deadline: float | None = None,
@@ -439,6 +460,7 @@ async def chat_events(
                 model,
                 effort,
                 meter=meter,
+                persistable=persistable,
                 provider_id=provider_id,
                 logical_request_id=logical_request_id,
                 request_fingerprint=request_fingerprint,
@@ -460,6 +482,7 @@ async def chat_events(
                 turn.accept(
                     request, model, effort, snapshot, signal, approver,
                     allow_builtins=allow_builtins,
+                    native_sender_hash=native_sender_hash,
                 )
             except BaseException as exc:
                 if turn.meter is not None:
@@ -483,11 +506,13 @@ async def chat_events(
                 signal,
                 approver,
                 meter=meter,
+                persistable=persistable,
                 provider_id=provider_id,
                 logical_request_id=logical_request_id,
                 request_fingerprint=request_fingerprint,
                 claimed_half_open=claimed_half_open,
                 allow_builtins=allow_builtins,
+                native_sender_hash=native_sender_hash,
                 queue_deadline=queue_deadline,
             )
             runtime.turns[key] = turn
